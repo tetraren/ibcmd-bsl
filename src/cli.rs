@@ -26,6 +26,8 @@ pub enum Commands {
     Convert(ConvertArgs),
     /// Inspect, verify, export, or overlay CF without an installed 1C platform.
     Cf(CfArgs),
+    /// Read-only inspection and index verification for 1C 8.3.8 file infobases (`1Cv8.1CD`).
+    Filedb(crate::commands::filedb::FiledbArgs),
     /// Drop-in `ibcmd infobase`: `config export`, `config import`,
     /// `config apply` and `config save` in the platform ibcmd's syntax,
     /// against Microsoft SQL Server; other commands are refused.

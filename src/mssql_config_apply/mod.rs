@@ -1468,8 +1468,13 @@ pub fn plan_with_gate(
                 "the object registry cannot be edited for the changed synonyms: {error:#}; run the native `ibcmd infobase config apply`"
             )))
         };
-        let changes =
-            synonyms::read_changes(client, database, &staged_descriptors).map_err(synonym_error)?;
+        let changes = synonyms::read_changes(
+            client,
+            database,
+            &staged_descriptors,
+            !history.generations.is_empty(),
+        )
+        .map_err(synonym_error)?;
         if !changes.is_empty() {
             let (rewrites, records) =
                 synonyms::plan_search_info(client, database, &changes, params_rewrites)

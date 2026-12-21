@@ -56,8 +56,8 @@ fn base_free_entries_for(
             failures.len()
         );
     }
-    let mut entries = BTreeMap::new();
-    for row in stage.rows() {
+    let mut entries = BTreeMap::<String, Vec<u8>>::new();
+    for row in stage.into_rows() {
         match entries.get(&row.file_name) {
             Some(existing) if existing != &row.blob => {
                 bail!(
@@ -67,7 +67,7 @@ fn base_free_entries_for(
             }
             Some(_) => {}
             None => {
-                entries.insert(row.file_name.clone(), row.blob.clone());
+                entries.insert(row.file_name, row.blob);
             }
         }
     }

@@ -679,7 +679,7 @@ pub(crate) fn partial_base_free_patch_for(
     }
 
     let mut entries = BTreeMap::<String, Vec<u8>>::new();
-    for row in stage.rows() {
+    for row in stage.into_rows() {
         match entries.get(&row.file_name) {
             Some(existing) if existing != &row.blob => {
                 bail!(
@@ -689,7 +689,7 @@ pub(crate) fn partial_base_free_patch_for(
             }
             Some(_) => {}
             None => {
-                entries.insert(row.file_name.clone(), row.blob.clone());
+                entries.insert(row.file_name, row.blob);
             }
         }
     }

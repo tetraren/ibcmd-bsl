@@ -972,6 +972,7 @@ fn bootstrap(mut args: CfBootstrapArgs) -> Result<CfCommandReport, CfCommandErro
     let axes = args.source_version.version_axes();
     let compilation = compile_bootstrap_source_tree(&tree, axes.xml_dialect().clone(), target)
         .map_err(|source| bootstrap_compile_failure(&args, &source))?;
+    drop(tree);
     let source_files = compilation.source_files();
     let metadata_files = compilation.metadata_files();
     let asset_files = compilation.asset_files();
@@ -1558,8 +1559,12 @@ fn export(mut args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
                     std::sync::Arc::clone(&sink) as std::sync::Arc<dyn crate::mssql_dump::FileSink>,
                     run_export,
                 );
-                let _ = sink.flush();
-                res
+                let flush_res = sink.flush();
+                match (res, flush_res) {
+                    (Ok(report), Ok(())) => Ok(report),
+                    (Err(export_err), _) => Err(export_err),
+                    (Ok(_), Err(flush_err)) => Err(flush_err),
+                }
             } else {
                 run_export()
             };
@@ -1714,19 +1719,27 @@ fn export(mut args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
 /// Binary stdout framing sink for `cf export --stream-stdout`:
 /// File frame:   `[1u8][u32 LE path_len][utf8 path with '/'][u64 LE data_len][data bytes]`
 /// Report frame: `[2u8][u32 LE json_len][json bytes]` (emitted by main after export completes).
-struct StdoutFrameSink {
+struct FrameSink<W: std::io::Write> {
     base_dir: PathBuf,
-    writer: std::sync::Mutex<std::io::BufWriter<std::io::Stdout>>,
+    writer: std::sync::Mutex<W>,
 }
+
+type StdoutFrameSink = FrameSink<std::io::BufWriter<std::io::Stdout>>;
 
 impl StdoutFrameSink {
     fn new(base_dir: PathBuf) -> Self {
+        Self::with_writer(
+            base_dir,
+            std::io::BufWriter::with_capacity(1 << 20, std::io::stdout()),
+        )
+    }
+}
+
+impl<W: std::io::Write> FrameSink<W> {
+    fn with_writer(base_dir: PathBuf, writer: W) -> Self {
         Self {
             base_dir,
-            writer: std::sync::Mutex::new(std::io::BufWriter::with_capacity(
-                1 << 20,
-                std::io::stdout(),
-            )),
+            writer: std::sync::Mutex::new(writer),
         }
     }
 
@@ -1740,7 +1753,7 @@ impl StdoutFrameSink {
     }
 }
 
-impl crate::mssql_dump::FileSink for StdoutFrameSink {
+impl<W: std::io::Write + Send> crate::mssql_dump::FileSink for FrameSink<W> {
     fn accept(&self, path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
         let rel = path.strip_prefix(&self.base_dir).unwrap_or(path);
         let rel_str = rel.to_string_lossy().replace('\\', "/");
@@ -3027,5 +3040,54 @@ mod tests {
         };
         assert_eq!(report.errors[0].code, "bootstrap_compile_failed");
         assert!(!blocked_output.exists());
+    }
+
+    #[test]
+    fn frame_sink_writes_binary_frame_and_propagates_flush_errors() {
+        struct FailFlushWriter {
+            buf: Vec<u8>,
+            fail_flush: bool,
+        }
+        impl std::io::Write for FailFlushWriter {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                self.buf.extend_from_slice(data);
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                if self.fail_flush {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "simulated broken pipe on flush",
+                    ))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+
+        let base = PathBuf::from("out_root");
+        let sink = FrameSink::with_writer(
+            base.clone(),
+            FailFlushWriter {
+                buf: Vec::new(),
+                fail_flush: true,
+            },
+        );
+        crate::mssql_dump::FileSink::accept(&sink, &base.join("Catalogs\\Test.xml"), b"<xml/>")
+            .unwrap();
+        let flush_err = sink.flush().expect_err("flush failure must propagate");
+        assert!(
+            flush_err.to_string().contains("simulated broken pipe"),
+            "unexpected flush error: {flush_err}"
+        );
+        let written = &sink.writer.lock().unwrap().buf;
+        assert_eq!(written[0], 1u8);
+        let path_len = u32::from_le_bytes(written[1..5].try_into().unwrap()) as usize;
+        let rel = std::str::from_utf8(&written[5..5 + path_len]).unwrap();
+        assert_eq!(rel, "Catalogs/Test.xml");
+        let data_len =
+            u64::from_le_bytes(written[5 + path_len..13 + path_len].try_into().unwrap()) as usize;
+        assert_eq!(data_len, 6);
+        assert_eq!(&written[13 + path_len..], b"<xml/>");
     }
 }

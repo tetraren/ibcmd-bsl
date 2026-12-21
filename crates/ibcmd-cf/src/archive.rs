@@ -410,6 +410,18 @@ pub fn decode_archive_uniform<R: Read + Seek>(
     decode_archive(source, limits, source_profile, provenance, |_| encoding)
 }
 
+/// Opens a streaming reader and validates container metadata and unique entry names
+/// without eagerly loading any entry payloads into memory.
+pub(crate) fn open_packed_reader<R: Read + Seek>(
+    source: R,
+    limits: ResourceLimits,
+) -> Result<(StreamingReader<R>, CfArchiveMetadata), ArchiveDecodeError> {
+    let mut reader = StreamingReader::open(source, limits).map_err(ArchiveDecodeError::Reader)?;
+    reject_duplicate_names(reader.index())?;
+    let metadata = read_metadata(&mut reader)?;
+    Ok((reader, metadata))
+}
+
 /// Reads the exact packed top-level records without eagerly decoding payloads.
 /// This is the source-export boundary: family decoders consume these same
 /// packed bytes later, so retaining a second unpacked copy here is redundant.
@@ -418,9 +430,7 @@ pub fn decode_packed_archive<R: Read + Seek>(
     limits: ResourceLimits,
     source_profile: StorageProfileId,
 ) -> Result<PackedCfArchive, ArchiveDecodeError> {
-    let mut reader = StreamingReader::open(source, limits).map_err(ArchiveDecodeError::Reader)?;
-    reject_duplicate_names(reader.index())?;
-    let metadata = read_metadata(&mut reader)?;
+    let (mut reader, metadata) = open_packed_reader(source, limits)?;
     let mut entries = Vec::with_capacity(reader.index().entries.len());
     for index in 0..reader.index().entries.len() {
         let name = reader.index().entries[index].name.clone();

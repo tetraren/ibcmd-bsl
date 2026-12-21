@@ -84,6 +84,7 @@ impl CommonAttribute {
             .and_then(Brace::as_atom)
             .context("a common attribute has no uuid")?
             .to_ascii_lowercase();
+        canonical_identity(&uuid)?;
         let name = header
             .get(2)
             .and_then(Brace::as_str)
@@ -100,6 +101,14 @@ impl CommonAttribute {
             .and_then(Brace::as_atom)
             .and_then(|count| count.parse().ok())
             .context("a common attribute content has no count")?;
+        anyhow::ensure!(
+            items.first() == Some(&Brace::num(3))
+                && count
+                    .checked_mul(2)
+                    .and_then(|n| n.checked_add(2))
+                    == Some(items.len()),
+            "invalid common attribute content framing"
+        );
         let mut content = BTreeMap::new();
         for pair in items[2..].chunks(2) {
             let [object, mode] = pair else {
@@ -109,18 +118,31 @@ impl CommonAttribute {
                 .as_atom()
                 .context("a content item has no object")?
                 .to_ascii_lowercase();
-            let mode = mode
-                .as_list()
-                .and_then(|mode| mode.get(1))
-                .and_then(Brace::as_atom)
-                .context("a content item has no use")?;
-            let mode = match mode {
-                "0" => ContentUse::Auto,
-                "1" => ContentUse::Use,
-                "2" => ContentUse::DontUse,
-                other => bail!("content use {other} of {name} is not known"),
+            canonical_identity(&object)?;
+            let fields = mode.as_list().context("a content item has no use record")?;
+            anyhow::ensure!(
+                fields.len() == 3 && fields.first() == Some(&Brace::num(2)),
+                "invalid common attribute owner use record"
+            );
+            let mode = match fields[1].as_atom() {
+                Some("0") => ContentUse::Auto,
+                Some("1") => ContentUse::Use,
+                Some("2") => ContentUse::DontUse,
+                Some(other) => bail!("content use {other} of {name} is not known"),
+                None => bail!("a content item of {name} has no use"),
             };
-            content.insert(object, mode);
+            let condition = fields[2]
+                .as_atom()
+                .context("missing declared content condition")?;
+            let id = uuid::Uuid::parse_str(condition)?;
+            anyhow::ensure!(
+                id.to_string().eq_ignore_ascii_case(condition),
+                "invalid declared content condition identity"
+            );
+            anyhow::ensure!(
+                content.insert(object, mode).is_none(),
+                "duplicate common attribute content identity"
+            );
         }
         if content.len() != count {
             bail!(
@@ -134,9 +156,21 @@ impl CommonAttribute {
                 .and_then(|value| value.parse().ok())
                 .with_context(|| format!("element {at} of common attribute {name} is not a number"))
         };
-        let auto_use = flag(6)? == 0;
-        let separates_data = flag(5)? == 0;
-        let independent = flag(12)? == 0;
+        let auto_use = match flag(6)? {
+            0 => true,
+            1 => false,
+            other => bail!("unknown common attribute AutoUse {other}"),
+        };
+        let separates_data = match flag(5)? {
+            0 => true,
+            1 => false,
+            other => bail!("unknown common attribute data-separation {other}"),
+        };
+        let independent = match flag(12)? {
+            0 => true,
+            1 => false,
+            other => bail!("unknown common attribute separated data use {other}"),
+        };
         let indexing = flag(3)?;
         Ok(Self {
             uuid,
@@ -173,7 +207,14 @@ impl CommonAttributes {
         for uuid in order {
             let row = rows(uuid)
                 .with_context(|| format!("no descriptor row for common attribute {uuid}"))?;
-            attributes.push(CommonAttribute::parse(&row)?);
+            let parsed = CommonAttribute::parse(&row)?;
+            anyhow::ensure!(
+                parsed.uuid.eq_ignore_ascii_case(uuid),
+                "common attribute descriptor uuid {} does not match owner {}",
+                parsed.uuid,
+                uuid
+            );
+            attributes.push(parsed);
         }
         Ok(Self { attributes })
     }
@@ -193,5 +234,114 @@ impl CommonAttributes {
             .iter()
             .filter(|attribute| attribute.auto_use)
             .collect()
+    }
+}
+
+fn canonical_identity(raw: &str) -> Result<()> {
+    let parsed = uuid::Uuid::parse_str(raw)
+        .with_context(|| format!("invalid common attribute identity `{raw}`"))?;
+    anyhow::ensure!(
+        parsed.to_string().eq_ignore_ascii_case(raw),
+        "non-canonical common attribute identity `{raw}`"
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod declared_separation_tests {
+    use super::*;
+
+    fn fixture(separation: i64, mode: i64, auto_use: i64, duplicate: bool) -> Brace {
+        let common = "91000000-0000-4000-8000-000000000001";
+        let owner = "91000000-0000-4000-8000-000000000002";
+        let nil = "00000000-0000-0000-0000-000000000000";
+        let pattern = Brace::List(vec![
+            Brace::str("Pattern"),
+            Brace::List(vec![Brace::str("S"), Brace::num(10), Brace::num(1)]),
+        ]);
+        let header = Brace::List(vec![
+            Brace::num(0),
+            Brace::List(vec![Brace::num(1), Brace::num(0), Brace::atom(common)]),
+            Brace::str("Ordinary"),
+        ]);
+        let body = Brace::List(vec![
+            Brace::num(27),
+            Brace::List(vec![Brace::num(2), header, pattern]),
+        ]);
+        let usage = Brace::List(vec![Brace::num(2), Brace::num(0), Brace::atom(nil)]);
+        let mut content = vec![
+            Brace::num(3),
+            Brace::num(1),
+            Brace::atom(owner),
+            usage.clone(),
+        ];
+        if duplicate {
+            content.extend([Brace::atom(owner), usage]);
+        }
+        let mut record = vec![Brace::num(0); 15];
+        record[0] = Brace::num(5);
+        record[1] = body;
+        record[2] = Brace::List(content);
+        record[5] = Brace::num(separation);
+        record[6] = Brace::num(auto_use);
+        record[12] = Brace::num(mode);
+        Brace::List(vec![Brace::num(1), Brace::List(record), Brace::num(0)])
+    }
+
+    #[test]
+    fn declared_separation_enum_is_closed() {
+        assert!(
+            !CommonAttribute::parse(&fixture(1, 0, 0, false))
+                .unwrap()
+                .separates_data
+        );
+        assert!(
+            CommonAttribute::parse(&fixture(0, 0, 0, false))
+                .unwrap()
+                .separates_data
+        );
+        assert!(CommonAttribute::parse(&fixture(2, 0, 0, false)).is_err());
+    }
+
+    #[test]
+    fn declared_separation_mode_is_closed() {
+        assert!(
+            CommonAttribute::parse(&fixture(0, 0, 0, false))
+                .unwrap()
+                .independent
+        );
+        assert!(
+            !CommonAttribute::parse(&fixture(0, 1, 0, false))
+                .unwrap()
+                .independent
+        );
+        assert!(CommonAttribute::parse(&fixture(0, 2, 0, false)).is_err());
+    }
+
+    #[test]
+    fn declared_auto_use_is_closed() {
+        assert!(
+            CommonAttribute::parse(&fixture(1, 0, 0, false))
+                .unwrap()
+                .auto_use
+        );
+        assert!(
+            !CommonAttribute::parse(&fixture(1, 0, 1, false))
+                .unwrap()
+                .auto_use
+        );
+        assert!(CommonAttribute::parse(&fixture(1, 0, 2, false)).is_err());
+    }
+
+    #[test]
+    fn declared_content_count_cannot_hide_duplicate_entries() {
+        assert_eq!(
+            CommonAttribute::parse(&fixture(1, 0, 0, false))
+                .unwrap()
+                .content
+                .len(),
+            1
+        );
+        assert!(CommonAttribute::parse(&fixture(1, 0, 0, true)).is_err());
     }
 }

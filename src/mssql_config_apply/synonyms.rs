@@ -88,19 +88,33 @@ pub fn changes_between(active: &[u8], staged: &[u8]) -> Result<Vec<SynonymChange
         .collect())
 }
 
-/// The authoritative synonyms of every header in the staged descriptors `names`.
-///
-/// Compare these with the registry, not with physical Config rows: a dynamic update may publish another
-/// descriptor under an alias, and a stage can revert it to bytes equal to the physical base. Joining to that
-/// base (or filtering equal digests before this read) would miss the reversion. New headers absent from the
-/// registry are ignored by the writer; headers inserted by an earlier cache edit already have the right text.
-/// Descriptor parts are joined before inflation, like other configuration row readers.
+/// Existing headers with edited synonyms. A pending dynamic generation uses the staged headers
+/// as proposals against the published registry, since the physical Config may hold an older synonym.
 pub fn read_changes(
     client: &dyn SqlClient,
     database: &str,
     names: &[String],
+    has_dynamic_overlay: bool,
 ) -> Result<Vec<SynonymChange>> {
     let db = quote_ident(database)?;
+    let mut staged = read_headers(client, &db, "ConfigSave", names)?;
+    if !has_dynamic_overlay {
+        let active = read_headers(client, &db, "Config", names)?;
+        staged.retain(|uuid, pairs| active.get(uuid).is_some_and(|old| old != pairs));
+    }
+    Ok(staged
+        .into_iter()
+        .map(|(uuid, synonyms)| SynonymChange { uuid, synonyms })
+        .collect())
+}
+
+/// Descriptor parts are joined before inflation, like other configuration row readers.
+fn read_headers(
+    client: &dyn SqlClient,
+    db: &str,
+    table: &str,
+    names: &[String],
+) -> Result<BTreeMap<String, Pairs>> {
     let mut stored = BTreeMap::<String, Vec<u8>>::new();
     for chunk in names.chunks(400) {
         let placeholders = (1..=chunk.len())
@@ -108,7 +122,7 @@ pub fn read_changes(
             .collect::<Vec<_>>()
             .join(", ");
         let query = format!(
-            "SELECT s.FileName, s.PartNo, s.BinaryData FROM {db}.dbo.ConfigSave s WHERE s.FileName IN ({placeholders}) ORDER BY s.FileName, s.PartNo"
+            "SELECT s.FileName, s.PartNo, s.BinaryData FROM {db}.dbo.{table} s WHERE s.FileName IN ({placeholders}) ORDER BY s.FileName, s.PartNo"
         );
         let params = chunk
             .iter()
@@ -123,23 +137,20 @@ pub fn read_changes(
     }
     let mut headers = BTreeMap::new();
     for (name, bytes) in stored {
-        let staged = inflate_row(&bytes)
-            .with_context(|| format!("the staged descriptor {name} does not inflate"))?;
-        let parsed = parse_row(&staged)
-            .with_context(|| format!("the staged descriptor {name} does not parse"))?;
+        let body = inflate_row(&bytes)
+            .with_context(|| format!("the {table} descriptor {name} does not inflate"))?;
+        let parsed = parse_row(&body)
+            .with_context(|| format!("the {table} descriptor {name} does not parse"))?;
         for (uuid, synonyms) in header_synonyms(&parsed) {
             if let Some(previous) = headers.insert(uuid.clone(), synonyms.clone()) {
                 ensure!(
                     previous == synonyms,
-                    "staged descriptors disagree on the synonyms of {uuid}"
+                    "{table} descriptors disagree on the synonyms of {uuid}"
                 );
             }
         }
     }
-    Ok(headers
-        .into_iter()
-        .map(|(uuid, synonyms)| SynonymChange { uuid, synonyms })
-        .collect())
+    Ok(headers)
 }
 
 /// The rewrites of the registry for the synonym changes, on top of `existing` (what the new forms and

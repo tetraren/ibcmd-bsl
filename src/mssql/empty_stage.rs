@@ -734,6 +734,14 @@ impl EmptyStage {
             .chain(self.stubs.rows.iter())
             .chain(self.service.iter())
     }
+
+    pub fn into_rows(self) -> impl Iterator<Item = EmptyStageRow> {
+        self.objects
+            .into_iter()
+            .flat_map(|object| object.rows.into_iter())
+            .chain(self.stubs.rows.into_iter())
+            .chain(self.service.into_iter())
+    }
 }
 
 /// The rows of the objects `selected` (descriptor XMLs of the tree) alone,

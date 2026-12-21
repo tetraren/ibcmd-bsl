@@ -10,7 +10,7 @@ use std::{
     ffi::OsString,
     fmt,
     fs::{self, File, OpenOptions},
-    io::{Read, Seek, Write},
+    io::{Cursor, Read, Seek, Write},
     path::{Path, PathBuf},
 };
 
@@ -27,13 +27,14 @@ use ibcmd_v8::{
     format::Revision,
     format15, format16,
     writer::{
-        Format15Document, Format15Element, Format16Document, Format16Element, Format16Payload,
-        make_element_header, write_format15,
+        Format15Document, Format15Element, Format15StreamElement, Format16Document,
+        Format16Element, Format16Payload, make_element_header, write_format15,
+        write_format15_stream,
     },
 };
 
 use crate::{
-    archive::{CfDataState, CfEntryAttributes, CfEntryAttributesError, decode_archive_uniform},
+    archive::{CfDataState, CfEntryAttributes, CfEntryAttributesError, open_packed_reader},
     payload::{PayloadDecodeError, PayloadDecoder, PayloadEncoding},
     preamble::{
         Format16ArchiveWriterError, PreambleMode, SemanticPreamble, SemanticPreambleEntry,
@@ -273,6 +274,34 @@ pub fn write_bootstrap_artifact<W: Write>(
 ) -> Result<CfWriteReport, BootstrapError> {
     match artifact.profile.revision {
         Revision::Format15 => {
+            if artifact.profile.page_size >= format15::DEFAULT_PAGE_SIZE {
+                let entries = artifact.image.entries();
+                let mut cursors: Vec<Cursor<&[u8]>> = entries
+                    .iter()
+                    .map(|entry| Cursor::new(entry.packed_payload()))
+                    .collect();
+                let mut elements: Vec<Format15StreamElement<'_>> = entries
+                    .iter()
+                    .zip(cursors.iter_mut())
+                    .map(|(entry, cursor)| Format15StreamElement {
+                        header: entry.raw_header(),
+                        data: Some((entry.packed_payload().len(), cursor as &mut dyn Read)),
+                    })
+                    .collect();
+                let report = write_format15_stream(
+                    target,
+                    artifact.profile.storage_version,
+                    artifact.profile.page_size,
+                    artifact.profile.reserved,
+                    &mut elements,
+                )
+                .map_err(BootstrapError::Format15)?;
+                return Ok(CfWriteReport {
+                    revision: Revision::Format15,
+                    bytes_written: report.bytes_written,
+                    entries_written: report.entries_written,
+                });
+            }
             let mut document = Format15Document::new(
                 artifact.profile.storage_version,
                 artifact
@@ -340,61 +369,66 @@ pub struct BootstrapValidationReport {
     pub entries_validated: usize,
 }
 
-/// Reopens a generated artifact and proves exact ordered payload coverage.
+/// Reopens a generated artifact and proves exact ordered payload coverage
+/// row-by-row without materializing a second full packed or unpacked StorageImage.
 pub fn validate_bootstrap_artifact<R: Read + Seek>(
     source: R,
     artifact: &BootstrapArtifact,
     limits: ResourceLimits,
 ) -> Result<BootstrapValidationReport, BootstrapError> {
-    let provenance = StorageProvenance::new("standalone CF bootstrap reopen validation")
-        .expect("static bootstrap provenance is valid");
-    let archive = decode_archive_uniform(
-        source,
-        limits,
-        artifact.profile.storage_profile.clone(),
-        provenance,
-        PayloadEncoding::RawDeflate,
-    )
-    .map_err(BootstrapError::Reopen)?;
-    if archive.metadata().revision() != artifact.profile.revision {
+    let (mut reader, metadata) =
+        open_packed_reader(source, limits).map_err(BootstrapError::Reopen)?;
+    if metadata.revision() != artifact.profile.revision {
         return Err(BootstrapError::LayoutMismatch { field: "revision" });
     }
-    if archive.metadata().page_size() != artifact.profile.page_size {
+    if metadata.page_size() != artifact.profile.page_size {
         return Err(BootstrapError::LayoutMismatch { field: "page_size" });
     }
-    if archive.metadata().storage_version() != artifact.profile.storage_version {
+    if metadata.storage_version() != artifact.profile.storage_version {
         return Err(BootstrapError::LayoutMismatch {
             field: "storage_version",
         });
     }
-    if archive.metadata().reserved() != artifact.profile.reserved {
+    if metadata.reserved() != artifact.profile.reserved {
         return Err(BootstrapError::LayoutMismatch { field: "reserved" });
     }
-    let actual = archive.image().entries();
+    let actual_count = reader.index().entries.len();
     let expected = artifact.image.entries();
-    if actual.len() != expected.len() {
+    if actual_count != expected.len() {
         return Err(BootstrapError::EntryCountMismatch {
             expected: expected.len(),
-            actual: actual.len(),
+            actual: actual_count,
         });
     }
-    for (index, (expected, actual)) in expected.iter().zip(actual).enumerate() {
+    let mut decoder = PayloadDecoder::new(limits);
+    for (index, expected) in expected.iter().enumerate() {
         let key = expected.logical_key().as_str();
-        if actual.logical_key() != expected.logical_key() {
+        if reader.index().entries[index].name != key {
             return Err(BootstrapError::EntryMismatch {
                 index,
                 key: key.to_owned(),
                 field: "logical_key",
             });
         }
-        if actual.packed_payload() != expected.packed_payload() {
+        let actual_packed = reader
+            .read_entry_data(index)
+            .map_err(|source| BootstrapError::Reopen(crate::archive::ArchiveDecodeError::Reader(source)))?
+            .unwrap_or_default();
+        if actual_packed != expected.packed_payload() {
             return Err(BootstrapError::EntryMismatch {
                 index,
                 key: key.to_owned(),
                 field: "packed_payload",
             });
         }
-        if actual.unpacked_payload() != expected.unpacked_payload() {
+        let decoded = decoder
+            .decode(PayloadEncoding::RawDeflate, &actual_packed)
+            .map_err(|source| BootstrapError::Payload {
+                index,
+                key: key.to_owned(),
+                source,
+            })?;
+        if decoded.bytes() != expected.unpacked_payload() {
             return Err(BootstrapError::EntryMismatch {
                 index,
                 key: key.to_owned(),

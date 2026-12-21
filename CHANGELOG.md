@@ -1,6 +1,22 @@
 # Changelog
 
-Изменения форка относительно базового `Untru/ibcmd-rs` (`v0.4.1`).
+Изменения форка относительно базового `Untru/ibcmd-rs` (`v0.4.1`), с синхронизацией истории поверх `upstream/master` (`dff2d484` / `1a17c6fce`).
+
+## [0.5.1] - 2026-12-21
+Синхронизация ветки с `upstream/master` (`0 commits behind upstream`) и выборочный перенос проверенных автономных компонентов, исправлений и оптимизаций при полном сохранении `FormatResolver v2` и 100% доказанного парсера CF/CFE (`8.3.10` / `8.3.27` / `8.5.1`). Полный реестр решений аудита зафиксирован в `docs/rebase/dff2d484/REBASE.md` и `docs/architecture/upstream-backports.md`.
+
+### Новые возможности
+- **1CD 8.3.8 (`crates/ibcmd-filedb` + read-only CLI):** перенесён автономный крейт чтения файловых баз `1Cv8.1CD` (83/83 upstream unit + integration тестов) и добавлена read-only команда `ibcmd-rs filedb inspect|verify <path>` (`src/commands/filedb.rs`, `tests/fork_filedb_cli.rs`).
+
+### Оптимизации памяти и надёжность потокового экспорта
+- **`cf export --stream-stdout`:** исправлено подавление ошибки `sink.flush()` в `src/commands/cf.rs`; добавлены unit-тест `frame_sink_writes_binary_frame_and_propagates_flush_errors` и интеграционный `tests/fork_stream_stdout.rs` (побайтовое равенство с диском и fail-closed на broken pipe).
+- **`cf bootstrap` RAM:** добавлены ранний `drop(tree)` перед публикацией (`src/commands/cf.rs`), consuming `EmptyStage::into_rows` без клонирования блобов (`empty_stage.rs`, `base_free_cf.rs`, `partial_cf.rs`), borrowed Format15 запись через `write_format15_stream` без полной копии packed image и построчная reopen-валидация через `open_packed_reader` без материализации второго `StorageImage` (`crates/ibcmd-cf/src/{archive,bootstrap}.rs`).
+- **A/B аудит `DescriptorCache` (`#1360/#1363/#1369/#1375`):** экспериментально проверен и отклонён по RAM-гейту (выигрыш 3–5% времени ценой +10–28% / +0.6–1.1 GiB peak Private Commit).
+
+### Исправления `apply_check`, `mssql_config_apply` и `restructure` (с upstream unit-тестами)
+- `apply_check`: классификация локализованных представлений (`ExtendedPresentation`, `Format`, `EditFormat`, `ToolTip`, `RecordPresentation`, `ExtendedRecordPresentation`, `Caption`, `ShortCaption`) и `StandardTabularSections` как неструктурных (`#1175/#1340`, +3 upstream-теста и 6 XML-фикстур), а также тест защиты от неизвестной ревизии каталога `999`.
+- `mssql_config_apply`: защита от перезаписи неизменённых синонимов Registry при структурной правке без dynamic overlay (`synonyms.rs`, +1 upstream-тест).
+- `restructure`: завершение полной финальной 64-символьной Base64-строки в `XdtoModel::render` (`xdto_types.rs`, +1 upstream-тест) и fail-closed валидация `CommonAttribute` (checked framing, запрет дубликатов owner UUID, закрытые коды `0|1` для `DataSeparation`/`AutoUse`/`SeparatedDataUse`, +4 upstream-теста `declared_separation_tests`).
 
 ## [0.5.0] - 2026-12-21
 Масштабный рефакторинг маршрутизации форматов хранения 1С (`FormatResolver v2`) и полная сверка алгоритмов разборки/сборки `.cf` и `.cfe` со штатным `ibcmd` (8.3.27.2490 и 8.5.1.1343).

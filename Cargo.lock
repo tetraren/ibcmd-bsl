@@ -605,12 +605,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "ibcmd-filedb"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "libc",
+ "sha2",
+]
+
+[[package]]
 name = "ibcmd-number-format"
 version = "0.1.0"
 
 [[package]]
 name = "ibcmd-rs"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -619,6 +628,7 @@ dependencies = [
  "ibcmd-cf",
  "ibcmd-core",
  "ibcmd-edt",
+ "ibcmd-filedb",
  "ibcmd-schema",
  "ibcmd-v8",
  "ibcmd-xml",

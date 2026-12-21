@@ -287,6 +287,28 @@ fn a_stored_row_in_the_newer_format_is_read_like_a_staged_one() {
 }
 
 #[test]
+fn an_unknown_catalog_revision_is_not_accepted_by_a_fallback_mode() {
+    let twin = twin();
+    let decoder =
+        Decoder::for_comparison(twin.names, "2.20", Compat(8, 3, 24), &[Compat(8, 3, 27)]);
+    let unknown = String::from_utf8(twin.after_apply)
+        .unwrap()
+        .replacen("{57,", "{999,", 1);
+    for error in [
+        decoder.decode("Catalog", unknown.as_bytes()).unwrap_err(),
+        decoder
+            .decode_stored("Catalog", unknown.as_bytes())
+            .unwrap_err(),
+        decoder
+            .decode_staged("Catalog", unknown.as_bytes())
+            .unwrap_err(),
+    ] {
+        let text = format!("{error:#}");
+        assert!(text.contains("999"), "{text}");
+    }
+}
+
+#[test]
 fn a_second_attribute_after_a_native_apply_is_an_operation_of_s1() {
     let twin = twin();
     let second = catalog_xml(

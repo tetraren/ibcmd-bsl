@@ -101,7 +101,7 @@ impl XdtoModel {
         let mut lines = encoded.as_bytes().chunks(LINE).peekable();
         while let Some(line) = lines.next() {
             text.push_str(std::str::from_utf8(line).unwrap_or_default());
-            if lines.peek().is_some() {
+            if lines.peek().is_some() || line.len() == LINE {
                 text.push_str(SEPARATOR);
             }
         }
