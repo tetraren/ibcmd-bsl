@@ -2,24 +2,37 @@
 //! No SDK/foreign fixture bytes are copied into this suite.
 
 use ibcmd_cf::payload::{PayloadEncoding, encode_payload};
-use ibcmd_core::limits::ResourceLimits;
-use ibcmd_metadata_model::metadata_model::objects::parts::Compat;
+use ibcmd_core::{
+    artifact::ProfileId,
+    diagnostic::{ObjectPath, PathSegment, PropertyPath},
+    identity::{LogicalIdentity, ObjectUuid},
+    limits::ResourceLimits,
+    model::{CanonicalConfiguration, CanonicalObject, CanonicalObjectParts, MetadataKind},
+    provenance::{CanonicalAnchor, SourceProvenance},
+    validate::validate_configuration,
+};
 use ibcmd_rs::{
-    compiler::families::assets::{SourceAssetCodec, SourceAssetRegistry},
+    compiler::{
+        families::assets::{SourceAssetCodec, SourceAssetRegistry},
+        graph::{ObjectStorageRoute, build_bootstrap_graph},
+        identity::collect_bootstrap_identities,
+        root::{ConfigurationBodyProperties, compile_configuration_body, compile_root},
+        version::{SpecialEntryProfile, compile_version},
+    },
     metadata_model::{
         DescriptorContext,
         brace::{Brace, parse_row, serialize_row},
         common::Header,
         compile_descriptor,
         export::{
-            ExportContext, NameIndex, configuration_objects, export_descriptor,
+            configuration_objects,
             names::{root_kinds, root_members},
-            object_names,
+            object_names, write_document,
         },
-        index::{ConfigIndex, ObjectEntry},
-        root::{ConfigurationFacts, ConfigurationShape, root_row, section_class_ids, version_row},
+        websocket_client::WebSocketClient,
     },
     module_blob::{pack_module_blob_bytes_base_free, unpack_module_blob_text},
+    profile_registry::load_bundled_profile_registry,
 };
 use ibcmd_schema::websocket_client::WebSocketClientLayout as Layout;
 use ibcmd_v8::writer::{Format15Document, Format15Element, write_format15_to_vec};
@@ -59,62 +72,8 @@ impl Drop for Scratch {
     }
 }
 
-// A cleanroom wire witness. The public descriptor codec reads the record,
-// so a change in the production writer cannot change the expected slots.
-struct SocketSample {
-    header: Header,
-    predefined: bool,
-    auto_connect: bool,
-    server_url: String,
-    user: String,
-    password: String,
-    headers: Vec<(String, String)>,
-    use_os_proxy: bool,
-    use_os_authentication: bool,
-    timeout: u64,
-}
-
-impl SocketSample {
-    fn to_brace(&self) -> Brace {
-        let mut pairs = vec![Brace::atom(self.headers.len())];
-        for (key, value) in &self.headers {
-            pairs.extend([Brace::str(key), Brace::str(value)]);
-        }
-        Brace::list(vec![
-            Brace::num(1),
-            Brace::list(vec![
-                Brace::atom(ibcmd_format_schema::websocket_client::RECORD_REVISION_TAG),
-                self.header.to_brace(),
-                Brace::flag(self.predefined),
-                Brace::str(&self.server_url),
-                Brace::str(&self.user),
-                Brace::str(&self.password),
-                Brace::list(pairs),
-                Brace::flag(self.use_os_proxy),
-                Brace::flag(self.use_os_authentication),
-                Brace::atom(self.timeout),
-                Brace::flag(self.auto_connect),
-            ]),
-            Brace::num(0),
-        ])
-    }
-}
-
-fn decode(row: &Brace, version: &str) -> anyhow::Result<String> {
-    let context = ExportContext {
-        names: NameIndex::default(),
-        version: version.into(),
-        compat: if version == "2.20" {
-            Compat(8, 3, 27)
-        } else {
-            Compat(8, 5, 1)
-        },
-    };
-    export_descriptor(Layout::KIND, &serialize_row(row), &context)
-}
-
-fn client() -> SocketSample {
-    SocketSample {
+fn client() -> WebSocketClient {
+    WebSocketClient {
         header: Header {
             uuid: CLIENT.into(),
             name: "SocketWitness".into(),
@@ -173,7 +132,8 @@ fn websocket_all_boolean_slots_and_authored_pairs_roundtrip_both_profiles() {
             assert_eq!(fields[4], Brace::str("public-user"));
             assert_eq!(fields[5], Brace::str("PUBLIC-NONSECRET"));
             assert_eq!(fields[9], Brace::num(47));
-            let xml = decode(&row, version).unwrap();
+            assert_eq!(WebSocketClient::from_brace(&row).unwrap(), value);
+            let xml = write_document(&value.to_xml().unwrap(), version);
             assert!(xml.contains("<xr:Item>"));
             assert!(xml.contains("xsi:type=\"v8:KeyAndValue\""));
             assert!(xml.contains("A&amp;B&lt;typed&gt;"));
@@ -189,7 +149,7 @@ fn websocket_all_boolean_slots_and_authored_pairs_roundtrip_both_profiles() {
 #[test]
 fn websocket_empty_pairs_duplicate_keys_and_integer_range_are_not_capped() {
     for version in ["2.20", "2.21"] {
-        for timeout in [0u64, 30, i64::MAX as u64, u64::MAX] {
+        for timeout in [i64::MIN, 0, 30, i64::MAX] {
             for headers in [
                 Vec::new(),
                 vec![
@@ -202,7 +162,7 @@ fn websocket_empty_pairs_duplicate_keys_and_integer_range_are_not_capped() {
                 value.headers = headers;
                 value.timeout = timeout;
                 let row = value.to_brace();
-                let xml = decode(&row, version).unwrap();
+                let xml = write_document(&value.to_xml().unwrap(), version);
                 assert_eq!(recompile(&xml, version).unwrap(), row);
             }
         }
@@ -228,25 +188,25 @@ fn websocket_malformed_native_shapes_counts_and_flags_are_refused() {
             node = &mut node.as_list_mut().unwrap()[*index];
         }
         node.as_list_mut().unwrap()[*path.last().unwrap()] = Brace::num(9);
-        let error = decode(&bad, "2.20").unwrap_err();
+        let error = WebSocketClient::from_brace(&bad).unwrap_err();
         assert!(format!("{error:#}").contains("WebSocketClient"));
     }
     let mut bad = good.clone();
     bad.as_list_mut().unwrap().push(Brace::num(0));
-    assert!(decode(&bad, "2.20").is_err());
+    assert!(WebSocketClient::from_brace(&bad).is_err());
     let mut bad = good.clone();
     bad.as_list_mut().unwrap()[1].as_list_mut().unwrap().pop();
-    assert!(decode(&bad, "2.20").is_err());
+    assert!(WebSocketClient::from_brace(&bad).is_err());
     let mut bad = good;
     bad.as_list_mut().unwrap()[1].as_list_mut().unwrap()[6]
         .as_list_mut()
         .unwrap()[1] = Brace::num(1);
-    assert!(decode(&bad, "2.20").is_err());
+    assert!(WebSocketClient::from_brace(&bad).is_err());
 }
 
 #[test]
 fn websocket_unsupported_headers_are_refused_instead_of_dropped() {
-    let xml = decode(&client().to_brace(), "2.20").unwrap();
+    let xml = write_document(&client().to_xml().unwrap(), "2.20");
     for bad in [
         xml.replace(
             "<xr:CheckState>0</xr:CheckState>",
@@ -268,43 +228,9 @@ fn websocket_unsupported_headers_are_refused_instead_of_dropped() {
 }
 
 #[test]
-fn websocket_parsed_object_retains_headers_during_extension_build_and_audit() {
-    use ibcmd_metadata_model::metadata_model::{
-        ObjectXml, compile_object, export::decode_object, xml::MetadataXml,
-    };
-
-    for version in ["2.20", "2.21"] {
-        let expected = client().to_brace();
-        let xml = decode(&expected, version).unwrap();
-        let parsed = MetadataXml::parse(xml.as_bytes()).unwrap();
-        let export = ExportContext {
-            names: NameIndex::default(),
-            version: version.into(),
-            compat: if version == "2.20" {
-                Compat(8, 3, 27)
-            } else {
-                Compat(8, 5, 1)
-            },
-        };
-        let decoded = decode_object(Layout::KIND, &expected, &export).unwrap();
-        let context = DescriptorContext::standalone(version);
-        for element in [parsed.object().unwrap(), &decoded] {
-            let object = ObjectXml {
-                element,
-                kind: Layout::KIND,
-                uuid: CLIENT.into(),
-                name: client().header.name,
-                path: Path::new("WebSocketClients/SocketWitness.xml"),
-            };
-            assert_eq!(compile_object(&object, &context).unwrap(), expected);
-        }
-    }
-}
-
-#[test]
 fn websocket_headers_resolve_namespace_aliases_and_local_bindings_before_compilation() {
     for version in ["2.20", "2.21"] {
-        let xml = decode(&client().to_brace(), version).unwrap();
+        let xml = write_document(&client().to_xml().unwrap(), version);
         let aliases = xml
             .replace("xr:", "r:")
             .replace("xmlns:xr=", "xmlns:r=")
@@ -342,90 +268,44 @@ fn websocket_headers_resolve_namespace_aliases_and_local_bindings_before_compila
     }
 }
 
-fn archive(value: &SocketSample, with_module: bool) -> Vec<u8> {
+fn archive(value: &WebSocketClient, with_module: bool) -> Vec<u8> {
     archive_with_row(value.to_brace(), with_module)
 }
 
 fn archive_with_row(row: Brace, with_module: bool) -> Vec<u8> {
-    let mut index = ConfigIndex::default();
-    let full_name = format!("{}.{}", Layout::KIND, Layout::KIND);
-    index
-        .objects_by_uuid
-        .insert(CLIENT.to_owned(), full_name.clone());
-    index.objects.insert(
-        full_name.clone(),
-        ObjectEntry {
-            kind: Layout::KIND.to_owned(),
-            name: Layout::KIND.to_owned(),
-            uuid: CLIENT.to_owned(),
-            full_name,
-            path: PathBuf::from(format!("{}/{}.xml", Layout::FOLDER, Layout::KIND)),
-        },
-    );
-    let mut internal = String::new();
-    for (i, class) in section_class_ids().into_iter().enumerate() {
-        internal.push_str(&format!(
-            "<xr:ContainedObject><xr:ClassId>{class}</xr:ClassId><xr:ObjectId>10000000-0000-4000-8000-0000000001{:02x}</xr:ObjectId></xr:ContainedObject>",
-            i + 1
-        ));
-    }
-    let child_xml = format!("<{}>{}</{}>", Layout::KIND, Layout::KIND, Layout::KIND);
-    let xml = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
-         <MetaDataObject xmlns=\"http://v8.1c.ru/8.3/MDClasses\" xmlns:app=\"http://v8.1c.ru/8.2/managed-application/core\" xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" xmlns:xr=\"http://v8.1c.ru/8.3/xcf/readable\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" version=\"2.20\">\
-         <Configuration uuid=\"{CONFIG}\"><InternalInfo>{internal}</InternalInfo><Properties>\
-         <Name>SocketConfiguration</Name><Synonym/><Comment/><NamePrefix/><ConfigurationExtensionCompatibilityMode>Version8_3_27</ConfigurationExtensionCompatibilityMode>\
-         <DefaultRunMode>ManagedApplication</DefaultRunMode><UsePurposes><v8:Value xsi:type=\"app:ApplicationUsePurpose\">PlatformApplication</v8:Value></UsePurposes>\
-         <ScriptVariant>Russian</ScriptVariant><DefaultRoles/><Vendor/><Version/><UpdateCatalogAddress/><IncludeHelpInContents>false</IncludeHelpInContents>\
-         <UseManagedFormInOrdinaryApplication>false</UseManagedFormInOrdinaryApplication><UseOrdinaryFormInManagedApplication>false</UseOrdinaryFormInManagedApplication>\
-         <AdditionalFullTextSearchDictionaries/><CommonSettingsStorage/><ReportsUserSettingsStorage/><ReportsVariantsStorage/><FormDataSettingsStorage/>\
-         <DynamicListsUserSettingsStorage/><URLExternalDataStorage/><Content/><DefaultReportForm/><DefaultReportVariantForm/><DefaultReportSettingsForm/>\
-         <DefaultReportAppearanceTemplate/><DefaultDynamicListSettingsForm/><DefaultSearchForm/><DefaultDataHistoryChangeHistoryForm/>\
-         <DefaultDataHistoryVersionDataForm/><DefaultDataHistoryVersionDifferencesForm/><DefaultCollaborationSystemUsersChoiceForm/>\
-         <RequiredMobileApplicationPermissions/><StandaloneConfigurationRestrictionRoles/><MobileApplicationURLs/>\
-         <AllowedIncomingShareRequestTypes/><MainClientApplicationWindowMode>Normal</MainClientApplicationWindowMode><DefaultInterface/><DefaultStyle/>\
-         <DefaultLanguage/><BriefInformation/><DetailedInformation/><Copyright/><VendorInformationAddress/><ConfigurationInformationAddress/>\
-         <DataLockControlMode>Managed</DataLockControlMode><ObjectAutonumerationMode>NotAutoFree</ObjectAutonumerationMode><ModalityUseMode>DontUse</ModalityUseMode>\
-         <SynchronousPlatformExtensionAndAddInCallUseMode>DontUse</SynchronousPlatformExtensionAndAddInCallUseMode><InterfaceCompatibilityMode>Taxi</InterfaceCompatibilityMode>\
-         <DatabaseTablespacesUseMode>DontUse</DatabaseTablespacesUseMode><CompatibilityMode>Version8_3_27</CompatibilityMode><DefaultConstantsForm/>\
-         </Properties><ChildObjects>{child_xml}</ChildObjects></Configuration></MetaDataObject>"
-    );
-    let context = DescriptorContext {
-        root: PathBuf::from("."),
-        index,
-        source: ibcmd_metadata_blob::MetadataSourceContext::new(PathBuf::from(".")),
-        version: "2.20".into(),
-    };
-    let config_plain = compile_descriptor(
-        "Configuration",
-        Path::new("Configuration.xml"),
-        xml.as_bytes(),
-        &context,
-    )
-    .unwrap();
-    let facts = ConfigurationFacts {
-        uuid: CONFIG.to_owned(),
-        compatibility: 80327,
-        shape: ConfigurationShape::V68,
-        features: Vec::new(),
-    };
+    let id = ProfileId::parse("platform-8.3.27.1989").unwrap();
+    let objects = [(CONFIG, "Configuration"), (CLIENT, Layout::KIND)].map(|(uuid, kind)| {
+        let path = ObjectPath::new(vec![PathSegment::name(kind).unwrap()]).unwrap();
+        CanonicalObject::new(CanonicalObjectParts::new(
+            LogicalIdentity::new(ObjectUuid::parse(uuid).unwrap(), path.clone()),
+            MetadataKind::new(kind).unwrap(),
+            SourceProvenance::new(id.clone(), CanonicalAnchor::new(path, PropertyPath::root())),
+        ))
+        .unwrap()
+    });
+    let configuration = CanonicalConfiguration::new(objects.to_vec()).unwrap();
+    let validated = validate_configuration(&configuration).unwrap();
+    let identities = collect_bootstrap_identities(&validated).unwrap();
+    let routes = identities
+        .objects()
+        .iter()
+        .map(|object| ObjectStorageRoute::new(object.uuid(), vec![]).unwrap())
+        .collect();
+    let graph = build_bootstrap_graph(&identities, id.clone(), routes).unwrap();
+    let profiles = load_bundled_profile_registry().unwrap();
+    let profile = SpecialEntryProfile::from_effective(profiles.get(&id).unwrap()).unwrap();
+    let properties =
+        ConfigurationBodyProperties::minimal("SocketConfiguration", profile.compatibility());
     let mut elements = [
-        ("root", root_row(&facts)),
-        ("version", version_row(&facts).unwrap()),
-        (CONFIG, config_plain),
+        compile_root(&graph, &profile).unwrap(),
+        compile_version(&graph, &profile).unwrap(),
+        compile_configuration_body(&identities, &graph, &profile, &properties).unwrap(),
     ]
     .into_iter()
-    .map(|(entry_name, plain)| {
+    .map(|entry| {
         Format15Element::named(
-            entry_name,
-            Some(
-                encode_payload(
-                    PayloadEncoding::RawDeflate,
-                    &plain,
-                    ResourceLimits::default(),
-                )
-                .unwrap(),
-            ),
+            entry.target().key().as_str(),
+            Some(entry.outcome().compiled_payload().unwrap().bytes().to_vec()),
         )
     })
     .collect::<Vec<_>>();
@@ -463,7 +343,7 @@ fn report(output: Output) -> Value {
 fn export(cf: &Path, target: &Path, version: &str) -> Value {
     let result = report(
         Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
-            .args(["--telemetry", "cf", "export"])
+            .args(["cf", "export"])
             .arg(cf)
             .arg(target)
             .args(["--source-version", version])
@@ -532,7 +412,7 @@ fn websocket_public_base_free_cf_routes_keep_owner_headers_and_module_both_profi
             let rebuilt = scratch.0.join("rebuilt.cf");
             report(
                 Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
-                    .args(["--telemetry", "cf", "bootstrap"])
+                    .args(["cf", "bootstrap"])
                     .arg(&source)
                     .arg(&rebuilt)
                     .args(["--base-free", "--source-version", version])
@@ -636,7 +516,7 @@ fn websocket_current_xml_edits_and_module_body_survive_base_free_rebuild() {
         current.headers.push(("X-C".into(), "edited&value".into()));
         fs::write(
             source.join("WebSocketClients/SocketWitness.xml"),
-            decode(&current.to_brace(), version).unwrap(),
+            write_document(&current.to_xml().unwrap(), version),
         )
         .unwrap();
         let edited_module = b"\xef\xbb\xbf// Edited cleanroom module.\r\nProcedure CurrentSocket() Export\r\nEndProcedure\r\n";
@@ -648,7 +528,7 @@ fn websocket_current_xml_edits_and_module_body_survive_base_free_rebuild() {
         let rebuilt = scratch.0.join("rebuilt.cf");
         report(
             Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
-                .args(["--telemetry", "cf", "bootstrap"])
+                .args(["cf", "bootstrap"])
                 .arg(&source)
                 .arg(&rebuilt)
                 .args(["--base-free", "--source-version", version])
@@ -673,7 +553,7 @@ fn websocket_current_xml_edits_and_module_body_survive_base_free_rebuild() {
         let extracted = scratch.0.join("module-entry");
         report(
             Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
-                .args(["--telemetry", "cf", "extract"])
+                .args(["cf", "extract"])
                 .arg(&rebuilt)
                 .arg(format!("{CLIENT}.0"))
                 .arg(&extracted)
@@ -700,7 +580,7 @@ fn websocket_declared_malformed_descriptor_does_not_become_form_or_partial_xml()
         fs::write(&cf, archive_with_row(row, false)).unwrap();
         let output = scratch.0.join("output");
         let result = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
-            .args(["--telemetry", "cf", "export"])
+            .args(["cf", "export"])
             .arg(&cf)
             .arg(&output)
             .args(["--source-version", version, "--fail-on-opaque"])

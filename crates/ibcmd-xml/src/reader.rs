@@ -74,7 +74,7 @@ impl XmlReader {
     /// retaining a node for every cell of a large XML source asset.
     /// Uses the same lexical and document checks as `from_slice`.
     pub fn inspect_slice(input: &[u8]) -> Result<QName, XmlError> {
-        inspection::inspect_slice(input)
+        Ok(Self::parse(input, false)?.root().name().clone())
     }
 
     /// Inspects a complete UTF-8 source using two streaming passes.
@@ -415,7 +415,7 @@ fn valid_xml_char(value: char) -> bool {
         || ('\u{e000}'..='\u{fffd}').contains(&value)
         || ('\u{10000}'..='\u{10ffff}').contains(&value)
 }
-pub(crate) fn validate_declaration(input: &[u8], pos: usize, raw: &str) -> Result<(), XmlError> {
+fn validate_declaration(input: &[u8], pos: usize, raw: &str) -> Result<(), XmlError> {
     let content = raw
         .strip_prefix("<?xml")
         .and_then(|value| value.strip_suffix("?>"))

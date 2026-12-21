@@ -12,10 +12,9 @@ use crate::metadata_model::index::{
 };
 use crate::mssql_dump::root_family_folder;
 
-/// Original root families plus the independently supported WebSocketClient, Interface, and PaletteColor families.
-const ROOT_KINDS: [(&str, &str); 49] = [
+/// Original root families plus the independently supported WebSocketClient family.
+const ROOT_KINDS: [(&str, &str); 47] = [
     ("Role", "Roles"),
-    ("Interface", "Interfaces"),
     ("CommonTemplate", "CommonTemplates"),
     ("CommonModule", "CommonModules"),
     ("HTTPService", "HTTPServices"),
@@ -31,7 +30,6 @@ const ROOT_KINDS: [(&str, &str); 49] = [
     ("EventSubscription", "EventSubscriptions"),
     ("StyleItem", "StyleItems"),
     ("Bot", "Bots"),
-    ("PaletteColor", "PaletteColors"),
     ("CommonPicture", "CommonPictures"),
     ("ExchangePlan", "ExchangePlans"),
     ("WebService", "WebServices"),
@@ -65,14 +63,13 @@ const ROOT_KINDS: [(&str, &str); 49] = [
     ("IntegrationService", "IntegrationServices"),
 ];
 
-/// `(kind, folder)` of the remaining nested kinds.
-const NESTED_KINDS: [(&str, &str); 6] = [
+/// `(kind, folder)` of the five nested kinds the model's table also knew.
+const NESTED_KINDS: [(&str, &str); 5] = [
     ("Form", "Forms"),
     ("Template", "Templates"),
     ("Recalculation", "Recalculations"),
-    ("Cube", "Cubes"),
-    ("Table", "Tables"),
-    ("DimensionTable", "DimensionTables"),
+    ("Interface", "Interfaces"),
+    ("PaletteColor", "PaletteColors"),
 ];
 
 #[test]
@@ -127,14 +124,14 @@ fn the_table_is_exactly_the_two_it_replaced() {
         .iter()
         .map(|&(kind, folder)| (folder, kind))
         .collect();
-    assert_eq!(ROOT_COLLECTIONS.len(), 49);
+    assert_eq!(ROOT_COLLECTIONS.len(), 47);
     assert_eq!(table, expected);
     let nested: BTreeSet<_> = NESTED_COLLECTIONS.iter().copied().collect();
     let expected_nested: BTreeSet<_> = NESTED_KINDS
         .iter()
         .map(|&(kind, folder)| (folder, kind))
         .collect();
-    assert_eq!(NESTED_COLLECTIONS.len(), 6);
+    assert_eq!(NESTED_COLLECTIONS.len(), 5);
     assert_eq!(nested, expected_nested);
     // One folder per kind and one kind per folder, root and nested together.
     let all: Vec<_> = ROOT_COLLECTIONS.iter().chain(NESTED_COLLECTIONS).collect();

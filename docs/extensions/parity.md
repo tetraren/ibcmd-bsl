@@ -278,8 +278,8 @@ registers with a period adjustment among them), 1, 1 and 3 charts of accounts,
 1, 1 and 2 charts of calculation types, 5, 5 and 25 charts of characteristic
 types, 1, 1 and 2 calculation registers.
 
-`crates/ibcmd-metadata-model/src/metadata_model/slot_evidence_tests.rs`
-compiles the extension's register and four charts (`tests/fixtures/native-evidence/extension-register-slots/`,
+`src/metadata_model/slot_evidence_tests.rs` compiles the extension's register
+and four charts (`tests/fixtures/native-evidence/extension-register-slots/`,
 the native XML next to the stored rows) to their stored rows byte for byte,
 reads every scalar property back, and edits one property of each at a time,
 requiring that exactly the slot above moves; the typed compiler has one such
@@ -488,9 +488,8 @@ One writer rule came out of it: an ExtPicture with `LoadTransparent` true and no
 `TransparentPixel` is stored `{1,0,-1,-1}` (6 of 6 pictures of the extensions;
 the main-configuration corpora never have it, and the compiler refused it).
 
-The original SQL staging and activation measurements in this section cover
-8.3.27.2214. Exact 8.5.1.1150 now has the separate measured exclusive route
-described under [SQL extension import and apply](#sql-extension-import-and-apply-on-exact-builds).
+Only platform 8.3.27.2214 supports the SQL extension staging and activation
+described here (8.5 is declared unsupported for those database writes).
 This restriction does not describe standalone CFE file compilation.
 
 The root Version adapter preserves the existing component count and every
@@ -617,14 +616,17 @@ These are read off a single native sample; the evidence is in the lab folder
 * 8.5: the asset ids (one extension), `Version8_5EnableTaxi` (the one
   combination `3` + `6` on record) and the brand colour of a style (one style
   body) are read off single samples;
-* The values other than `0`/`1` of the accounting register's lock mode and full-text search are the
+* `OnBasePeriod` for `DependenceOnCalculationTypes` `2` and the values other than
+  `0`/`1` of the accounting register's lock mode and full-text search are the
   enumeration order, not observed.
 
 ## Not covered yet
 
 * the ERP УХ 8.5 corpus for the 8.5 readers (no such clone was made);
-* SQL extension publication on 8.5 builds other than exact 8.5.1.1150,
-  online/worker publication on 8.5, and binary-template (`Template.bin`) edits;
+* SQL activation of an 8.5 extension; source-only CFE compilation and file
+  editing are separate routes described above, and do not establish this;
+* the whole-tree load on the 8.5 clone (extension writes are declared
+  unsupported for 8.5) and of a binary template (`Template.bin`): no case ran;
 * adopted-form interceptor writes beyond the measured 8.3.27 no-base common
   form handler edits, including no-base After/Override command actions;
 * root Version edits outside the measured numeric dotted format/layout, other
@@ -645,8 +647,8 @@ version (`--platform`) and the output directory (empty or absent, as for the
 configuration) are the ones of `infobase config export`; the image is the
 staged one when the extension has staged rows, else the active one
 (`--image auto`). An unknown name fails; so does an extension with an opaque or
-failed storage row, after writing the tree. SQL import/apply now have the
-verified route below. Measured 2026-09-30: `_ДемоРасширение` of the БСП 8.3.27
+failed storage row, after writing the tree. `infobase config import` still
+refuses `--extension`. Measured 2026-09-30: `_ДемоРасширение` of the БСП 8.3.27
 clone (`--platform=8.3.27`) equals the native export in all 185 files, and
 `ServiceDesk` of the БСП 8.5 clone (`--platform=8.5.1`) in all 633 files
 (`ConfigDumpInfo.xml` included, compared byte for byte).
@@ -664,114 +666,3 @@ python -X utf8 F:/ibcmd/lab/05/ext/tools/left.py <run>
 # the ordinary export must not move
 bash F:/ibcmd/lab/05/ext/tools/main_regress.sh bsp8327 <run>
 ```
-
-
-## SQL extension import and apply on exact builds
-
-Issue #578 adds standard `infobase config import/apply --extension` on exact
-8.5.1.1150 and 8.3.27.2214, using the existing verified overlay and SQL CAS
-publisher. The extension must already exist and be active. Maintain its Version.
-Body, form, template and dotted Version edits retain the existing route.
-Issue #582 additionally supports measured additive extension schema updates:
-new own catalogs and independent nonperiodical information registers, an added
-attribute of an existing own document/catalog, appended enum values, and new
-non-predefined scheduled jobs. Common modules, HTTP services and subsystems can
-accompany the same update. A complete proposal is exported back and compared
-before staging; the schema plan is validated before the first staging write.
-
-Structural publication is measured for whole-infobase installation scope,
-8.3.27.2214 with active/staged configinfo 80327 and 8.5.1.1150 with 80501.
-Legacy body overlays retain their prior formats. A legacy format is never
-silently upgraded. Changes to adopted data objects, existing fields/types,
-predefined job instances, unmeasured history/register modes and unknown
-physical SQL features are refused. These are additive migrations, not a
-writer for destructive schema changes.
-
-Main common data-separation attributes do not inherit into own extension
-objects in the measured scope. They do add context columns to the registry
-and service tables: publication derives those columns from SchemaStorage(0)
-and copies the selected registry values, preserving NULL versus empty values.
-Other separator contexts remain unchanged. Own extension common attributes
-use the existing S1 catalog/document model; their contribution to new registers
-requires a separate measurement.
-
-Release-only selectors such as 8.5.1 cannot select a SQL extension writer. See the [8.5.1.1529 native twin measurement](../../openspec/changes/enable-extension-apply-851150/evidence/native-publication-851529.md).
-
-Both commands require explicit cluster/infobase IDs. Direct SQL commands use
-`rac infobase summary info`, which requires no infobase application account.
-The agent's exact build and the selected SQL database's storage fingerprint
-remain independently checked. Summary confirms the registration UUID exists
-in the selected cluster; it does **not** expose or verify its physical SQL
-server/database mapping. The caller selects that SQL target. Reports explicitly
-set `physical_database_binding_verified=false` and identify the summary evidence.
-Legacy `--infobase-user` / `--infobase-pwd` are accepted but ignored on direct
-SQL routes, even when only the password is supplied. The owned managed-worker
-route retains its authenticated exact database-registration check and reports
-`physical_database_binding_verified=true`. Direct exclusive publication grants
-no SQL-session exemptions from RAS worker PIDs: another registration may share
-the same worker. All other sessions on the selected SQL target count. Only a
-physically bound managed observation may exempt its own idle RAS sessions.
-The unbound direct LIVE path likewise requires no other actual target SQL
-sessions before publication/recovery, including idle handles; an interruption
-acknowledgment does not bypass this rule.
-For example:
-
-```text
-ibcmd-rs infobase config import --dbms=MSSQLServer --db-server=localhost --db-name=lab --platform=8.5.1.1150 --extension=MyExtension --rac=rac --ras-endpoint=localhost:1545 --cluster-id=<uuid> --infobase-id=<uuid> F:\src\MyExtension
-ibcmd-rs infobase config apply --dbms=MSSQLServer --db-server=localhost --db-name=lab --platform=8.5.1.1150 --extension=MyExtension --rac=rac --ras-endpoint=localhost:1545 --cluster-id=<uuid> --infobase-id=<uuid> --dynamic=disable
-```
-
-Use the matching exact platform and RAS target for 8.3.27.2214. Import writes
-only the selected ConfigCASSave namespace. Apply uses exclusive publication;
-`auto`, `disable` and `prompt` select it. Active client sessions, forced dynamic
-mode, forced session termination, an assumed session guard, a file infobase,
-base-free import and skipped source verification are refused. Applying with no
-stage succeeds without writing. Other extensions and the main configuration
-are preserved. No native `ibcmd` is invoked by the implementation.
-
-8.5 uses its measured registry Version and previous-rowversion transition.
-It refreshes an existing legacy `dbStruFinal` marker, but does not create one
-when absent; 8.3 retains its measured marker creation rule. Recovery retains
-this distinction. A CAS collision or stale registry rolls back the transaction.
-DDL, record copying, DBNames, SchemaStorage(1), scheduled-job service mappings,
-CAS and registry publication share one guarded transaction. Existing record IDs,
-values and references are checked during copying; SQL rowversion values are
-regenerated as they are by native restructuring. Failed scripts explicitly
-roll back. A committed structural update cannot use the registry-only recovery
-artifact, because that would detach stored data from its metadata.
-
-Synthetic native/own SQL twins change Version, own-object BSL, a form color and
-a text template while retaining an adopted object. Native re-export compares
-source bytes separately from ConfigDumpInfo.xml storage hashes. A real
-ServiceDesk twin additionally checks two successive versioned publications and
-fresh session visibility. See the immutable measurement summary in
-[the OpenSpec evidence](../../openspec/changes/enable-extension-apply-851150/evidence/native-publication.md).
-These measurements do not imply byte equality of compressed CAS records or of
-platform-maintained licensing, mobile and user-cache records.
-
-
-### Additive restructuring evidence
-
-Generated Coverage twins on both exact builds add two catalogs, four registers,
-a document decimal attribute, an enum value and a scheduled job, with code-only
-companions. Fresh sessions read prior records/references and write/read all new
-objects. Both ordinary and separated-base updates reproduce native source
-files outside derived ConfigDumpInfo.xml. Injected failures, rollback rehearsals,
-stale predicates and repeated apply are checked independently.
-See [the immutable #582 measurement](../../openspec/changes/add-extension-restructuring/evidence/native-restructure-20261025.md)
-and the pinned `extensions/restructuring` corpus. Predefined scheduled jobs
-remain an explicit refusal because their persistent activation-condition
-instance writer is not implemented.
-
-Exclusive session admission verifies server-wide SQL DMV visibility:
-`sysadmin` or the version-appropriate `VIEW SERVER STATE` (SQL2012–2019) /
-`VIEW SERVER PERFORMANCE STATE` (SQL2022+) permission. A missing/NULL
-permission or unknown/older SQL version refuses before using an empty session
-result. This requires no infobase application account.
-
-The structural writer requires SQL Server 2017+ and database compatibility
-level >=110. A separate legacy-compatible capability read precedes the modern
-catalog/ordered-aggregate queries, and unknown facts refuse without writes.
-Previously supported metadata/code-only updates retain their existing engine
-requirements. The utility does not change server or database compatibility.
-Source: [Microsoft STRING_AGG engine/compatibility requirements](https://learn.microsoft.com/en-us/sql/t-sql/functions/string-agg-transact-sql?view=sql-server-2017).

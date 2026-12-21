@@ -1,2 +1,0 @@
-﻿Procedure Probe() Export
-EndProcedure

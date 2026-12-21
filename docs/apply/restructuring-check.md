@@ -134,7 +134,7 @@ the list of plain rows (`sql::published_names`).
   harmless; an object that joins or leaves is `structure` (a registration table comes or goes).
 * **Service** (`root`, `version`, `versions`). `root` and `version` must not change (a `root` that differs from the
   stored one in the final 16-byte block of its payload only is the 8.5 platform's re-stamp, which it applies on every
-  write, and passes with a note: `crates/ibcmd-apply-check/src/apply_check/root_row.rs`, `evidence/dropin-apply/s1-acceptance-85.md`);
+  write, and passes with a note: `src/apply_check/root_row.rs`, `evidence/dropin-apply/s1-acceptance-85.md`);
   `versions` is the inventory,
   and it also gives every file a version id. A file that the staged `versions` gives another version than the
   active one (or lists as new) and that the ConfigSave does not hold means a partial stage (the native import
@@ -293,8 +293,8 @@ and are `structure` until someone does.
 |---|---|
 | `Catalog` | `UseStandardCommands`, `Autonumbering`, `CheckUnique`, `InputByString`, `PredefinedDataUpdate`, `UpdateDataHistoryImmediatelyAfterWrite`, `ExecuteAfterWriteDataHistoryVersionProcessing` |
 | `Document` | `UseStandardCommands`, `Autonumbering`, `PostInPrivilegedMode`, `UnpostInPrivilegedMode`, `RealTimePosting`, `RegisterRecordsDeletion`, `RegisterRecordsWritingOnPost`, `SequenceFilling`, `UpdateDataHistoryImmediatelyAfterWrite`, `ExecuteAfterWriteDataHistoryVersionProcessing` |
-| `Constant` | `ToolTip`, `UseStandardCommands`, `ExtendedEdit`, `FillChecking`, `MarkNegatives`, `MultiLine`, `PasswordMode`, `UpdateDataHistoryImmediatelyAfterWrite`, `ExecuteAfterWriteDataHistoryVersionProcessing` |
-| `InformationRegister` | `RecordPresentation`, `ExtendedRecordPresentation`, `UseStandardCommands`, `UpdateDataHistoryImmediatelyAfterWrite`, `ExecuteAfterWriteDataHistoryVersionProcessing` |
+| `Constant` | `UseStandardCommands`, `ExtendedEdit`, `FillChecking`, `MarkNegatives`, `MultiLine`, `PasswordMode`, `UpdateDataHistoryImmediatelyAfterWrite`, `ExecuteAfterWriteDataHistoryVersionProcessing` |
+| `InformationRegister` | `UseStandardCommands`, `UpdateDataHistoryImmediatelyAfterWrite`, `ExecuteAfterWriteDataHistoryVersionProcessing` |
 | `Enum`, `AccumulationRegister`, `AccountingRegister`, `CalculationRegister`, `ChartOfAccounts`, `ChartOfCharacteristicTypes`, `ChartOfCalculationTypes`, `ExchangePlan`, `BusinessProcess`, `Task` | `UseStandardCommands` |
 | `Configuration` | `Version`, `Vendor`, `UpdateCatalogAddress`, `Copyright`, `BriefInformation`, `DetailedInformation`, `VendorInformationAddress`, `ConfigurationInformationAddress` |
 | `DocumentJournal` | none (the probe of its `UseStandardCommands` made the platform rebuild a registration table) |
@@ -304,10 +304,10 @@ and are `structure` until someone does.
 
 * **Attributes, dimensions, resources, columns, accounting flags, addressing attributes, parameters**: adding,
   dropping or moving one is `structure`; a property is harmless when it is one of `Name` (a rename: the column is
-  named by a number), `Synonym`, `Comment`, `ToolTip`, `Format`, `EditFormat`, `FillChecking`, `QuickChoice`, `ChoiceHistoryOnInput`,
+  named by a number), `Synonym`, `Comment`, `ToolTip`, `FillChecking`, `QuickChoice`, `ChoiceHistoryOnInput`,
   `CreateOnInput`, `MultiLine`, `PasswordMode`, `ExtendedEdit`, `MarkNegatives`, `FillFromFillingValue`,
   `FullTextSearch`, `ChoiceFoldersAndItems`, `DenyIncompleteValues`. Anything else (`Type`, `Indexing`, `Use`,
-  `DataHistory`, `Master`, `MainFilter`, `Length`, ...) is `structure`.
+  `DataHistory`, `Master`, `MainFilter`, `Format`, `Length`, ...) is `structure`.
 * **Standard attributes** (`Code`, `Description`, `Parent`, ...): the same list of properties.
 * **Tabular sections**: adding, dropping or moving one is `structure`; `Name`, `Synonym`, `Comment`, `ToolTip`,
   `FillChecking` and the same list of properties of its own attributes and standard attributes are harmless; adding
@@ -598,7 +598,7 @@ Things to read in the table:
 Every descriptor of every corpus exports, with the metadata model, to exactly the bytes the native export wrote
 (`descriptors_compared: 0`: nothing had to be parsed and diffed). The objects, the kinds and the dialect (2.20 and
 2.21) all match: the model decodes the four configurations completely, and a tree that is an export of its database
-gives no reason. `cargo test -p ibcmd-apply-check apply_check::corpus_tests -- --ignored`
+gives no reason. `cargo test -p ibcmd-rs --lib --no-default-features apply_check::corpus_tests -- --ignored`
 repeats it (the trees against themselves; a sample of every seventh metadata file rewritten by the model's writer
 and compared with the original, to make the check parse and diff real files; the БСП export against its database
 when `IBCMD_RS_APPLY_CHECK_DB` names one).
@@ -744,9 +744,9 @@ ibcmd-rs mssql-apply-check --database ibcmd_rs_04_rcheck_bsp_b2 --tree F:\path\t
 ibcmd-rs apply-check-trees --old F:\path\to\export --new F:\path\to\edited --json
 ```
 
-Tests: `cargo test -p ibcmd-apply-check` (129 tests: every rule with synthetic XML, the
-row check with fake rows, the modes on synthetic trees, the upgrade proof, the S1 classification and its matrix; 6 more
-are the ignored lab-corpus tests below); `... apply_check::corpus_tests -- --ignored` for the reference exports (6.4); `... apply_check::s1h -- --ignored`
+Tests: `cargo test -p ibcmd-rs --lib --no-default-features apply_check` (115 tests: every rule with synthetic XML, the
+row check with fake rows, the modes on synthetic trees, the upgrade proof, the S1 classification and its matrix);
+`... apply_check::corpus_tests -- --ignored` for the reference exports (6.4); `... apply_check::s1h -- --ignored`
 for the a2 image (3.6; the rows are the lab's `fixtures/nat_a2` and `fixtures/nat_a2_base`).
 
 ## 10. What the own restructuring takes of a verdict (S1, #404)

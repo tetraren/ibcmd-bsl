@@ -259,11 +259,6 @@
 какой она станет, выгружается в памяти и сравнивается с папкой. Загрузка
 **заменяет** содержимое ConfigSave, поэтому нужен `confirm: true`; применяет её
 `ibcmd infobase config apply`. Объект может быть новым (его ещё нет в базе).
-У каждой подтверждённой загрузки отдельный процесс компиляции: его кэш
-базовых строк и поколений принадлежит одному запросу. Целевая база, параметры
-проверки и учётные данные поступают через анонимный канал. Процесс использует
-ту же политику проверки сертификата сервера, что и соединение редактора.
-При потере ответа необходимо проверить ConfigSave перед новой загрузкой.
 Результат: `{"report": <отчёт mssql-stage-source-objects>}`. Ошибки: `-32013`
 (папка строк), `-32015` (нет `confirm`), `-32014`.
 
@@ -275,12 +270,6 @@
 
 Файл объекта так, как его выгрузила бы база, без записи на диск (выгрузка
 объекта в память, дальше из кэша).
-
-Для модуля `CommonModule` можно передать `objectId` (UUID из `tree/children`).
-Сервер проверяет, что UUID по-прежнему принадлежит запрошенному пути.
-Устаревший UUID требует обновить дерево. На активном SQL без динамического
-обновления запрос с UUID читает только строки этого объекта и служебные
-строки конфигурации.
 
 ```json
 {"path": "CommonForms/ФормаСлева/Ext/Form/Module.bsl", "object": "CommonForm.ФормаСлева",
@@ -294,16 +283,6 @@
 объекта), `-32012`.
 
 ### `config/pending`
-
-С протокола 1.5 необязательный параметр `presenceOnly: true` запрашивает
-только наличие стадированных строк. В SQL Server это один запрос числа
-различных FileName в ConfigSave через соединение выбранной базы. Части одного
-файла считаются одной строкой. Ответ содержит `pending`, `stagedRows`,
-`conclusive: true` и `needsRestructuring: null`. Ошибка чтения возвращается
-как ошибка RPC. Для проверки реструктуризации параметр опускают.
-Строка состояния расширения читает только `pending` и `conclusive`.
-Сервер 1.4 пропускает новый параметр и возвращает подробный ответ,
-который эта версия расширения также понимает.
 
 ```json
 {"infobase": "erp"}
@@ -403,7 +382,10 @@
 
 ## 11. Ограничения прототипа
 
-- SQL-прогон через stdio, профиль базы и границы измерений приведены в [свидетельстве](sql-rpc-evidence.md).
+- `objects/import` и `config/pending` подключены к функциям загрузки и
+  проверки, но проверены только отказом на папке строк: SQL Server в тестах
+  нет. Путь SQL Server у остальных методов — тот же код выгрузки, что у
+  `mssql-dump-config --database`, но тоже без теста в этой задаче.
 - На SQL Server каждый запрос читает заголовки всех строк Config и строку
   `versions` (ERP УХ: около 150 тысяч заголовков) — цена проверки
   согласованности. Дальше — хранить отпечаток строки `DynamicallyUpdated` и
@@ -412,32 +394,3 @@
 - Запросы выполняются по одному: дешёвый запрос ждёт долгого (его можно
   отменить).
 - Расширения конфигурации (ConfigCAS) сервер пока не показывает.
-
-
-### Editor protocol 1.3: apply (#384)
-
-`config/pending` also accepts connected file databases: `pending`,
-`stagedRows`, and `conclusive: true` describe CONFIGSAVE row presence;
-`needsRestructuring: null` makes no structural compatibility assertion.
-
-`config/apply/prepare {infobase}` is read-only. It returns `backend`,
-`modes: ["exclusive"]` and `warning`. For a file database the backend is
-`external-native`, with the resolved connected `dbPath` and bound `platform`.
-The client asks for explicit consent and invokes the configured native tool;
-the server never launches it. For SQL the backend is `own`.
-
-`config/apply {infobase, mode: "exclusive", confirm: true, recoveryDir}`
-uses the existing own SQL backend and returns `{backend: "own", report}`.
-`recoveryDir` is absolute; each operation retains its own UUID child directory.
-Missing consent returns `-32015`; unsupported mode/invalid parameters return
-`-32602`; file/offline sources return `-32013`. Native execution is not an
-RPC server capability. No assumed exclusivity, structural override, session
-termination or dynamic mode is exposed by this method.
-
-Cancellation is checked before acquiring work, after acquiring the shared
-operation lock, after planning, and before SQL publication. It cannot interrupt
-an already executing SQL transaction. Clients must treat lost/cancelled replies
-after execution starts as uncertain, then refresh pending/recovery state before
-retrying. A completed transaction is not labelled cancelled after publication.
-The extension logs fixed apply lifecycle messages instead of forwarding raw
-native/server output which may contain private data.

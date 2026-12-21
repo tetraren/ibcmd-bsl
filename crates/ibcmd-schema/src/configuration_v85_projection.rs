@@ -91,7 +91,7 @@ pub fn default_property(name: &str) -> Option<ConfigurationPropertyEvidencedDefa
 /// Whether the XML reading edition names this projection. Layout selection
 /// remains the caller's responsibility and must already be 67 or 68.
 pub fn supports_xml_dialect(dialect: &str) -> bool {
-    matches!(dialect, "2.21" | "2.22")
+    dialect == "2.21"
 }
 
 #[cfg(test)]

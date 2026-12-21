@@ -10,10 +10,8 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-#[cfg(test)]
-mod directory_census_tests;
 mod files;
-use files::{DirectoryWitness, FileIdentity, OriginalFile, RootAnchor};
+use files::{FileIdentity, OriginalFile, RootAnchor};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -27,13 +25,6 @@ pub struct SourceInventoryLimits {
     pub max_files: usize,
     pub max_file_bytes: u64,
     pub max_total_bytes: u64,
-}
-
-/// Optional traversal bounds retained by held custody and every revalidation.
-#[derive(Clone, Copy, Debug)]
-pub struct SourceTraversalLimits {
-    pub max_entries: usize,
-    pub max_depth: usize,
 }
 
 impl Default for SourceInventoryLimits {
@@ -137,101 +128,11 @@ impl CensusAdmission {
     }
 }
 
-// A logical retention budget, not a measurement of allocator/RSS overhead.
-// Legacy callers keep their existing depth admission but now refuse extreme
-// census metadata before retaining an authoritative filesystem inventory.
-const MAX_CENSUS_ENTRIES: usize = 500_000;
-const MAX_CENSUS_METADATA_BYTES: usize = 64 * 1024 * 1024;
-const CENSUS_INDEX_BOOKKEEPING_BYTES: usize = 128;
-
+/// Immutable, alias-safe inventory of every file under a source root.
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct SourceDirectoryMember {
-    path: String,
-    witness: DirectoryWitness,
-}
-
-#[derive(Clone, Debug)]
-enum DirectoryCensus {
-    Unbound,
-    Filesystem(Arc<BTreeMap<String, SourceDirectoryMember>>),
-}
-
-#[derive(Clone, Copy)]
-enum CensusMemberKind {
-    File,
-    Directory,
-}
-
-struct CensusRetentionBudget {
-    entries_left: usize,
-    metadata_left: usize,
-}
-impl CensusRetentionBudget {
-    fn new(entries: usize, metadata: usize) -> Self {
-        Self {
-            entries_left: entries,
-            metadata_left: metadata,
-        }
-    }
-
-    fn charge(
-        kind: CensusMemberKind,
-        path_bytes: usize,
-        key_bytes: usize,
-    ) -> Result<usize, SourceChangeError> {
-        let value_bytes = match kind {
-            CensusMemberKind::File => std::mem::size_of::<SourceFileDigest>(),
-            CensusMemberKind::Directory => std::mem::size_of::<SourceDirectoryMember>(),
-        };
-        path_bytes
-            .checked_add(key_bytes)
-            .and_then(|bytes| bytes.checked_add(std::mem::size_of::<String>()))
-            .and_then(|bytes| bytes.checked_add(value_bytes))
-            .and_then(|bytes| bytes.checked_add(CENSUS_INDEX_BOOKKEEPING_BYTES))
-            .ok_or(SourceChangeError::InventoryLimit(
-                "filesystem census metadata size overflow",
-            ))
-    }
-
-    fn admit(
-        &mut self,
-        kind: CensusMemberKind,
-        path_bytes: usize,
-        key_bytes: usize,
-    ) -> Result<(), SourceChangeError> {
-        let entries = self
-            .entries_left
-            .checked_sub(1)
-            .ok_or(SourceChangeError::InventoryLimit(
-                "filesystem census entry count",
-            ))?;
-        let charge = Self::charge(kind, path_bytes, key_bytes)?;
-        let metadata =
-            self.metadata_left
-                .checked_sub(charge)
-                .ok_or(SourceChangeError::InventoryLimit(
-                    "filesystem census metadata bytes",
-                ))?;
-        self.entries_left = entries;
-        self.metadata_left = metadata;
-        Ok(())
-    }
-}
-
-/// Immutable, alias-safe semantic file inventory. Filesystem captures also
-/// carry private directory provenance, which semantic equality cannot grant.
-#[derive(Clone, Debug)]
 pub struct SourceInventory {
     by_windows_key: BTreeMap<String, SourceFileDigest>,
-    directories: DirectoryCensus,
 }
-
-impl PartialEq for SourceInventory {
-    fn eq(&self, other: &Self) -> bool {
-        self.by_windows_key == other.by_windows_key
-    }
-}
-impl Eq for SourceInventory {}
 
 impl SourceInventory {
     pub fn from_files(files: Vec<SourceFileDigest>) -> Result<Self, SourceChangeError> {
@@ -246,10 +147,7 @@ impl SourceInventory {
             }
             by_windows_key.insert(key, file);
         }
-        Ok(Self {
-            by_windows_key,
-            directories: DirectoryCensus::Unbound,
-        })
+        Ok(Self { by_windows_key })
     }
 
     pub fn files(&self) -> impl ExactSizeIterator<Item = &SourceFileDigest> {
@@ -260,7 +158,6 @@ impl SourceInventory {
     /// It carries no retained body or original-file capability.
     pub(crate) fn digest_projection(&self) -> Self {
         let mut projection = self.clone();
-        projection.directories = DirectoryCensus::Unbound;
         for member in projection.by_windows_key.values_mut() {
             member.verified_bytes = None;
             member.original = None;
@@ -271,17 +168,6 @@ impl SourceInventory {
     pub fn file(&self, path: &str) -> Result<Option<&SourceFileDigest>, SourceChangeError> {
         let path = normalize_relative_path(path)?;
         Ok(self.by_windows_key.get(&windows_path_key(&path)))
-    }
-
-    fn require_same_directories(&self, other: &Self) -> Result<(), SourceChangeError> {
-        match (&self.directories, &other.directories) {
-            (DirectoryCensus::Filesystem(before), DirectoryCensus::Filesystem(after))
-                if before.as_ref() == after.as_ref() =>
-            {
-                Ok(())
-            }
-            _ => Err(SourceChangeError::HeldRootChanged),
-        }
     }
 }
 
@@ -294,14 +180,13 @@ pub struct HeldSourceRoot {
     canonical_root: PathBuf,
     baseline: SourceInventory,
     admission: CensusAdmission,
-    traversal: Option<SourceTraversalLimits>,
     anchor: Arc<RootAnchor>,
     consumed: Mutex<BTreeMap<String, ConsumedSourceFile>>,
 }
 
 #[derive(Debug)]
 struct ConsumedSourceFile {
-    witness: files::OriginalFileWitness,
+    original: Arc<OriginalFile>,
     bytes: Arc<Vec<u8>>,
 }
 
@@ -316,38 +201,6 @@ impl fmt::Debug for HeldSourceRoot {
     }
 }
 
-/// The compiler's source context (`module_blob::MetadataSourceContext`)
-/// reads a held tree through this. Each method calls the inherent method of
-/// the same name (a type-relative path picks the inherent method over the
-/// trait's) and converts its `SourceChangeError` the way `?` does, so the
-/// error the context returns is this tree's own and downcasts to it.
-impl crate::module_blob::OriginalSourceTree for HeldSourceRoot {
-    fn canonical_root(&self) -> &Path {
-        HeldSourceRoot::canonical_root(self)
-    }
-
-    fn original_digests(&self) -> Option<ibcmd_metadata_blob::OriginalSourceDigests<'_>> {
-        Some(Box::new(
-            self.baseline
-                .files()
-                .map(|file| (file.path.as_str(), &file.sha256)),
-        ))
-    }
-
-    fn read_original_path(&self, path: &Path) -> anyhow::Result<Arc<Vec<u8>>> {
-        HeldSourceRoot::read_original_path(self, path).map_err(|error| match error {
-            SourceChangeError::SelectedBodyDoesNotExist(_) => {
-                std::io::Error::new(std::io::ErrorKind::NotFound, error).into()
-            }
-            _ => error.into(),
-        })
-    }
-
-    fn require_unchanged(&self) -> anyhow::Result<()> {
-        Ok(HeldSourceRoot::require_unchanged(self)?)
-    }
-}
-
 impl HeldSourceRoot {
     pub fn open(root: &Path, limits: SourceInventoryLimits) -> Result<Self, SourceChangeError> {
         validate_limits(limits)?;
@@ -357,27 +210,6 @@ impl HeldSourceRoot {
             canonical_root,
             CensusAdmission::CallerBudget(limits),
             &BTreeSet::new(),
-            None,
-        )
-    }
-
-    /// Bound actual custody capture, including directory-only trees. These
-    /// bounds also apply to final census and all later captures.
-    pub fn open_with_traversal_limits(
-        root: &Path,
-        limits: SourceInventoryLimits,
-        traversal: SourceTraversalLimits,
-    ) -> Result<Self, SourceChangeError> {
-        validate_limits(limits)?;
-        if traversal.max_entries == 0 || traversal.max_depth == 0 {
-            return Err(SourceChangeError::InvalidInventoryLimits);
-        }
-        Self::open_with_admission(
-            root,
-            canonical_directory(root)?,
-            CensusAdmission::CallerBudget(limits),
-            &BTreeSet::new(),
-            Some(traversal),
         )
     }
 
@@ -386,16 +218,14 @@ impl HeldSourceRoot {
         canonical_root: PathBuf,
         admission: CensusAdmission,
         retained: &BTreeSet<String>,
-        traversal: Option<SourceTraversalLimits>,
     ) -> Result<Self, SourceChangeError> {
         let anchor = RootAnchor::open(&canonical_root)?;
-        let baseline = capture_inventory(&anchor, admission, retained, traversal)?;
+        let baseline = capture_inventory(&anchor, admission, retained)?;
         Ok(Self {
             requested_root: root.to_owned(),
             canonical_root,
             baseline,
             admission,
-            traversal,
             anchor,
             consumed: Mutex::new(BTreeMap::new()),
         })
@@ -411,7 +241,6 @@ impl HeldSourceRoot {
             canonical_directory(root)?,
             CensusAdmission::OriginalSource,
             &candidate_retention_paths(&selected),
-            None,
         )
     }
 
@@ -423,7 +252,6 @@ impl HeldSourceRoot {
             canonical_directory(root)?,
             CensusAdmission::OriginalSource,
             &BTreeSet::new(),
-            None,
         )
     }
 
@@ -437,9 +265,7 @@ impl HeldSourceRoot {
                 .baseline
                 .file(path)?
                 .ok_or(SourceChangeError::HeldRootChanged)?;
-            let current = self.anchor.open_file(path)?;
-            current.require_witness(&consumed.witness)?;
-            current.require_digest(&expected.sha256)?;
+            consumed.original.require_digest(&expected.sha256)?;
         }
         drop(consumed);
         for source in self.baseline.files() {
@@ -448,7 +274,6 @@ impl HeldSourceRoot {
             }
         }
         let current = self.capture_current()?;
-        self.baseline.require_same_directories(&current)?;
         if self.baseline.files().len() != current.files().len() {
             return Err(SourceChangeError::HeldRootChanged);
         }
@@ -488,8 +313,7 @@ impl HeldSourceRoot {
             .map_err(|e| SourceChangeError::Io(e.to_string()))?;
         if let Some(consumed) = consumed.get(path) {
             // Immutable returned bytes remain bound to the original digest;
-            // require_unchanged reopens anchored names and validates stamps, ancestry
-            // and digests once at the publication gate.
+            // require_unchanged checks originals once at the publication gate.
             return Ok(consumed.bytes.clone());
         }
         let original = match &source.original {
@@ -514,7 +338,7 @@ impl HeldSourceRoot {
         consumed.insert(
             path.to_owned(),
             ConsumedSourceFile {
-                witness: original.witness(),
+                original,
                 bytes: bytes.clone(),
             },
         );
@@ -603,12 +427,7 @@ impl HeldSourceRoot {
         if !held_root_paths_equal(&current_root, &self.canonical_root) {
             return Err(SourceChangeError::HeldRootChanged);
         }
-        capture_inventory(
-            &self.anchor,
-            self.admission,
-            &BTreeSet::new(),
-            self.traversal,
-        )
+        capture_inventory(&self.anchor, self.admission, &BTreeSet::new())
     }
 
     pub fn classify_current(
@@ -629,7 +448,7 @@ impl HeldSourceRoot {
         // a retargeted ancestor must never supply selected-path authority.
         let selected = resolve_selected_path(&self.canonical_root, selected_path)?;
         let retention = candidate_retention_paths(&selected);
-        let current = capture_inventory(&self.anchor, self.admission, &retention, self.traversal)?;
+        let current = capture_inventory(&self.anchor, self.admission, &retention)?;
         classify_source_change(&self.baseline, &current, &selected, target, mode)
     }
 }
@@ -883,9 +702,6 @@ fn candidate_retention_paths(selected: &str) -> BTreeSet<String> {
         paths.insert(windows_path_key(&format!(
             "{template_dir}/Ext/Template.txt"
         )));
-        paths.insert(windows_path_key(&format!(
-            "{template_dir}/Ext/Template.bin"
-        )));
         // A trailing slash denotes a retained resource subtree, not a file.
         paths.insert(windows_path_key(&format!("{template_dir}/Ext/Template/")));
     }
@@ -970,14 +786,11 @@ fn classify_supported_body(
     let parts = path.split('/').collect::<Vec<_>>();
     if let Some(template_dir) = measured_template_dir(&parts) {
         let descriptor = format!("{template_dir}.xml");
-        let is_common = parts[0] == "CommonTemplates";
-        if !is_common {
-            require_existing(
-                inventory,
-                &format!("{}/{}.xml", parts[0], parts[1]),
-                "top-level metadata owner descriptor",
-            )?;
-        }
+        require_existing(
+            inventory,
+            &format!("{}/{}.xml", parts[0], parts[1]),
+            "top-level metadata owner descriptor",
+        )?;
         require_existing(inventory, &descriptor, "template descriptor")?;
         let file = inventory
             .file(&descriptor)?
@@ -987,32 +800,28 @@ fn classify_supported_body(
             .ok_or_else(|| SourceChangeError::UnverifiedSourceBytes(descriptor.clone()))?;
         let properties = crate::module_blob::parse_simple_metadata_xml_properties(xml)
             .map_err(|error| SourceChangeError::Io(error.to_string()))?;
-        use crate::compiler::bodies::template::TemplateKind;
         let kind = crate::module_blob::parse_template_type_from_xml(xml)
-            .map_err(|error| SourceChangeError::Io(error.to_string()))?
-            .and_then(|kind| TemplateKind::parse(&kind).ok())
-            .ok_or_else(|| SourceChangeError::UnsupportedSourcePath(path.to_owned()))?;
-        let measured_pair = match parts[0] {
-            "CommonTemplates" => true,
-            "Reports" => kind == TemplateKind::SpreadsheetDocument,
-            "DataProcessors" => kind == TemplateKind::HtmlDocument,
-            "ExchangePlans" => kind == TemplateKind::TextDocument,
-            "Catalogs" => kind == TemplateKind::DataCompositionSchema,
-            _ => false,
+            .map_err(|error| SourceChangeError::Io(error.to_string()))?;
+        let expected = match parts[0] {
+            "Reports" => "SpreadsheetDocument",
+            "DataProcessors" => "HTMLDocument",
+            "ExchangePlans" => "TextDocument",
+            _ => unreachable!("measured_template_dir restricts parent kinds"),
         };
-        let descriptor_kind = if is_common {
-            "CommonTemplate"
-        } else {
-            "Template"
-        };
-        if properties.kind != descriptor_kind || !measured_pair {
+        if properties.kind != "Template" || kind.as_deref() != Some(expected) {
             return Err(SourceChangeError::UnsupportedSourcePath(path.to_owned()));
         }
-        let body = format!("{template_dir}/Ext/{}", kind.source_file());
+        let body = format!(
+            "{template_dir}/Ext/Template.{}",
+            if expected == "TextDocument" {
+                "txt"
+            } else {
+                "xml"
+            }
+        );
         require_existing(inventory, &body, "template body")?;
-        let body_file = inventory.file(&body)?.expect("required body exists");
-        let mut source_paths = vec![body_file.path.clone()];
-        if kind == TemplateKind::HtmlDocument {
+        let mut source_paths = vec![inventory.file(&body)?.unwrap().path.clone()];
+        if expected == "HTMLDocument" {
             let prefix = windows_path_key(&format!("{template_dir}/Ext/Template/"));
             source_paths.extend(
                 inventory
@@ -1020,30 +829,6 @@ fn classify_supported_body(
                     .filter(|file| windows_path_key(file.path()).starts_with(&prefix))
                     .map(|file| file.path.clone()),
             );
-        }
-        if kind == TemplateKind::DataCompositionSchema {
-            let bytes = body_file
-                .verified_bytes()
-                .ok_or_else(|| SourceChangeError::UnverifiedSourceBytes(body.clone()))?;
-            let xml = std::str::from_utf8(bytes)
-                .map_err(|error| SourceChangeError::Io(format!("{body}: {error}")))?;
-            let has_companion =
-                ibcmd_compiler::compiler::bodies::dcs_2_21::has_absolute_png_companion(xml)
-                    .map_err(|error| SourceChangeError::Io(format!("{body}: {error:#}")))?;
-            if has_companion {
-                let picture = format!(
-                    "{template_dir}/Ext/Template/{}",
-                    ibcmd_schema::DCS_PICTURE_PNG_FILE
-                );
-                require_existing(inventory, &picture, "DCS picture companion")?;
-                source_paths.push(
-                    inventory
-                        .file(&picture)?
-                        .expect("required companion exists")
-                        .path
-                        .clone(),
-                );
-            }
         }
         if !source_paths
             .iter()
@@ -1115,75 +900,36 @@ fn classify_supported_body(
     })
 }
 
+/// Closed source projection of the three parent/type pairs measured by the
+/// native C1 control. Other template kinds and nested forms remain unmeasured.
 fn measured_template_dir(parts: &[&str]) -> Option<String> {
-    let owner_len = match parts {
-        ["CommonTemplates", _, "Ext", ..] => 2,
-        [
-            "Reports" | "DataProcessors" | "ExchangePlans" | "Catalogs",
-            _,
-            "Templates",
-            _,
-            "Ext",
-            ..,
-        ] => 4,
-        _ => return None,
-    };
-    match &parts[owner_len + 1..] {
-        ["Template.xml" | "Template.txt" | "Template.bin"] | ["Template", _, ..] => {
-            Some(parts[..owner_len].join("/"))
-        }
-        _ => None,
-    }
+    (parts.len() >= 6
+        && matches!(parts[0], "Reports" | "DataProcessors" | "ExchangePlans")
+        && parts[2] == "Templates"
+        && parts[4] == "Ext"
+        && (parts.len() == 6 && matches!(parts[5], "Template.xml" | "Template.txt")
+            || parts.len() >= 7 && parts[5] == "Template"))
+        .then(|| parts[..4].join("/"))
 }
 
-pub(crate) fn is_template_source_path(path: &str) -> bool {
-    measured_template_dir(&path.split('/').collect::<Vec<_>>()).is_some()
-}
-
-pub(crate) fn is_measured_configuration_module_source(path: &str) -> bool {
-    matches!(
-        path,
-        "Ext/ManagedApplicationModule.bsl" | "Ext/ExternalConnectionModule.bsl"
-    )
-}
-
-/// Source paths whose owner/body layouts have native publication evidence.
-/// This is an early route check, not ownership or codec admission.
+/// Source paths whose owner/body layouts have native lifetime evidence on
+/// 8.3.27.2214. This is an early route check, not ownership or codec admission.
 pub(crate) fn measured_main_source_path(path: &str) -> bool {
     let parts = path.split('/').collect::<Vec<_>>();
     if measured_template_dir(&parts).is_some() {
         return true;
     }
-    if let Some(len) = managed_form_dir_len(&parts) {
-        return len == 2 || !matches!(parts[0], "Enums" | "FilterCriteria");
+    if managed_form_dir_len(&parts) == Some(2) {
+        return true;
     }
     let Some((owner, file)) = generic_module_owner(&parts) else {
         return false;
     };
-    if owner.is_empty() {
-        return is_measured_configuration_module_source(path);
-    }
-    if matches!(owner, ["CalculationRegisters", _, "Recalculations", _]) {
-        return file == "RecordSetModule.bsl";
-    }
     let [collection, _] = owner else {
         return false;
     };
     match file {
-        "Module.bsl" => matches!(
-            *collection,
-            "CommonModules" | "HTTPServices" | "WebServices"
-        ),
-        "ValueManagerModule.bsl" => *collection == "Constants",
-        "RecordSetModule.bsl" => matches!(
-            *collection,
-            "InformationRegisters"
-                | "AccumulationRegisters"
-                | "AccountingRegisters"
-                | "CalculationRegisters"
-                | "Sequences"
-        ),
-        "CommandModule.bsl" => *collection == "CommonCommands",
+        "Module.bsl" => *collection == "CommonModules",
         "ObjectModule.bsl" => matches!(
             *collection,
             "Catalogs"
@@ -1215,8 +961,6 @@ pub(crate) fn measured_main_source_path(path: &str) -> bool {
                 | "DocumentJournals"
                 | "InformationRegisters"
                 | "AccumulationRegisters"
-                | "AccountingRegisters"
-                | "CalculationRegisters"
         ),
         _ => false,
     }
@@ -1319,9 +1063,6 @@ fn module_owner_is_supported(owner: &[&str], file_name: &str) -> bool {
                 | "ManagedApplicationModule.bsl"
                 | "SessionModule.bsl"
         );
-    }
-    if matches!(owner, ["CalculationRegisters", _, "Recalculations", _]) {
-        return file_name == "RecordSetModule.bsl";
     }
     let (collection, is_top_level_owner, is_owned_command) = match owner {
         [collection, _name] => (Some(*collection), true, false),
@@ -1459,73 +1200,43 @@ fn require_existing(
     Ok(())
 }
 
-fn require_distinct_source_member(
-    files: &BTreeMap<String, SourceFileDigest>,
-    directories: &BTreeMap<String, SourceDirectoryMember>,
-    key: &str,
-    path: &str,
-) -> Result<(), SourceChangeError> {
-    let previous = files.get(key).map(|file| file.path.as_str()).or_else(|| {
-        directories
-            .get(key)
-            .map(|directory| directory.path.as_str())
-    });
-    if let Some(previous) = previous {
-        return Err(SourceChangeError::WindowsPathCollision {
-            first: previous.to_owned(),
-            second: path.to_owned(),
-        });
-    }
-    Ok(())
-}
-
 fn capture_inventory(
     anchor: &Arc<RootAnchor>,
     admission: CensusAdmission,
     retain_bytes: &BTreeSet<String>,
-    traversal: Option<SourceTraversalLimits>,
 ) -> Result<SourceInventory, SourceChangeError> {
-    let mut files = BTreeMap::<String, SourceFileDigest>::new();
-    let mut directories = BTreeMap::<String, SourceDirectoryMember>::new();
+    let mut files = Vec::new();
     let mut total = 0_u64;
     let mut identities = BTreeSet::new();
-    let mut entries = 0usize;
-    let mut retention = CensusRetentionBudget::new(
-        traversal.map_or(MAX_CENSUS_ENTRIES, |limits| {
-            limits.max_entries.min(MAX_CENSUS_ENTRIES)
-        }),
-        MAX_CENSUS_METADATA_BYTES,
-    );
-    // The extra level is visited only to reject it; never silently truncate a
-    // census at max_depth and accidentally authorize an incomplete tree.
-    let walker = WalkDir::new(&anchor.path)
-        .follow_links(false)
-        // WalkDir closes old iterators by eagerly collecting their remainder.
-        // Keep every admitted ancestor open so hidden allocation cannot run
-        // ahead of the per-entry budget/cancellation checks.
-        .max_open(traversal.map_or(10, |limits| limits.max_depth.saturating_add(2)))
-        .max_depth(traversal.map_or(usize::MAX, |limits| limits.max_depth.saturating_add(1)));
-    for entry in walker {
-        crate::cancel::check().map_err(SourceChangeError::Cancelled)?;
+    let mut directory_spellings = BTreeMap::<String, String>::new();
+    for entry in WalkDir::new(&anchor.path).follow_links(false) {
         let entry = entry.map_err(|error| SourceChangeError::Io(error.to_string()))?;
         if entry.path() == anchor.path {
             continue;
-        }
-        entries = entries
-            .checked_add(1)
-            .ok_or(SourceChangeError::InventoryLimit("entry count overflow"))?;
-        if let Some(limits) = traversal {
-            if entries > limits.max_entries {
-                return Err(SourceChangeError::InventoryLimit("directory entry count"));
-            }
-            if entry.depth() > limits.max_depth {
-                return Err(SourceChangeError::InventoryLimit("directory depth"));
-            }
         }
         if entry.file_type().is_symlink() || path_has_reparse_attribute(entry.path())? {
             return Err(SourceChangeError::LinkOrReparsePoint(
                 entry.path().display().to_string(),
             ));
+        }
+        if entry.file_type().is_dir() {
+            let relative = path_to_slash(
+                entry
+                    .path()
+                    .strip_prefix(&anchor.path)
+                    .map_err(|error| SourceChangeError::Io(error.to_string()))?,
+            )?;
+            let key = windows_path_key(&relative);
+            if let Some(first) = directory_spellings.insert(key, relative.clone()) {
+                return Err(SourceChangeError::WindowsPathCollision {
+                    first,
+                    second: relative,
+                });
+            }
+            continue;
+        }
+        if !entry.file_type().is_file() {
+            return Err(SourceChangeError::Io("nonregular source member".to_owned()));
         }
         let relative = path_to_slash(
             entry
@@ -1533,23 +1244,6 @@ fn capture_inventory(
                 .strip_prefix(&anchor.path)
                 .map_err(|e| SourceChangeError::Io(e.to_string()))?,
         )?;
-        let key = windows_path_key(&relative);
-        require_distinct_source_member(&files, &directories, &key, &relative)?;
-        if entry.file_type().is_dir() {
-            retention.admit(CensusMemberKind::Directory, relative.len(), key.len())?;
-            let witness = anchor.directory_witness(&relative)?;
-            directories.insert(
-                key,
-                SourceDirectoryMember {
-                    path: relative,
-                    witness,
-                },
-            );
-            continue;
-        }
-        if !entry.file_type().is_file() {
-            return Err(SourceChangeError::Io("nonregular source member".to_owned()));
-        }
         let original = Arc::new(anchor.open_file(&relative)?);
         total = total
             .checked_add(original.length())
@@ -1559,12 +1253,12 @@ fn capture_inventory(
             .checked_add(1)
             .ok_or(SourceChangeError::InventoryLimit("file count overflow"))?;
         admission.check(count, original.length(), total)?;
-        retention.admit(CensusMemberKind::File, relative.len(), key.len())?;
         if !identities.insert(original.identity()) {
             return Err(SourceChangeError::Io(
                 "duplicate physical source identity".to_owned(),
             ));
         }
+        let key = windows_path_key(&relative);
         let retain = retain_bytes.contains(&key)
             || retain_bytes
                 .iter()
@@ -1578,15 +1272,13 @@ fn capture_inventory(
         if retain && matches!(admission, CensusAdmission::OriginalSource) {
             source.original = Some(original);
         }
-        files.insert(key, source);
+        files
+            .try_reserve(1)
+            .map_err(|e| SourceChangeError::Io(e.to_string()))?;
+        files.push(source);
     }
     anchor.require_path()?;
-    crate::cancel::check().map_err(SourceChangeError::Cancelled)?;
-    // Only complete, rooted captures can create immutable directory proof.
-    Ok(SourceInventory {
-        by_windows_key: files,
-        directories: DirectoryCensus::Filesystem(Arc::new(directories)),
-    })
+    SourceInventory::from_files(files)
 }
 
 fn resolve_selected_path(root: &Path, selected: &Path) -> Result<String, SourceChangeError> {
@@ -1767,7 +1459,7 @@ fn paths_equal_windows(left: &Path, right: &Path) -> bool {
 // Physical roots follow the host's path rules, independently of the Windows
 // names used to match metadata in an inventory. Case folding on Unix could
 // accept an ancestor link redirected to a different, case-distinct directory.
-pub(crate) fn held_root_paths_equal(left: &Path, right: &Path) -> bool {
+fn held_root_paths_equal(left: &Path, right: &Path) -> bool {
     #[cfg(windows)]
     {
         paths_equal_windows(left, right)
@@ -1792,7 +1484,6 @@ fn path_is_within_windows(candidate: &Path, root: &Path) -> bool {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SourceChangeError {
-    Cancelled(crate::cancel::Cancelled),
     InvalidInventoryLimits,
     SourceRootIsNotDirectory,
     NonUnicodePath,
@@ -1820,7 +1511,6 @@ pub enum SourceChangeError {
 impl Display for SourceChangeError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Cancelled(error) => Display::fmt(error, formatter),
             Self::InvalidInventoryLimits => {
                 formatter.write_str("source inventory limits must be positive")
             }
@@ -1897,77 +1587,11 @@ impl Display for SourceChangeError {
     }
 }
 
-impl Error for SourceChangeError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Cancelled(error) => Some(error),
-            _ => None,
-        }
-    }
-}
+impl Error for SourceChangeError {}
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn source_census_and_held_reads_preserve_typed_cancellation() {
-        const CHILD: &str = "IBCMD_SOURCE_CANCELLATION_TEST_CHILD";
-        if std::env::var_os(CHILD).is_none() {
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "mssql_source_change::tests::source_census_and_held_reads_preserve_typed_cancellation", "--nocapture"])
-                .env(CHILD, "1").output().unwrap();
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            assert!(
-                stdout.contains("test result: ok. 1 passed; 0 failed;"),
-                "{stdout}"
-            );
-            return;
-        }
-        struct Scratch(PathBuf);
-        impl Drop for Scratch {
-            fn drop(&mut self) {
-                if !crate::test_scratch::keep_fixtures() {
-                    let _ = fs::remove_dir_all(&self.0);
-                }
-            }
-        }
-        let root = std::env::temp_dir().join(format!("source-cancel-{}", uuid::Uuid::new_v4()));
-        fs::create_dir(&root).unwrap();
-        let scratch = Scratch(root);
-        fs::write(scratch.0.join("body.bsl"), vec![b'x'; 128 * 1024]).unwrap();
-        let flag = Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let scope = crate::cancel::scope(flag.clone());
-        let error = HeldSourceRoot::open(&scratch.0, SourceInventoryLimits::default())
-            .err()
-            .expect("census cancelled");
-        assert!(matches!(error, SourceChangeError::Cancelled(_)));
-        assert!(crate::cancel::is_cancelled(&anyhow::Error::from(error)));
-        flag.store(false, std::sync::atomic::Ordering::Relaxed);
-        let held = HeldSourceRoot::open(&scratch.0, SourceInventoryLimits::default()).unwrap();
-        flag.store(true, std::sync::atomic::Ordering::Relaxed);
-        let error = held.source_bytes("body.bsl").unwrap_err();
-        assert!(matches!(error, SourceChangeError::Cancelled(_)));
-        assert!(crate::cancel::is_cancelled(
-            &anyhow::Error::from(error).context("held read")
-        ));
-        drop(scope);
-    }
-
-    #[test]
-    fn typed_source_cancellation_survives_context_without_masking_io() {
-        let error = anyhow::Error::from(SourceChangeError::Cancelled(crate::cancel::Cancelled))
-            .context("source inventory");
-        assert!(crate::cancel::is_cancelled(&error));
-        let io = anyhow::Error::from(SourceChangeError::Io("the operation was cancelled".into()))
-            .context("real I/O failure");
-        assert!(!crate::cancel::is_cancelled(&io));
-    }
 
     #[cfg(target_os = "linux")]
     #[test]
@@ -1976,7 +1600,6 @@ mod tests {
 
         let root =
             std::env::temp_dir().join(format!("ibcmd-rs-held-root-{}", uuid::Uuid::new_v4()));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
         let first = root.join("Выгрузка");
         let second = root.join("ВЫГРУЗКА-target");
         fs::create_dir_all(first.join("sources")).unwrap();
@@ -2009,9 +1632,8 @@ mod tests {
             Err(SourceChangeError::HeldRootChanged)
         ));
         drop(held);
-        if !crate::test_scratch::keep_fixtures() {
-            fs::remove_file(&first).unwrap();
-        }
+        fs::remove_file(&first).unwrap();
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -2076,7 +1698,7 @@ mod tests {
         assert!(!source_files_equal(&active, &proposed).unwrap());
     }
 
-    fn module_inventory(value: &str) -> SourceInventory {
+    fn common_module(value: &str) -> SourceInventory {
         inventory(&[
             (
                 "Configuration.xml",
@@ -2143,25 +1765,11 @@ mod tests {
         }
         assert_eq!(roles, 26);
         for selected in [
-            "Constants/Owner/Ext/ValueManagerModule.bsl",
-            "InformationRegisters/Owner/Ext/RecordSetModule.bsl",
-            "AccountingRegisters/Owner/Ext/RecordSetModule.bsl",
-            "AccountingRegisters/Owner/Ext/ManagerModule.bsl",
-            "CalculationRegisters/Owner/Ext/ManagerModule.bsl",
-            "CalculationRegisters/Owner/Recalculations/Result/Ext/RecordSetModule.bsl",
-            "Sequences/Owner/Ext/RecordSetModule.bsl",
-            "HTTPServices/Owner/Ext/Module.bsl",
-            "WebServices/Owner/Ext/Module.bsl",
-            "CommonCommands/Run/Ext/CommandModule.bsl",
-            "Catalogs/Owner/Forms/Card/Ext/Form.xml",
-        ] {
-            assert!(measured_main_source_path(selected), "{selected}");
-        }
-        for selected in [
             "Constants/Owner/Ext/ObjectModule.bsl",
             "FilterCriteria/Owner/Ext/ManagerModule.bsl",
-            "CalculationRegisters/Owner/Recalculations/Result/Ext/ManagerModule.bsl",
-            "FilterCriteria/Owner/Forms/Card/Ext/Form.xml",
+            "AccountingRegisters/Owner/Ext/ManagerModule.bsl",
+            "InformationRegisters/Owner/Ext/RecordSetModule.bsl",
+            "Catalogs/Owner/Forms/Card/Ext/Form.xml",
             "CommonModules/X/Extra/Ext/Module.bsl",
         ] {
             assert!(!measured_main_source_path(selected), "{selected}");
@@ -2214,7 +1822,6 @@ mod tests {
             ("Reports", "SpreadsheetDocument", "xml"),
             ("ExchangePlans", "TextDocument", "txt"),
             ("DataProcessors", "HTMLDocument", "xml"),
-            ("Catalogs", "DataCompositionSchema", "xml"),
         ] {
             let old = if suffix == "xml" {
                 "<document><value>old</value></document>"
@@ -2266,84 +1873,6 @@ mod tests {
                 Err(SourceChangeError::UnsupportedSourcePath(_))
             ));
         }
-    }
-
-    #[test]
-    fn dcs_png_is_an_existing_member_of_the_template_source_closure() {
-        let body = "Catalogs/Owner/Templates/Main/Ext/Template.xml";
-        let picture = format!(
-            "Catalogs/Owner/Templates/Main/Ext/Template/{}",
-            ibcmd_schema::DCS_PICTURE_PNG_FILE
-        );
-        let absolute = ibcmd_schema::dcs_absolute_picture_xml(
-            "dcscor:value",
-            "d2p1",
-            ibcmd_schema::dcs_picture_values::READABLE_NAMESPACE,
-        );
-        let xml = format!(
-            "<document xmlns:dcscor=\"http://v8.1c.ru/8.1/data-composition-system/core\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">\r\n{absolute}</document>"
-        );
-        let tree = |xml: &str, png: Option<&str>| {
-            let inventory =
-                template_inventory("Catalogs", "DataCompositionSchema", xml, "", "owner");
-            let mut files: Vec<_> = inventory.files().cloned().collect();
-            files.extend(png.map(|contents| file(&picture, contents)));
-            SourceInventory::from_files(files).unwrap()
-        };
-        let active = tree(&xml, Some("old picture"));
-        let proposed = tree(&xml, Some("new picture"));
-        for selected in [body, picture.as_str()] {
-            assert_eq!(
-                source_body_closure_paths(&active, selected).unwrap(),
-                [body, &picture]
-            );
-            let plan = classify_source_change(
-                &active,
-                &proposed,
-                selected,
-                ActivationTarget::Main,
-                ActivationMode::Online,
-            )
-            .unwrap();
-            assert_eq!(plan.changed_paths(), &[picture.clone()]);
-            assert_eq!(plan.verified_sources().len(), 2);
-        }
-        let missing = tree(&xml, None);
-        assert!(matches!(
-            source_body_closure_paths(&missing, body),
-            Err(SourceChangeError::MissingRequiredPeer { path, .. }) if path == picture
-        ));
-        let unrelated = tree("<document>value.png</document>", Some("unrelated"));
-        assert_eq!(source_body_closure_paths(&unrelated, body).unwrap(), [body]);
-        assert!(source_body_closure_paths(&unrelated, &picture).is_err());
-    }
-
-    #[test]
-    fn common_template_type_binds_the_existing_source_extension() {
-        let body = "CommonTemplates/Main/Ext/Template.bin";
-        let inventory = |kind, bytes| {
-            SourceInventory::from_files(vec![
-                file("CommonTemplates/Main.xml", &format!(
-                    "<MetaDataObject><CommonTemplate uuid=\"00000000-0000-4000-8000-000000000001\"><Properties><Name>Main</Name><TemplateType>{kind}</TemplateType></Properties></CommonTemplate></MetaDataObject>"
-                )),
-                file(body, bytes),
-            ])
-            .unwrap()
-        };
-        let old = inventory("BinaryData", "before");
-        let new = inventory("BinaryData", "after");
-        assert_eq!(source_body_closure_paths(&old, body).unwrap(), [body]);
-        let plan = classify_source_change(
-            &old,
-            &new,
-            body,
-            ActivationTarget::Main,
-            ActivationMode::Online,
-        )
-        .unwrap();
-        assert_eq!(plan.changed_paths(), &[body]);
-        let unmeasured = inventory("ActiveDocument", "after");
-        assert!(source_body_closure_paths(&unmeasured, body).is_err());
     }
 
     #[test]
@@ -2484,8 +2013,8 @@ mod tests {
     #[test]
     fn classifies_existing_module_for_online_main_activation() {
         let plan = classify_source_change(
-            &module_inventory("old"),
-            &module_inventory("new"),
+            &common_module("old"),
+            &common_module("new"),
             "CommonModules/Work/Ext/Module.bsl",
             ActivationTarget::Main,
             ActivationMode::Online,
@@ -2571,8 +2100,8 @@ mod tests {
     #[test]
     fn unchanged_payload_is_a_successful_no_op() {
         let plan = classify_source_change(
-            &module_inventory("same"),
-            &module_inventory("same"),
+            &common_module("same"),
+            &common_module("same"),
             "CommonModules/Work/Ext/Module.bsl",
             ActivationTarget::Main,
             ActivationMode::Online,
@@ -2652,7 +2181,7 @@ mod tests {
 
     #[test]
     fn rejects_changes_outside_selected_module_closure() {
-        let active = module_inventory("old");
+        let active = common_module("old");
         let proposed = inventory(&[
             (
                 "Configuration.xml",
@@ -2856,7 +2385,7 @@ mod tests {
 
     #[test]
     fn activation_input_rejects_digest_only_proposed_source() {
-        let active = module_inventory("old");
+        let active = common_module("old");
         let digest: [u8; SHA256_BYTES] = Sha256::digest(b"new").into();
         let proposed = SourceInventory::from_files(vec![
             file(
@@ -2888,7 +2417,7 @@ mod tests {
             ]),
             Err(SourceChangeError::WindowsPathCollision { .. })
         ));
-        let active = module_inventory("old");
+        let active = common_module("old");
         let proposed = inventory(&[
             ("Configuration.xml", "root"),
             ("CommonModules/Work.xml", "metadata"),
@@ -2945,7 +2474,6 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
         fs::create_dir_all(root.join("CommonModules/Work/Ext")).unwrap();
         fs::write(root.join("Configuration.xml"), "root").unwrap();
         fs::write(root.join("CommonModules/Work.xml"), "metadata").unwrap();
@@ -2969,6 +2497,7 @@ mod tests {
         fs::write(root.join("CommonModules/Work/Ext/Module.bsl"), "bad").unwrap();
         assert_eq!(verified.bytes(), b"new");
         drop(held);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -2981,7 +2510,6 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&base);
         let root = base.join("root");
         fs::create_dir_all(&root).unwrap();
         fs::write(base.join("outside.bsl"), "outside").unwrap();
@@ -2996,6 +2524,7 @@ mod tests {
                 | Err(SourceChangeError::PathEscapesRoot(_))
         ));
         drop(held);
+        fs::remove_dir_all(base).unwrap();
     }
 
     #[test]
@@ -3036,7 +2565,6 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
         fs::create_dir_all(&root).unwrap();
         fs::write(root.join("Configuration.xml"), "root").unwrap();
         let error = HeldSourceRoot::open(
@@ -3049,6 +2577,7 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(error, SourceChangeError::InventoryLimit(_)));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(windows)]
@@ -3064,7 +2593,6 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&base);
         let real = base.join("real");
         fs::create_dir_all(&real).unwrap();
         fs::write(real.join("Configuration.xml"), "root").unwrap();
@@ -3085,246 +2613,14 @@ mod tests {
                 HeldSourceRoot::open(&real, SourceInventoryLimits::default()),
                 Err(SourceChangeError::LinkOrReparsePoint(_))
             ));
-            if !crate::test_scratch::keep_fixtures() {
-                fs::remove_file(&entry_link).unwrap();
-            }
+            fs::remove_file(&entry_link).unwrap();
         }
-        if root_link.exists() && !crate::test_scratch::keep_fixtures() {
+        if root_link.exists() {
             fs::remove_dir(&root_link).unwrap();
         }
+        fs::remove_dir_all(base).unwrap();
     }
 }
 
 #[cfg(test)]
 mod original_source_tests;
-
-#[cfg(test)]
-mod traversal_budget_tests {
-    use super::*;
-    #[cfg(unix)]
-    #[test]
-    fn source_xml_custody_is_bounded_under_low_fd_limit() {
-        const CHILD: &str = "IBCMD_LOW_FD_SOURCE_CHILD";
-        const TEST: &str = "mssql_source_change::traversal_budget_tests::source_xml_custody_is_bounded_under_low_fd_limit";
-        if std::env::var_os(CHILD).is_none() {
-            let output = std::process::Command::new("/bin/sh")
-                .args([
-                    "-c",
-                    "ulimit -S -n 128 && exec \"$1\" --exact \"$2\" --nocapture",
-                    "source-fd-regression",
-                ])
-                .arg(std::env::current_exe().unwrap())
-                .arg(TEST)
-                .env(CHILD, "1")
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "{}\n{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
-            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"));
-            return;
-        }
-        let root = root();
-        fs::create_dir(root.join("CommonModules")).unwrap();
-        let template = include_str!(
-            "../tests/fixtures/file-infobase/tiny-xml/CommonModules/ФайловаяБазаПроверка.xml"
-        );
-        for i in 0..1024 {
-            fs::write(
-                root.join(format!("CommonModules/Module{i}.xml")),
-                template.replace("ФайловаяБазаПроверка", &format!("Module{i}")),
-            )
-            .unwrap();
-        }
-        let held = HeldSourceRoot::open(&root, SourceInventoryLimits::default()).unwrap();
-        let xml = (0..1024)
-            .map(|i| {
-                let path = format!("CommonModules/Module{i}.xml");
-                (root.join(&path), held.source_bytes(&path).unwrap())
-            })
-            .collect::<Vec<_>>();
-        let index =
-            crate::metadata_model::index::ConfigIndex::build_from_files(&root, &xml).unwrap();
-        assert_eq!(index.objects.len(), 1024);
-        held.require_unchanged().unwrap();
-    }
-
-    struct Scratch(PathBuf);
-    impl std::ops::Deref for Scratch {
-        type Target = Path;
-        fn deref(&self) -> &Path {
-            &self.0
-        }
-    }
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            if !crate::test_scratch::keep_fixtures() {
-                let _ = fs::remove_dir_all(&self.0);
-            }
-        }
-    }
-    fn root() -> Scratch {
-        let root =
-            std::env::temp_dir().join(format!("held-source-budget-{}", uuid::Uuid::new_v4()));
-        fs::create_dir(&root).unwrap();
-        Scratch(root)
-    }
-    /// Waits until the file system stamps a newer time than `path` carries.
-    /// File times come from a coarse clock: a rewrite with the same bytes
-    /// within one tick is the same file, mtime and ctime included, and no
-    /// witness can tell it from no rewrite at all.
-    fn after_timestamp_tick(path: &Path) {
-        let stamped = fs::metadata(path).unwrap().modified().unwrap();
-        let probe = std::env::temp_dir().join(format!("held-source-tick-{}", uuid::Uuid::new_v4()));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&probe);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        for round in 0u64.. {
-            // Changing bytes: some file systems keep the time of a rewrite
-            // that changes nothing.
-            fs::write(&probe, round.to_le_bytes()).unwrap();
-            if fs::metadata(&probe).unwrap().modified().unwrap() > stamped {
-                break;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the file system clock did not advance within 10 s"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-        let _ = fs::remove_file(&probe);
-    }
-
-    #[test]
-    fn consumed_cache_revalidates_file_and_ancestor_witnesses() {
-        for mutation in ["rewrite", "replace", "ancestor"] {
-            let root = root();
-            fs::create_dir(root.join("nested")).unwrap();
-            let path = root.join("nested/body.bsl");
-            fs::write(&path, b"original").unwrap();
-            let held = HeldSourceRoot::open(&root, SourceInventoryLimits::default()).unwrap();
-            let bytes = held.source_bytes("nested/body.bsl").unwrap();
-            assert!(Arc::ptr_eq(
-                &bytes,
-                &held.source_bytes("nested/body.bsl").unwrap()
-            ));
-            held.require_unchanged().unwrap();
-            match mutation {
-                "rewrite" => {
-                    after_timestamp_tick(&path);
-                    fs::write(&path, b"different").unwrap();
-                    fs::write(&path, b"original").unwrap();
-                }
-                "replace" => {
-                    fs::rename(&path, root.join("original.bsl")).unwrap();
-                    fs::write(&path, b"original").unwrap();
-                }
-                "ancestor" => {
-                    fs::rename(root.join("nested"), root.join("old")).unwrap();
-                    fs::create_dir(root.join("nested")).unwrap();
-                    fs::rename(root.join("old/body.bsl"), &path).unwrap();
-                }
-                _ => unreachable!(),
-            }
-            // Cache hits must still return the originally admitted immutable bytes;
-            // only the final guard authorizes publication, and must reject mutation.
-            assert!(Arc::ptr_eq(
-                &bytes,
-                &held.source_bytes("nested/body.bsl").unwrap()
-            ));
-            assert!(held.require_unchanged().is_err(), "{mutation}");
-        }
-    }
-
-    #[test]
-    fn consumed_cache_rejects_ancestor_rebinding_with_unchanged_leaf() {
-        let root = root();
-        fs::create_dir_all(root.join("nested/inner")).unwrap();
-        let path = root.join("nested/inner/body.bsl");
-        fs::write(&path, b"original").unwrap();
-        let held = HeldSourceRoot::open(&root, SourceInventoryLimits::default()).unwrap();
-        held.source_bytes("nested/inner/body.bsl").unwrap();
-        let before = fs::metadata(&path).unwrap();
-        let identity = held
-            .anchor
-            .open_file("nested/inner/body.bsl")
-            .unwrap()
-            .identity();
-        fs::rename(root.join("nested"), root.join("old")).unwrap();
-        fs::create_dir(root.join("nested")).unwrap();
-        fs::rename(root.join("old/inner"), root.join("nested/inner")).unwrap();
-        let after = fs::metadata(&path).unwrap();
-        assert_eq!(before.len(), after.len());
-        assert_eq!(before.modified().unwrap(), after.modified().unwrap());
-        assert_eq!(
-            identity,
-            held.anchor
-                .open_file("nested/inner/body.bsl")
-                .unwrap()
-                .identity()
-        );
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            assert_eq!(
-                (before.ctime(), before.ctime_nsec()),
-                (after.ctime(), after.ctime_nsec())
-            );
-        }
-        #[cfg(windows)]
-        assert_eq!(before.created().unwrap(), after.created().unwrap());
-        assert!(held.require_unchanged().is_err());
-    }
-
-    #[test]
-    fn empty_directory_growth_is_bounded_during_initial_and_final_capture() {
-        let root = root();
-        let limits = SourceTraversalLimits {
-            max_entries: 2,
-            max_depth: 4,
-        };
-        let held = HeldSourceRoot::open_with_traversal_limits(
-            &root,
-            SourceInventoryLimits::default(),
-            limits,
-        )
-        .unwrap();
-        for name in ["one", "two", "three"] {
-            fs::create_dir(root.join(name)).unwrap();
-        }
-        assert!(matches!(
-            held.require_unchanged(),
-            Err(SourceChangeError::InventoryLimit("directory entry count"))
-        ));
-        assert!(matches!(
-            HeldSourceRoot::open_with_traversal_limits(
-                &root,
-                SourceInventoryLimits::default(),
-                limits
-            ),
-            Err(SourceChangeError::InventoryLimit("directory entry count"))
-        ));
-        // Legacy callers retain their existing admission, independently of the
-        // additive untrusted-consumer traversal controls.
-        assert!(HeldSourceRoot::open(&root, SourceInventoryLimits::default()).is_ok());
-    }
-    #[test]
-    fn depth_limit_refuses_instead_of_truncating_the_census() {
-        let root = root();
-        fs::create_dir_all(root.join("one/two/three")).unwrap();
-        let limits = SourceTraversalLimits {
-            max_entries: 100,
-            max_depth: 2,
-        };
-        assert!(matches!(
-            HeldSourceRoot::open_with_traversal_limits(
-                &root,
-                SourceInventoryLimits::default(),
-                limits
-            ),
-            Err(SourceChangeError::InventoryLimit("directory depth"))
-        ));
-    }
-}

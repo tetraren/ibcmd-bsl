@@ -10,14 +10,9 @@
 //! it has not got is compiled against no base row and fails, naming it.
 
 use super::*;
-use crate::extension::build::is_adopted;
-use crate::metadata_model::brace::{self, Brace};
 
 /// The name the prefetched rows are filed under; no database is reached.
 const OFFLINE_DATABASE: &str = "offline-container";
-
-/// The metadata kind of a subsystem, as its XML names it.
-const SUBSYSTEM_KIND: &str = "Subsystem";
 
 /// The rows an offline compile gives.
 #[derive(Debug, Default)]
@@ -41,18 +36,7 @@ pub fn compile_source_rows_offline(
     prefixes: &[String],
     fresh: &[String],
 ) -> Result<CompiledContainerRows> {
-    compile_source_rows_offline_with_base(source_root, base, prefixes, fresh, None)
-}
-
-pub(crate) fn compile_source_rows_offline_with_base(
-    source_root: &Path,
-    base: std::collections::HashMap<String, Vec<u8>>,
-    prefixes: &[String],
-    fresh: &[String],
-    context: Option<crate::load::CompileContext<'_>>,
-) -> Result<CompiledContainerRows> {
     let has_versions = base.contains_key("versions");
-    let extension = base.contains_key("configinfo") && !base.contains_key("root");
     // The object rows' texts, to see whether a changed object's children
     // are still the base's.
     let base_rows_for_structure = base
@@ -99,87 +83,13 @@ pub(crate) fn compile_source_rows_offline_with_base(
         .iter()
         .map(|path| path.replace('\\', "/"))
         .collect::<std::collections::HashSet<_>>();
-    let mut adopted_child_syncs =
-        std::collections::HashMap::<String, std::collections::BTreeSet<String>>::new();
-    let mut donor_paths = Vec::new();
-    let (main, mut register_descriptors, external_owner) = match context {
-        Some(crate::load::CompileContext::Extension(ctx)) => (Some(ctx.main), ctx.restored, None),
-        Some(crate::load::CompileContext::External(owner)) => {
-            (None, Default::default(), Some(owner))
-        }
-        None => (None, Default::default(), None),
-    };
-    let mut register_ids = std::collections::BTreeSet::new();
-    let mut in_base = |xml: &PathBuf| -> Result<bool> {
-        let fresh = fresh.contains(&relative(xml));
-        if fresh && !extension && main.is_none() {
+    let in_base = |xml: &PathBuf| -> Result<bool> {
+        if fresh.contains(&relative(xml)) {
             return Ok(false);
         }
         let bytes =
             fs::read(xml).with_context(|| format!("failed to read XML {}", xml.display()))?;
         let properties = parse_simple_metadata_xml_properties(&bytes)?;
-        let metadata = crate::metadata_model::xml::MetadataXml::parse(&bytes)?;
-        let object = metadata.object()?;
-        let adopted = is_adopted(object);
-        // Existing rows, including child-sync donors, own their generated IDs.
-        // Only a newly adopted register needs the bootstrap initializer.
-        // SQL CAS rows omit configinfo. Both SQL and CFE supply the
-        // main configuration index used to resolve the adoption.
-        if let Some(main) = main
-            && adopted
-            && properties.kind == "InformationRegister"
-            && !base_rows_for_structure.contains_key(&properties.uuid)
-        {
-            // A form being edited can reference this register before its own
-            // row is compiled. Both stages must see exactly the same type IDs.
-            let dialect = source_xml_version_from_bytes(&bytes)?
-                .context("added information register has no source version")?;
-            let version = crate::platform::of_xml_dialect(&dialect).xml_version();
-            if let Some(completed) = crate::extension::adopted_type_witness::restore_descriptor(
-                &bytes,
-                None,
-                Some(main),
-                xml.strip_prefix(source_root)?,
-                version,
-                &mut register_ids,
-            )
-            .with_context(|| format!("preparing adopted register {}", xml.display()))?
-            {
-                register_descriptors.insert(xml.clone(), std::sync::Arc::new(completed));
-            }
-        }
-        if fresh {
-            let existing_snapshot = extension
-                && adopted
-                && matches!(
-                    properties.kind.as_str(),
-                    "Catalog" | "Document" | "ExchangePlan"
-                )
-                && base_rows_for_structure.contains_key(&properties.uuid);
-            anyhow::ensure!(
-                !existing_snapshot,
-                "{}: cannot change separately stored children while preserving the native adopted snapshot",
-                relative(xml)
-            );
-            return Ok(false);
-        }
-        // Adopted common modules carry only their controlled fields. The
-        // ordinary metadata overlay expects a complete descriptor, including
-        // unchecked flags that native extension XML omits.
-        if adopted && properties.kind == "CommonModule" {
-            return Ok(false);
-        }
-        // A subsystem is compiled whole from its XML: the patch of its base
-        // row keeps the base's content list and does not reach a nested
-        // subsystem (#417: an edited content, top-level or nested, did not
-        // export back), and the base-free compiler writes the БСП's 9 155
-        // files back byte for byte.
-        // An adopted subsystem's XML cannot express whether its always
-        // printed Content is controlled. Keep its original adoption header
-        // by patching the base row instead of inferring that state from XML.
-        if properties.kind == SUBSYSTEM_KIND && !adopted {
-            return Ok(false);
-        }
         let Some(row) = base_rows_for_structure.get(&properties.uuid) else {
             return Ok(false);
         };
@@ -191,14 +101,14 @@ pub(crate) fn compile_source_rows_offline_with_base(
         // A patch of the base row keeps its children (attributes, tabular
         // sections, ...): an object whose children came or went is compiled
         // base-free -- which an adopted object's XML, holding only what the
-        // extension controls, cannot be. Instead, compile the XML as a donor
-        // and sync inline child collections into the patched base row while
-        // preserving the owner's and retained children's native adoption data.
-        if adopted && properties.kind != "Form" {
-            let expected_ids = metadata_ids(&String::from_utf8_lossy(&bytes), "uuid=\"");
-            adopted_child_syncs.insert(properties.uuid, expected_ids);
-            donor_paths.push(xml.clone());
-            return Ok(true);
+        // extension controls, cannot be.
+        if String::from_utf8_lossy(&bytes).contains("<ObjectBelonging>Adopted</ObjectBelonging>")
+            && properties.kind != "Form"
+        {
+            bail!(
+                "{}: children added to or removed from an adopted object are not loaded yet",
+                relative(xml)
+            );
         }
         Ok(false)
     };
@@ -220,14 +130,7 @@ pub(crate) fn compile_source_rows_offline_with_base(
         }
     }
     let (metadata_xmls, common_module_xmls) = (metadata_xmls_in_base, common_module_xmls_in_base);
-    let mut source = MetadataSourceContext::new(source_root.to_path_buf());
-    if let Some(main) = main {
-        crate::extension::base_context::install_source(&mut source, main)?;
-    }
-    if let Some(owner) = external_owner {
-        source.set_external_help_owner(owner);
-    }
-    source.add_preloaded_inputs(&register_descriptors);
+    let source = MetadataSourceContext::new(source_root.to_path_buf());
     // Every row comes from PREFETCHED_BASE_ROWS; a request that reaches
     // the database is a bug and fails.
     let sql = SqlExec::detached("an offline compile reads no database");
@@ -263,11 +166,8 @@ pub(crate) fn compile_source_rows_offline_with_base(
         .collect::<Result<std::collections::HashMap<_, _>>>()?;
     let mut rows = Vec::new();
     for object in &metadata_objects {
-        let descriptor = patch_child_headers(
-            child_xmls.get(&object.object_id),
-            &object.metadata_blob,
-            !extension,
-        )?;
+        let descriptor =
+            patch_child_headers(child_xmls.get(&object.object_id), &object.metadata_blob)?;
         rows.push((object.object_id.clone(), descriptor));
         for body in &object.body_rows {
             rows.push((body.body_id.clone(), body.blob.clone()));
@@ -279,52 +179,8 @@ pub(crate) fn compile_source_rows_offline_with_base(
             rows.push((module.module_body_id.clone(), module.module_blob.clone()));
         }
     }
-    new_xmls.extend(donor_paths);
-    if !new_xmls.is_empty() {
-        new_xmls.sort();
-        new_xmls.dedup();
-        for object in super::empty_stage::prepare_empty_objects_with_base(
-            source_root,
-            &new_xmls,
-            main,
-            &register_descriptors,
-        )? {
-            if let Some(failure) = object.failures.first() {
-                bail!(
-                    "the new object {} cannot be compiled ({} {}): {}",
-                    object.relative,
-                    failure.family,
-                    failure.file_name.as_deref().unwrap_or(""),
-                    failure.error
-                );
-            }
-            if let Some(donor) = object
-                .rows
-                .iter()
-                .find(|row| adopted_child_syncs.contains_key(&row.file_name))
-            {
-                let id = &donor.file_name;
-                let expected_ids = adopted_child_syncs
-                    .remove(id)
-                    .context("missing adopted child sync plan")?;
-                let (_, payload) = rows
-                    .iter_mut()
-                    .find(|(name, _)| name == id)
-                    .context("missing staged adopted descriptor")?;
-                *payload = sync_adopted_children(id, payload, &donor.blob, &expected_ids)?;
-            } else {
-                rows.extend(object.rows.into_iter().map(|row| (row.file_name, row.blob)));
-            }
-        }
-    }
-    anyhow::ensure!(
-        adopted_child_syncs.is_empty(),
-        "an adopted child sync has no compiled donor descriptor"
-    );
     let versions = if has_versions {
-        // Both patched and base-free rows changed, including subsystem
-        // descriptors compiled from new_xmls above.
-        let changes = rows.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>();
+        let changes = source_stage_change_ids(&metadata_objects, &common_modules);
         let blob = fetch_classified_versions_blob(
             sql,
             OFFLINE_DATABASE,
@@ -335,256 +191,41 @@ pub(crate) fn compile_source_rows_offline_with_base(
     } else {
         None
     };
+    if !new_xmls.is_empty() {
+        new_xmls.sort();
+        new_xmls.dedup();
+        for object in super::empty_stage::prepare_empty_objects(source_root, &new_xmls)? {
+            if let Some(failure) = object.failures.first() {
+                bail!(
+                    "the new object {} cannot be compiled ({} {}): {}",
+                    object.relative,
+                    failure.family,
+                    failure.file_name.as_deref().unwrap_or(""),
+                    failure.error
+                );
+            }
+            rows.extend(object.rows.into_iter().map(|row| (row.file_name, row.blob)));
+        }
+    }
     Ok(CompiledContainerRows { rows, versions })
 }
 
-/// The object XML's own and child uuids are the native md header identities.
+/// The object XML's own and child uuids (`uuid="..."`) are the headers
+/// (`{1,0,<uuid>}`) of its base row, no more and no fewer.
 fn same_children(xml: &[u8], row: &str) -> bool {
-    metadata_ids(&String::from_utf8_lossy(xml), "uuid=\"") == metadata_ids(row, "{1,0,")
-}
-
-fn metadata_ids(text: &str, marker: &str) -> std::collections::BTreeSet<String> {
-    text.match_indices(marker)
-        .filter_map(|(at, marker)| text.get(at + marker.len()..at + marker.len() + 36))
-        .filter(|id| uuid::Uuid::parse_str(id).is_ok())
+    let xml = String::from_utf8_lossy(xml);
+    let in_xml = xml
+        .match_indices("uuid=\"")
+        .filter_map(|(at, marker)| xml.get(at + marker.len()..at + marker.len() + 36))
         .map(str::to_ascii_lowercase)
-        .collect()
-}
-
-/// Returns `(count_index, first_collection_index)` for a descriptor or nested
-/// container brace node whose trailing elements are `{class_uuid, count, ...}`
-/// child collections.
-fn collections_layout(node: &Brace) -> Option<(usize, usize)> {
-    let items = node.as_list()?;
-    let candidates: &[(usize, usize)] = if items.first().and_then(Brace::as_atom) == Some("1") {
-        &[(2, 3)]
-    } else {
-        &[(1, 2)]
-    };
-    for &(count_idx, start_idx) in candidates {
-        let Some(count) = items
-            .get(count_idx)
-            .and_then(Brace::as_atom)
-            .and_then(|value| value.parse::<usize>().ok())
-        else {
-            continue;
-        };
-        if items.len() != start_idx + count {
-            continue;
-        }
-        let all_valid = items[start_idx..].iter().all(|collection| {
-            let Some(list) = collection.as_list() else {
-                return false;
-            };
-            let Some(class_id) = list.first().and_then(Brace::as_atom) else {
-                return false;
-            };
-            let Some(entries) = list
-                .get(1)
-                .and_then(Brace::as_atom)
-                .and_then(|value| value.parse::<usize>().ok())
-            else {
-                return false;
-            };
-            uuid::Uuid::parse_str(class_id).is_ok() && list.len() == 2 + entries
-        });
-        if all_valid {
-            return Some((count_idx, start_idx));
-        }
-    }
-    None
-}
-
-/// A current metadata header may have an adoption tail of variable length.
-fn metadata_header_id(node: &Brace) -> Option<&str> {
-    let fields = node.as_list()?;
-    if fields.first().and_then(Brace::as_atom) == Some("3")
-        && fields.get(2).and_then(Brace::as_str).is_some()
-        && let Some([revision, reserved, id]) = fields.get(1).and_then(Brace::as_list)
-        && revision.as_atom() == Some("1")
-        && reserved.as_atom() == Some("0")
-        && let Some(id) = id.as_atom()
-        && uuid::Uuid::parse_str(id).is_ok()
-    {
-        return Some(id);
-    }
-    fields.iter().find_map(metadata_header_id)
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum CollectionKind {
-    Empty,
-    InlineRecords,
-    BareRefs,
-}
-
-fn classify_collection_entries(entries: &[Brace]) -> Result<CollectionKind> {
-    if entries.is_empty() {
-        return Ok(CollectionKind::Empty);
-    }
-    if entries
-        .iter()
-        .all(|item| item.as_list().is_some() && metadata_header_id(item).is_some())
-    {
-        return Ok(CollectionKind::InlineRecords);
-    }
-    if entries.iter().all(|item| {
-        item.as_atom()
-            .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
-    }) {
-        return Ok(CollectionKind::BareRefs);
-    }
-    bail!("unclassified child collection entry shape in adopted descriptor")
-}
-
-fn sync_inline_collection_entries(
-    base_collection: &mut Vec<Brace>,
-    donor_entries: &[Brace],
-) -> Result<()> {
-    let mut base_by_id = std::collections::HashMap::<String, Brace>::new();
-    for item in base_collection.drain(2..) {
-        let id = metadata_header_id(&item)
-            .context("adopted base child record has no metadata identity")?
-            .to_ascii_lowercase();
-        anyhow::ensure!(
-            base_by_id.insert(id, item).is_none(),
-            "duplicate child metadata identity in adopted base descriptor"
-        );
-    }
-    let mut rebuilt = Vec::with_capacity(donor_entries.len());
-    for donor_item in donor_entries {
-        let id = metadata_header_id(donor_item)
-            .context("adopted donor child record has no metadata identity")?
-            .to_ascii_lowercase();
-        if let Some(mut retained) = base_by_id.remove(&id) {
-            // If a retained composite child (e.g. TabularSection) also gained
-            // or lost nested inline children, sync them recursively while
-            // preserving the retained child's own adoption header.
-            if collections_layout(&retained).is_some() && collections_layout(donor_item).is_some() {
-                sync_node_inline_collections(&mut retained, donor_item)?;
-            }
-            rebuilt.push(retained);
-        } else {
-            rebuilt.push(donor_item.clone());
-        }
-    }
-    base_collection[1] = Brace::atom(rebuilt.len());
-    base_collection.extend(rebuilt);
-    Ok(())
-}
-
-fn sync_node_inline_collections(base_node: &mut Brace, donor_node: &Brace) -> Result<()> {
-    let Some((base_count_idx, base_start)) = collections_layout(base_node) else {
-        bail!("adopted base descriptor has no valid child collection layout");
-    };
-    let Some((_, donor_start)) = collections_layout(donor_node) else {
-        bail!("adopted donor descriptor has no valid child collection layout");
-    };
-    let donor_items = donor_node
-        .as_list()
-        .context("adopted donor node is not a list")?;
-    let mut donor_by_class = std::collections::HashMap::<String, &[Brace]>::new();
-    for collection in &donor_items[donor_start..] {
-        let list = collection
-            .as_list()
-            .context("donor child collection is not a list")?;
-        let class_id = list[0]
-            .as_atom()
-            .context("donor child collection has no class id")?
-            .to_ascii_lowercase();
-        anyhow::ensure!(
-            donor_by_class.insert(class_id, list).is_none(),
-            "duplicate donor child collection"
-        );
-    }
-
-    let base_items = base_node
-        .as_list_mut()
-        .context("adopted base node is not a list")?;
-    let mut seen_classes = std::collections::HashSet::<String>::new();
-    for collection in &mut base_items[base_start..] {
-        let list = collection
-            .as_list_mut()
-            .context("base child collection is not a list")?;
-        let class_id = list[0]
-            .as_atom()
-            .context("base child collection has no class id")?
-            .to_ascii_lowercase();
-        anyhow::ensure!(
-            seen_classes.insert(class_id.clone()),
-            "duplicate base child collection"
-        );
-        let base_kind = classify_collection_entries(&list[2..])?;
-        let donor_entries = donor_by_class
-            .get(&class_id)
-            .map(|donor_list| &donor_list[2..])
-            .unwrap_or(&[]);
-        let donor_kind = classify_collection_entries(donor_entries)?;
-        match (base_kind, donor_kind) {
-            (CollectionKind::Empty, CollectionKind::Empty)
-            | (CollectionKind::BareRefs, _)
-            | (_, CollectionKind::BareRefs) => {}
-            (CollectionKind::InlineRecords, CollectionKind::InlineRecords)
-            | (CollectionKind::InlineRecords, CollectionKind::Empty)
-            | (CollectionKind::Empty, CollectionKind::InlineRecords) => {
-                sync_inline_collection_entries(list, donor_entries)?;
-            }
-        }
-    }
-
-    // Append any newly populated inline child collection present in donor but
-    // omitted from base (e.g. an adopted object that previously held 0 collections).
-    let mut appended = 0usize;
-    for collection in &donor_items[donor_start..] {
-        let list = collection
-            .as_list()
-            .context("donor child collection is not a list")?;
-        let class_id = list[0]
-            .as_atom()
-            .context("donor child collection has no class id")?
-            .to_ascii_lowercase();
-        if seen_classes.contains(&class_id) {
-            continue;
-        }
-        if classify_collection_entries(&list[2..])? == CollectionKind::InlineRecords {
-            base_items.push(collection.clone());
-            appended += 1;
-        }
-    }
-    if appended > 0 {
-        let new_count = base_items.len() - base_start;
-        base_items[base_count_idx] = Brace::atom(new_count);
-    }
-    Ok(())
-}
-
-fn sync_adopted_children(
-    owner_id: &str,
-    base: &[u8],
-    donor: &[u8],
-    expected_ids: &std::collections::BTreeSet<String>,
-) -> Result<Vec<u8>> {
-    let mut base = brace::parse_row(&crate::module_blob::inflate_raw(base)?)?;
-    let donor = brace::parse_row(&crate::module_blob::inflate_raw(donor)?)?;
-    for row in [&base, &donor] {
-        let identity = row
-            .as_list()
-            .and_then(|fields| fields.get(1))
-            .and_then(metadata_header_id)
-            .context("adopted descriptor has no owner identity")?;
-        anyhow::ensure!(
-            identity.eq_ignore_ascii_case(owner_id),
-            "adopted descriptor belongs to a different owner"
-        );
-    }
-    sync_node_inline_collections(&mut base, &donor)?;
-    let serialized = brace::serialize_row(&base);
-    let actual_ids = metadata_ids(&String::from_utf8_lossy(&serialized), "{1,0,");
-    anyhow::ensure!(
-        actual_ids == *expected_ids,
-        "synced adopted descriptor child identities do not match source XML"
-    );
-    crate::module_blob::deflate_raw(&serialized)
+        .collect::<std::collections::BTreeSet<_>>();
+    let in_row = row
+        .match_indices("{1,0,")
+        .filter_map(|(at, marker)| row.get(at + marker.len()..at + marker.len() + 36))
+        .filter(|uuid| uuid::Uuid::parse_str(uuid).is_ok())
+        .map(str::to_ascii_lowercase)
+        .collect::<std::collections::BTreeSet<_>>();
+    in_xml == in_row
 }
 
 /// The staging patch preserves child collections, including their headers.
@@ -593,7 +234,6 @@ fn sync_adopted_children(
 fn patch_child_headers(
     xml: Option<&crate::metadata_model::xml::MetadataXml>,
     packed: &[u8],
-    main_configuration: bool,
 ) -> Result<Vec<u8>> {
     use crate::metadata_model::{
         brace::{self, Brace},
@@ -651,27 +291,6 @@ fn patch_child_headers(
         }
         let mut row = brace::parse_row(&crate::module_blob::inflate_raw(packed)?)?;
         patch(&mut row, &headers);
-        if main_configuration
-            && object.name == ibcmd_restructure::service_cache::ENUM_KIND
-            && !is_adopted(object)
-            && children.children.len() > 1
-            && children
-                .children
-                .iter()
-                .all(|child| child.name == "EnumValue")
-        {
-            let wanted = children
-                .children
-                .iter()
-                .map(|child| {
-                    uuid::Uuid::parse_str(child.attr("uuid").context("EnumValue has no UUID")?)
-                        .context("invalid EnumValue UUID")
-                })
-                .collect::<Result<Vec<_>>>()?;
-            ibcmd_restructure::descriptor::layout(ibcmd_restructure::service_cache::ENUM_KIND)
-                .context("missing enumeration descriptor layout")?
-                .permute_existing_enumeration_values(&mut row, &wanted)?;
-        }
         return crate::module_blob::deflate_raw(&brace::serialize_row(&row));
     }
     Ok(packed.to_vec())
@@ -689,7 +308,7 @@ mod child_header_tests {
         ).as_bytes()).unwrap();
         let row = format!("{{1,{{3,{{1,0,{id}}},\"Field\",{{0}},\"old\",7,8,9,10}}}}");
         let packed = crate::module_blob::deflate_raw(row.as_bytes()).unwrap();
-        let result = patch_child_headers(Some(&xml), &packed, false).unwrap();
+        let result = patch_child_headers(Some(&xml), &packed).unwrap();
         let result = crate::metadata_model::brace::parse_row(
             &crate::module_blob::inflate_raw(&result).unwrap(),
         )
@@ -711,7 +330,7 @@ mod child_header_tests {
             "{{1,{{3,{{1,0,{id}}},\"StoredName\",{{1,\"ru\",\"Stored synonym\"}},\"old\",7,8,9,10}}}}"
         );
         let packed = crate::module_blob::deflate_raw(row.as_bytes()).unwrap();
-        let result = patch_child_headers(Some(&xml), &packed, false).unwrap();
+        let result = patch_child_headers(Some(&xml), &packed).unwrap();
         assert_eq!(
             crate::metadata_model::brace::parse_row(
                 &crate::module_blob::inflate_raw(&result).unwrap()
@@ -734,7 +353,7 @@ mod child_header_tests {
             "{{1,{{3,{{1,0,{id}}},\"StoredName\",{{1,\"ru\",\"Stored synonym\"}},\"old\",7,8,9,10}}}}"
         );
         let packed = crate::module_blob::deflate_raw(row.as_bytes()).unwrap();
-        let result = patch_child_headers(Some(&xml), &packed, false).unwrap();
+        let result = patch_child_headers(Some(&xml), &packed).unwrap();
         let expected = format!("{{1,{{3,{{1,0,{id}}},\"StoredName\",{{0}},\"\",7,8,9,10}}}}");
         assert_eq!(
             crate::metadata_model::brace::parse_row(
@@ -825,154 +444,627 @@ pub(super) fn requires_adoption_adapter(form_xml: &[u8], metadata_xml: &[u8]) ->
     }
     Ok(false)
 }
-// The adopted-form compile is the form writer's (`ibcmd-form-writer`).
-pub(super) use adopted_form::adopted_form_body;
-#[cfg(test)]
-use adopted_form::{STAND_IN, split_form_base_xml, with_call_type_blocks, without_adoption};
-use ibcmd_form_writer::adopted_form;
+/// Split a direct BaseForm into a complete Form document of its own. Byte
+/// spans keep every inherited namespace and source string intact; the base's
+/// controls must never enter the ordinary parser for the extension's root.
+fn split_form_base_xml(xml: &str) -> Result<Option<(String, String)>> {
+    use quick_xml::events::Event;
+    // The slice reader consumes UTF-8 BOM without adding it to its byte
+    // cursor. Normalize the input used for spans, then preserve own's BOM.
+    let had_bom = xml.starts_with('\u{feff}');
+    let xml = xml.strip_prefix('\u{feff}').unwrap_or(xml);
+    let document = ibcmd_xml::XmlReader::from_slice(xml.as_bytes())
+        .context("adopted Form.xml is malformed")?;
+    if document.root().name().local() != "Form" {
+        // without_adoption also folds standalone Events fragments. They have
+        // no enclosing Form/BaseForm pair; full body validation stays with
+        // the native form writer.
+        return Ok(None);
+    }
+    let mut reader = quick_xml::Reader::from_str(xml);
+    let mut depth = 0usize;
+    let mut root_open = None::<String>;
+    let mut root_name = None::<String>;
+    let mut root_version = None::<String>;
+    let mut open_base = None::<(usize, usize)>;
+    let mut base_span = None::<(usize, usize, usize, usize)>;
+    loop {
+        let start = usize::try_from(reader.buffer_position())?;
+        let event = reader.read_event()?;
+        let empty = matches!(&event, Event::Empty(_));
+        match event {
+            Event::Start(node) | Event::Empty(node) => {
+                let end = usize::try_from(reader.buffer_position())?;
+                let name = node.local_name();
+                let version = node
+                    .attributes()
+                    .filter_map(|a| a.ok())
+                    .find(|a| a.key.local_name().as_ref() == b"version")
+                    .map(|a| {
+                        a.decode_and_unescape_value(reader.decoder())
+                            .map(|v| v.into_owned())
+                    })
+                    .transpose()?;
+                if depth == 0 {
+                    root_open = Some(xml[start..end].to_owned());
+                    root_name = Some(std::str::from_utf8(node.name().as_ref())?.to_owned());
+                    root_version = version;
+                } else if name.as_ref() == b"BaseForm" {
+                    if depth != 1 || open_base.is_some() || base_span.is_some() {
+                        bail!("BaseForm must occur once as a direct Form child");
+                    }
+                    if let (Some(base), Some(root)) = (version.as_deref(), root_version.as_deref())
+                        && base != root
+                    {
+                        bail!("BaseForm dialect {base} differs from Form dialect {root}");
+                    }
+                    if empty {
+                        base_span = Some((start, end, end, end));
+                    } else {
+                        open_base = Some((start, end));
+                    }
+                }
+                if !empty {
+                    depth += 1;
+                }
+            }
+            Event::End(node) => {
+                if node.local_name().as_ref() == b"BaseForm" {
+                    let (base_start, inner_start) =
+                        open_base.take().context("BaseForm end without start")?;
+                    base_span = Some((
+                        base_start,
+                        usize::try_from(reader.buffer_position())?,
+                        inner_start,
+                        start,
+                    ));
+                }
+                depth = depth.checked_sub(1).context("Form XML depth underflow")?;
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    let Some((start, end, inner_start, inner_end)) = base_span else {
+        return Ok(None);
+    };
+    let root_open = root_open.context("Form opening tag is missing")?;
+    let root_name = root_name.context("Form root name is missing")?;
+    let base = format!("{root_open}{}</{root_name}>", &xml[inner_start..inner_end]);
+    let mut own = xml.to_owned();
+    own.replace_range(start..end, "");
+    if had_bom {
+        own.insert(0, '\u{feff}');
+    }
+    Ok(Some((own, base)))
+}
+
+/// Compile an adopted form and its inherited base entirely from source XML.
+/// The base is a distinct stored form body, not a second batch of root items.
+/// A base has no source module here; the extension's BSL belongs only to own.
+pub(crate) fn compile_adopted_form_body_base_free(
+    form_xml: &[u8],
+    module_text: Option<&[u8]>,
+    source: Option<&MetadataSourceContext>,
+    items_root: Option<&Path>,
+) -> Result<Option<String>> {
+    let xml = std::str::from_utf8(form_xml).context("Form.xml is not UTF-8")?;
+    let Some((_, base_xml)) = split_form_base_xml(xml)? else {
+        return Ok(None);
+    };
+    let (own_xml, call_types) = without_adoption(xml)?;
+    let own_command_call_types = extract_command_action_call_types(&own_xml)?;
+    let base_command_call_types = extract_command_action_call_types(&base_xml)?;
+    let own = crate::module_blob::compile_native_form_body(
+        own_xml.as_bytes(),
+        module_text,
+        source,
+        items_root,
+    )?;
+    let own = with_call_type_blocks(&own, &call_types);
+    let own = with_command_call_types(&own, &own_command_call_types)?;
+    let base = crate::module_blob::compile_native_form_body(
+        base_xml.as_bytes(),
+        None,
+        source,
+        items_root,
+    )?;
+    let base = with_command_call_types(&base, &base_command_call_types)?;
+    let trimmed = own.trim_end();
+    let head = trimmed
+        .strip_suffix(",0,0}")
+        .context("compiled adopted form has no ordinary ending")?;
+    let base = base.trim().trim_start_matches('\u{feff}');
+    let result = format!("{head},1,{base},0}}{}", &own[trimmed.len()..]);
+    crate::module_blob::parse_form_body_plain(&result)
+        .context("source-built adopted form does not parse back")?;
+    Ok(Some(result))
+}
+
+/// The body of a form an extension adopts, compiled from its `Form.xml`:
+/// the form without `<BaseForm>` and `callType` compiles as a configuration's
+/// form, its event blocks then take the call types
+/// (`crate::mssql_dump::form_extension`: `Before` code 0, `Override` 2,
+/// `After` an empty first handler and the handler second, code 1), and the
+/// base form body the base row carries is put back after it
+/// (`...,1,<base form body>,0` where a form body ends `...,0,0`). An edit of
+/// `<BaseForm>` itself is not taken; the load's own check refuses it.
+pub(super) fn adopted_form_body(
+    form_xml: &[u8],
+    module_text: Option<&[u8]>,
+    source: Option<&MetadataSourceContext>,
+    items_root: Option<&Path>,
+    base_body: &[u8],
+) -> Result<Vec<u8>> {
+    let xml = String::from_utf8(form_xml.to_vec()).context("Form.xml is not UTF-8")?;
+    let (own, call_types) = without_adoption(&xml)?;
+    let own_command_call_types = extract_command_action_call_types(&own)?;
+    let compile = |xml: &str| -> Result<String> {
+        let packed = crate::module_blob::pack_native_form_body_blob(
+            xml.as_bytes(),
+            module_text,
+            source,
+            items_root,
+        )?;
+        String::from_utf8(crate::module_blob::inflate_raw(&packed.blob)?)
+            .context("the compiled form body is not UTF-8")
+    };
+    let plain = compile(&own)?;
+    let plain = with_call_type_blocks(&plain, &call_types);
+    let plain = with_command_call_types(&plain, &own_command_call_types)?;
+    let base_plain = String::from_utf8(crate::module_blob::inflate_raw(base_body)?)
+        .context("the base form body is not UTF-8")?;
+    let parsed = crate::module_blob::parse_form_body_plain(&base_plain)?;
+    if parsed
+        .trailing
+        .get(5)
+        .is_some_and(|field| field.trim() == "0")
+        && parsed
+            .trailing
+            .get(6)
+            .is_some_and(|field| field.trim() == "0")
+    {
+        if xml.contains("<BaseForm") {
+            bail!("Form.xml adds a BaseForm the stored form does not have");
+        }
+        // Common forms adopted without a base record keep the ordinary body
+        // ending; only their event blocks acquire interceptor codes.
+        return crate::module_blob::deflate_raw(plain.as_bytes());
+    }
+    let base_form = match (
+        parsed.trailing.get(5).map(|f| f.trim()),
+        parsed.trailing.get(6),
+    ) {
+        (Some("1"), Some(base)) if base.trim().starts_with('{') => base.trim().to_owned(),
+        _ => bail!("the base form body is not an adopted form's"),
+    };
+    let trimmed = plain.trim_end();
+    let Some(head) = trimmed.strip_suffix(",0,0}") else {
+        bail!("the compiled form body does not end as a form body does");
+    };
+    let spliced = format!("{head},1,{base_form},0}}{}", &plain[trimmed.len()..]);
+    crate::module_blob::deflate_raw(spliced.as_bytes())
+}
+
+/// The stand-in handler an adopted form's event compiles under: one per
+/// stored event, its bindings kept aside.
+const STAND_IN: &str = "ИбкмдПерехватчик";
+
+/// The `(handler, call type)` bindings of one stored event, as the form's
+/// `<Event>` lines spell them (`crate::mssql_dump::form_extension`).
+type Bindings = Vec<(String, String)>;
+
+/// The form XML without `<BaseForm>`, each event's interceptor lines folded
+/// into one line under a stand-in handler, and the stand-ins' bindings.
+fn without_adoption(xml: &str) -> Result<(String, std::collections::BTreeMap<String, Bindings>)> {
+    ibcmd_xml::XmlReader::from_slice(xml.as_bytes()).context("adopted Form.xml is malformed")?;
+    let split = split_form_base_xml(xml)?;
+    let has_base = split.is_some();
+    let mut reader = quick_xml::Reader::from_str(xml);
+    loop {
+        match reader.read_event()? {
+            quick_xml::events::Event::Start(node) | quick_xml::events::Event::Empty(node) => {
+                for attribute in node.attributes() {
+                    let attribute = attribute?;
+                    if attribute.key.local_name().as_ref() != b"callType" {
+                        continue;
+                    }
+                    if attribute.key.as_ref() != b"callType" {
+                        bail!("namespaced callType attributes are unsupported");
+                    }
+                    let call_type = attribute.decode_and_unescape_value(reader.decoder())?;
+                    if !matches!(
+                        call_type.as_ref(),
+                        "Before" | "After" | "Override" | "ChangeAndValidate"
+                    ) {
+                        bail!("unsupported form interceptor callType {call_type:?}");
+                    }
+                    if !has_base
+                        && node.name().local_name().as_ref() == b"Action"
+                        && call_type != "Before"
+                    {
+                        bail!(
+                            "a command interceptor without BaseForm is only evidenced for Before"
+                        );
+                    }
+                }
+            }
+            quick_xml::events::Event::Eof => break,
+            _ => {}
+        }
+    }
+    let own = split.map_or_else(|| xml.to_owned(), |(own, _)| own);
+    let mut stand_ins = std::collections::BTreeMap::new();
+    let mut out = String::with_capacity(own.len());
+    let mut rest = own.as_str();
+    while let Some(open) = rest.find("<Events>") {
+        let body_start = open + "<Events>".len();
+        let close = body_start
+            + rest[body_start..]
+                .find("</Events>")
+                .context("<Events> is not closed")?;
+        out.push_str(&rest[..body_start]);
+        out.push_str(&folded_events(&rest[body_start..close], &mut stand_ins)?);
+        rest = &rest[close..];
+    }
+    out.push_str(rest);
+    // A differently spelled/prefixed Events container must not bypass the
+    // folding pass and silently compile an interceptor as Before.
+    let rewritten = ibcmd_xml::XmlReader::from_slice(out.as_bytes())?;
+    let mut pending = vec![rewritten.root()];
+    while let Some(node) = pending.pop() {
+        if node.name().local() == "Event" && node.attributes().iter().any(|attribute|
+            matches!(attribute.kind(), ibcmd_xml::AttributeKind::Ordinary(name) if name.local() == "callType")) {
+            bail!("unsupported Events XML spelling leaves an uncompiled interceptor");
+        }
+        pending.extend(node.children().iter().filter_map(|child| match child {
+            ibcmd_xml::XmlNode::Element(element) => Some(element),
+            _ => None,
+        }));
+    }
+    Ok((out, stand_ins))
+}
+
+/// An `<Events>` body with each event's interceptor lines (`callType`)
+/// folded into one line under a stand-in; lines without one stay.
+fn folded_events(
+    body: &str,
+    stand_ins: &mut std::collections::BTreeMap<String, Bindings>,
+) -> Result<String> {
+    // (name, call type, handler) per line, in order.
+    let mut lines = Vec::new();
+    let mut reader = quick_xml::Reader::from_str(body);
+    let mut first_start = None;
+    let mut last_end = 0;
+    loop {
+        let start = usize::try_from(reader.buffer_position())?;
+        match reader.read_event()? {
+            quick_xml::events::Event::Start(node) if node.name().as_ref() == b"Event" => {
+                reader.read_to_end(node.name())?;
+            }
+            quick_xml::events::Event::Empty(node) if node.name().as_ref() == b"Event" => {}
+            quick_xml::events::Event::Eof => break,
+            quick_xml::events::Event::Comment(_) => continue,
+            quick_xml::events::Event::Text(text) if text.xml_content()?.trim().is_empty() => {
+                continue;
+            }
+            _ => bail!("unsupported content in form Events"),
+        }
+        let end = usize::try_from(reader.buffer_position())?;
+        first_start.get_or_insert(start);
+        let event_xml = ibcmd_xml::XmlReader::from_slice(body[start..end].as_bytes())
+            .context("form event XML is malformed")?;
+        let node = event_xml.root();
+        let attr = |name: &str| {
+            node.attributes()
+                .iter()
+                .find_map(|attribute| match attribute.kind() {
+                    ibcmd_xml::AttributeKind::Ordinary(key) if key.raw() == name => {
+                        Some(attribute.value())
+                    }
+                    _ => None,
+                })
+        };
+        let name = attr("name").context("form event has no name")?.to_owned();
+        let call_type = attr("callType").map(str::to_owned);
+        if node
+            .children()
+            .iter()
+            .any(|child| matches!(child, ibcmd_xml::XmlNode::Element(_)))
+        {
+            bail!("form event handler must be text");
+        }
+        let handler = node
+            .children()
+            .iter()
+            .filter_map(|child| match child {
+                ibcmd_xml::XmlNode::Text(text) => Some(text.value()),
+                ibcmd_xml::XmlNode::CData(text) => Some(text.value()),
+                _ => None,
+            })
+            .collect::<String>();
+        lines.push((name, call_type, handler, body[start..end].to_owned()));
+        last_end = end;
+    }
+    let Some(first_start) = first_start else {
+        return Ok(body.to_owned());
+    };
+    if lines.iter().all(|(_, call_type, _, _)| call_type.is_none()) {
+        return Ok(body.to_owned());
+    }
+    let indent_start = body[..first_start].rfind('\n').map_or(0, |at| at + 1);
+    let indent = &body[indent_start..first_start];
+    let mut order: Vec<String> = Vec::new();
+    let mut groups: std::collections::BTreeMap<String, Vec<(Option<String>, String, String)>> =
+        std::collections::BTreeMap::new();
+    for (name, call_type, handler, line) in lines {
+        if !groups.contains_key(&name) {
+            order.push(name.clone());
+        }
+        groups
+            .entry(name)
+            .or_default()
+            .push((call_type, handler, line));
+    }
+    let mut folded = Vec::new();
+    for name in order {
+        let group = &groups[&name];
+        if group.iter().all(|(call_type, _, _)| call_type.is_none()) {
+            folded.extend(group.iter().map(|(_, _, line)| line.clone()));
+            continue;
+        }
+        let stand_in = format!("{STAND_IN}{}", stand_ins.len());
+        stand_ins.insert(
+            stand_in.clone(),
+            group
+                .iter()
+                .map(|(call_type, handler, _)| {
+                    (
+                        handler.clone(),
+                        call_type.clone().unwrap_or_else(|| "Before".to_owned()),
+                    )
+                })
+                .collect(),
+        );
+        folded.push(format!("<Event name=\"{name}\">{stand_in}</Event>"));
+    }
+    Ok(format!(
+        "{}{}{}",
+        &body[..first_start],
+        folded.join(&format!("\r\n{indent}")),
+        &body[last_end..]
+    ))
+}
+
+/// The configuration-style event blocks of `plain`
+/// (`{N,(event,"handler")xN,1,0,(event,0,1)xN}`), each stand-in's event
+/// stored as the platform stores an adopted form's: a `Before`/`Override`
+/// binding with a handler first (code 0/2), else an empty first handler;
+/// every other binding after it with its code (`Before` 0, `After` 1,
+/// `Override` 2).
+fn with_call_type_blocks(
+    plain: &str,
+    stand_ins: &std::collections::BTreeMap<String, Bindings>,
+) -> String {
+    let code = |call_type: &str| match call_type {
+        "After" => 1,
+        "Override" => 2,
+        "ChangeAndValidate" => 3,
+        _ => 0,
+    };
+    let mut out = String::with_capacity(plain.len() + 256);
+    let mut copied = 0;
+    let mut at = 0;
+    while let Some(offset) = plain[at..].find('{') {
+        let start = at + offset;
+        at = start + 1;
+        let Some((fields, end)) = crate::external::brace::fields(plain, start) else {
+            continue;
+        };
+        let Ok(count) = fields.first().copied().unwrap_or_default().parse::<usize>() else {
+            continue;
+        };
+        if count == 0 || fields.len() != 3 + 5 * count {
+            continue;
+        }
+        let head = 1 + 2 * count;
+        if fields[head] != "1" || fields[head + 1] != "0" {
+            continue;
+        }
+        let events = (0..count)
+            .map(|index| (fields[1 + 2 * index], fields[2 + 2 * index]))
+            .collect::<Vec<_>>();
+        let configuration_style = events.iter().enumerate().all(|(index, (event, _))| {
+            let tail = head + 2 + 3 * index;
+            fields[tail] == *event && fields[tail + 1] == "0" && fields[tail + 2] == "1"
+        });
+        if !configuration_style {
+            continue;
+        }
+        let mut first = Vec::new();
+        let mut tails = Vec::new();
+        for (event, quoted) in &events {
+            let Some(bindings) = stand_ins.get(quoted.trim_matches('"')) else {
+                first.push(format!("{event},{quoted}"));
+                tails.push(format!("{event},0,1"));
+                continue;
+            };
+            let (first_handler, first_code, extras) = match bindings.first() {
+                Some((handler, call_type))
+                    if !handler.is_empty()
+                        && matches!(
+                            call_type.as_str(),
+                            "Before" | "Override" | "ChangeAndValidate"
+                        ) =>
+                {
+                    (handler.as_str(), code(call_type), &bindings[1..])
+                }
+                _ => ("", 0, &bindings[..]),
+            };
+            first.push(format!(
+                "{event},\"{}\"",
+                first_handler.replace('"', "\"\"")
+            ));
+            let mut tail = format!("{event},{first_code},{}", 1 + extras.len());
+            for (handler, call_type) in extras {
+                tail.push_str(&format!(
+                    ",\"{}\",{}",
+                    handler.replace('"', "\"\""),
+                    code(call_type)
+                ));
+            }
+            tails.push(tail);
+        }
+        out.push_str(&plain[copied..start]);
+        out.push_str(&format!(
+            "{{{count},{},1,0,{}}}",
+            first.join(","),
+            tails.join(",")
+        ));
+        copied = end;
+        at = end;
+    }
+    out.push_str(&plain[copied..]);
+    out
+}
+
+/// Collects command `<Action callType="...">` bindings keyed by `<Command id="...">`
+/// from one form document (`own` or `base`, never shared between them).
+fn extract_command_action_call_types(
+    xml: &str,
+) -> Result<std::collections::BTreeMap<String, String>> {
+    let parsed = ibcmd_xml::XmlReader::from_slice(xml.as_bytes())
+        .context("adopted Form.xml is malformed")?;
+    let mut out = std::collections::BTreeMap::new();
+    let Some(commands) = parsed.root().children().iter().find_map(|child| match child {
+        ibcmd_xml::XmlNode::Element(element) if element.name().local() == "Commands" => {
+            Some(element)
+        }
+        _ => None,
+    }) else {
+        return Ok(out);
+    };
+    for child in commands.children() {
+        let ibcmd_xml::XmlNode::Element(command) = child else {
+            continue;
+        };
+        if command.name().local() != "Command" {
+            continue;
+        }
+        let Some(action) = command.children().iter().find_map(|c| match c {
+            ibcmd_xml::XmlNode::Element(e) if e.name().local() == "Action" => Some(e),
+            _ => None,
+        }) else {
+            continue;
+        };
+        let Some(call_type) = action.attributes().iter().find_map(|attr| match attr.kind() {
+            ibcmd_xml::AttributeKind::Ordinary(key) if key.raw() == "callType" => {
+                Some(attr.value())
+            }
+            _ => None,
+        }) else {
+            continue;
+        };
+        if !matches!(call_type, "Before" | "After" | "Override") {
+            bail!("unsupported command Action callType {call_type:?}");
+        }
+        if call_type == "Before" {
+            continue;
+        }
+        let id = command
+            .attributes()
+            .iter()
+            .find_map(|attr| match attr.kind() {
+                ibcmd_xml::AttributeKind::Ordinary(key) if key.raw() == "id" => Some(attr.value()),
+                _ => None,
+            })
+            .context("adopted <Command> with Action callType has no id")?;
+        if out.insert(id.to_owned(), call_type.to_owned()).is_some() {
+            bail!("duplicate <Command id=\"{id}\"> in adopted form");
+        }
+    }
+    Ok(out)
+}
+
+/// Applies `<Action callType="After|Override">` to compiled `{9,{id,409b9a53-...},...}`
+/// command records inside `plain`, verifying exact arity and unique match per id.
+fn with_command_call_types(
+    plain: &str,
+    command_call_types: &std::collections::BTreeMap<String, String>,
+) -> Result<String> {
+    const FORM_COMMAND_NAMESPACE_UUID: &str = "409b9a53-7f7e-4178-86c1-33176c7c7a7a";
+    if command_call_types.is_empty() {
+        return Ok(plain.to_owned());
+    }
+    let mut matched = std::collections::BTreeSet::new();
+    let mut out = String::with_capacity(plain.len() + 128);
+    let mut copied = 0;
+    let mut at = 0;
+    while let Some(offset) = plain[at..].find("{9,{") {
+        let start = at + offset;
+        at = start + 1;
+        let Some((fields, end)) = crate::external::brace::fields(plain, start) else {
+            continue;
+        };
+        if fields.len() != 19 || fields[0] != "9" || fields[15] != "1" || fields[16] != "0" {
+            continue;
+        }
+        let Some((id_fields, _)) = crate::external::brace::fields(fields[1], 0) else {
+            continue;
+        };
+        if id_fields.len() != 2 || id_fields[1] != FORM_COMMAND_NAMESPACE_UUID {
+            continue;
+        }
+        let command_id = id_fields[0];
+        let Some(call_type) = command_call_types.get(command_id) else {
+            continue;
+        };
+        if !matched.insert(command_id.to_owned()) {
+            bail!("compiled form contains duplicate command record for id {command_id}");
+        }
+        let mut rewritten = Vec::with_capacity(21);
+        match call_type.as_str() {
+            "Override" => {
+                rewritten.extend_from_slice(&fields[..16]);
+                rewritten.push("2");
+                rewritten.extend_from_slice(&fields[17..]);
+            }
+            "After" => {
+                rewritten.extend_from_slice(&fields[..8]);
+                rewritten.push("\"\"");
+                rewritten.extend_from_slice(&fields[9..15]);
+                rewritten.push("2");
+                rewritten.push("0");
+                rewritten.push(fields[8]);
+                rewritten.push("1");
+                rewritten.extend_from_slice(&fields[17..]);
+            }
+            other => bail!("unsupported command Action callType {other:?}"),
+        }
+        out.push_str(&plain[copied..start]);
+        out.push('{');
+        out.push_str(&rewritten.join(","));
+        out.push('}');
+        copied = end;
+        at = end;
+    }
+    if matched.len() != command_call_types.len() {
+        let missing: Vec<&str> = command_call_types
+            .keys()
+            .filter(|id| !matched.contains(id.as_str()))
+            .map(String::as_str)
+            .collect();
+        bail!(
+            "compiled adopted form missed command Action callType bindings for ids: {:?}",
+            missing
+        );
+    }
+    out.push_str(&plain[copied..]);
+    Ok(out)
+}
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn offline_extension_update_compiles_adopted_form_role_and_schema_together()
-    -> anyhow::Result<()> {
-        const CHILD: &str = "IBCMD_TEST_ADOPTED_FORM_WITHOUT_BODY_CHILD";
-        // The offline compiler installs a process-wide Config snapshot.
-        let Some(case) = std::env::var_os(CHILD) else {
-            const TEST: &str = concat!(
-                module_path!(),
-                "::offline_extension_update_compiles_adopted_form_role_and_schema_together"
-            );
-            for case in ["new-descriptor", "existing-descriptor"] {
-                let output = std::process::Command::new(std::env::current_exe()?)
-                    .args([
-                        "--exact",
-                        TEST.trim_start_matches("ibcmd_rs::"),
-                        "--nocapture",
-                    ])
-                    .env(CHILD, case)
-                    .output()?;
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                anyhow::ensure!(
-                    output.status.success() && stdout.contains("test result: ok. 1 passed;"),
-                    "{case}: {stdout}\n{}",
-                    String::from_utf8_lossy(&output.stderr),
-                );
-            }
-            return Ok(());
-        };
-        let root =
-            std::env::temp_dir().join(format!("ibcmd-adopted-form-{}", uuid::Uuid::new_v4()));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
-        let form = root.join("CommonForms/Report/Ext/Form.xml");
-        std::fs::create_dir_all(form.parent().unwrap())?;
-        let descriptor = root.join("CommonForms/Report.xml");
-        let id = "aaaaaaaa-0000-4000-8000-000000000001";
-        let main_id = "aaaaaaaa-0000-4000-8000-000000000002";
-        let role_id = "aaaaaaaa-0000-4000-8000-000000000003";
-        let template_id = "aaaaaaaa-0000-4000-8000-000000000004";
-        let metadata = format!(
-            r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.21">
-              <CommonForm uuid="{id}"><Properties><Name>Report</Name><ObjectBelonging>Adopted</ObjectBelonging>
-                <ExtendedConfigurationObject>{main_id}</ExtendedConfigurationObject>
-              </Properties></CommonForm></MetaDataObject>"#
-        );
-        std::fs::write(&descriptor, &metadata)?;
-        std::fs::write(
-            root.join("Configuration.xml"),
-            include_bytes!(
-                "../../tests/fixtures/native-evidence/extension-empty/native-8.5.1/Configuration.xml"
-            ),
-        )?;
-        let main = crate::mssql_dump::extension::ResolvedIndexes {
-            common_form_types: std::collections::BTreeMap::from([(
-                main_id.to_owned(),
-                crate::mssql_dump::DeclaredFormType::Managed,
-            )]),
-            object_refs: std::collections::BTreeMap::from([(
-                "aaaaaaaa-0000-4000-8000-000000000005".to_owned(),
-                "Document.External".to_owned(),
-            )]),
-            ..Default::default()
-        };
-        let mut base = std::collections::HashMap::from([("configinfo".to_owned(), Vec::new())]);
-        if case == "existing-descriptor" {
-            let mut context = crate::metadata_model::DescriptorContext::new(&root, "2.21")?;
-            crate::extension::base_context::install_descriptor(&mut context, &main)?;
-            base.insert(
-                id.to_owned(),
-                crate::extension::build::compile_descriptor(
-                    "CommonForm",
-                    &descriptor,
-                    metadata.as_bytes(),
-                    &context,
-                )?,
-            );
-        }
-        std::fs::write(
-            &form,
-            br#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.21">
-                <AutoCommandBar name="FormCommandBar" id="-1"/><Attributes/>
-                <BaseForm version="2.21"><AutoCommandBar name="InheritedBar" id="-1"/><Attributes/></BaseForm>
-            </Form>"#,
-        )?;
-        let template = crate::module_blob::decode_base64_mime(include_str!(
-            "../../tests/fixtures/native-evidence/8.3.27.2214/dcs-typeid-reference/native-template.xml.b64"
-        )).expect("the schema fixture is valid base64");
-        let renamed = String::from_utf8(template)?.replace("d5p1", "d19p1");
-        for (kind, name, uuid, folder, properties, body, bytes) in [
-            (
-                "Role", "Access", role_id, "Roles", "", "Rights.xml",
-                b"<Rights><object><name>Document.External</name><right><name>Read</name><value>true</value></right></object></Rights>".as_slice(),
-            ),
-            (
-                "CommonTemplate", "ReportSchema", template_id, "CommonTemplates",
-                "<TemplateType>DataCompositionSchema</TemplateType>", "Template.xml", renamed.as_bytes(),
-            ),
-        ] {
-            let parent = root.join(folder);
-            let ext = parent.join(name).join("Ext");
-            std::fs::create_dir_all(&ext)?;
-            std::fs::write(parent.join(format!("{name}.xml")), format!(
-                r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.21"><{kind} uuid="{uuid}"><Properties><Name>{name}</Name>{properties}</Properties></{kind}></MetaDataObject>"#,
-            ))?;
-            std::fs::write(ext.join(body), bytes)?;
-        }
-        let compiled = super::compile_source_rows_offline_with_base(
-            &root,
-            base,
-            &[
-                "CommonForms/Report",
-                "Roles/Access",
-                "CommonTemplates/ReportSchema",
-            ]
-            .map(str::to_owned),
-            &[],
-            Some(crate::load::CompileContext::Extension(
-                crate::load::ExtensionCompileContext::new(&main),
-            )),
-        )?;
-        assert!(compiled.rows.iter().any(|(key, _)| key == id));
-        let body_key = format!("{id}.0");
-        let (_, packed) = compiled
-            .rows
-            .iter()
-            .find(|(key, _)| key == &body_key)
-            .expect("the update must stage the authored CommonForm body");
-        let parsed = crate::module_blob::parse_form_body_blob(packed)?;
-        assert_eq!(parsed.trailing[5].trim(), "1");
-        assert!(parsed.trailing[6].contains("InheritedBar"));
-        for uuid in [role_id, template_id] {
-            assert!(
-                compiled
-                    .rows
-                    .iter()
-                    .any(|(key, _)| key == &format!("{uuid}.0"))
-            );
-        }
-        Ok(())
-    }
-
     #[test]
     fn noncanonical_events_containers_cannot_silently_compile_before() {
         let metadata =
@@ -1268,22 +1360,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn an_adopted_form_writes_change_and_validate_before_the_after_handler() {
-        let xml = "<Form><Events><Event name=\"OnCreateAtServer\" callType=\"ChangeAndValidate\">Validate</Event><Event name=\"OnCreateAtServer\" callType=\"After\">Finish</Event></Events></Form>";
-        let (_, stand_ins) = super::without_adoption(xml).unwrap();
-        let stand_in = format!("{}0", super::STAND_IN);
-        let block = format!("{{1,e,\"{stand_in}\",1,0,e,0,1}}");
-        assert_eq!(
-            super::with_call_type_blocks(&block, &stand_ins),
-            r#"{1,e,"Validate",1,0,e,3,2,"Finish",1}"#
-        );
-        assert!(
-            super::without_adoption(&xml.replace("callType=\"After\"", "callType=\"Before\""))
-                .is_err()
-        );
-    }
-
     /// `<UseForFoldersAndItems>` is a catalog's (or a characteristic type
     /// chart's) form property: written though the form declares no main
     /// attribute (an adopted form: its main attribute is the base form's).
@@ -1432,6 +1508,40 @@ mod adopted_base_free_tests {
     }
 
     #[test]
+    fn command_action_call_types_rewrite_after_and_override_by_id() -> Result<()> {
+        let xml = concat!(
+            "<Form version=\"2.20\"><Commands>",
+            "<Command name=\"CmdBefore\" id=\"1\"><Action callType=\"Before\">DoBefore</Action></Command>",
+            "<Command name=\"CmdAfter\" id=\"2\"><Action callType=\"After\">DoAfter</Action></Command>",
+            "<Command name=\"CmdOverride\" id=\"3\"><Action callType=\"Override\">DoOverride</Action></Command>",
+            "</Commands></Form>"
+        );
+        let map = super::extract_command_action_call_types(xml)?;
+        assert_eq!(map.len(), 2);
+        assert_eq!(map.get("2").map(String::as_str), Some("After"));
+        assert_eq!(map.get("3").map(String::as_str), Some("Override"));
+
+        let ns = "409b9a53-7f7e-4178-86c1-33176c7c7a7a";
+        let plain = format!(
+            "{{3,\
+             {{9,{{1,{ns}}},\"CmdBefore\",{{1,0}},{{1,0}},{{0}},{{0,0,0}},{{4}},\"DoBefore\",3,0,0,{{0,0}},1,0,1,0,0,2}},\
+             {{9,{{2,{ns}}},\"CmdAfter\",{{1,0}},{{1,0}},{{0}},{{0,0,0}},{{4}},\"DoAfter\",3,0,0,{{0,0}},1,0,1,0,0,1}},\
+             {{9,{{3,{ns}}},\"CmdOverride\",{{1,0}},{{1,0}},{{0}},{{0,0,0}},{{4}},\"DoOverride\",3,0,0,{{0,0}},1,0,1,0,0,0}}\
+             }}"
+        );
+        let rewritten = super::with_command_call_types(&plain, &map)?;
+        assert!(rewritten.contains("\"DoBefore\",3,0,0,{0,0},1,0,1,0,0,2}"), "{rewritten}");
+        assert!(rewritten.contains("\"\",3,0,0,{0,0},1,0,2,0,\"DoAfter\",1,0,1}"), "{rewritten}");
+        assert!(rewritten.contains("\"DoOverride\",3,0,0,{0,0},1,0,1,2,0,0}"), "{rewritten}");
+
+        // Missing command id in compiled body must fail closed.
+        let mut missing_map = map.clone();
+        missing_map.insert("99".to_string(), "After".to_string());
+        assert!(super::with_command_call_types(&plain, &missing_map).is_err());
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "local native source XML via IBCMD_RS_NATIVE_ADOPTED_FORM"]
     fn local_native_adopted_form_split_preserves_scopes() -> Result<()> {
         let path = std::path::PathBuf::from(
@@ -1481,60 +1591,6 @@ mod adopted_base_free_tests {
             own_names.len(),
             base_names.len()
         );
-        Ok(())
-    }
-
-    #[test]
-    fn sync_adopted_children_adds_removes_and_recursively_syncs_preserving_retained_payloads()
-    -> Result<()> {
-        const OWNER: &str = "ad6b03e9-9cb4-4494-9294-f7bef7724cb5";
-        const ATTR_CLASS: &str = "cf4abea7-37b2-11d4-940f-008048da11f9";
-        const TS_CLASS: &str = "932159f9-95b2-4e76-a8dd-8849fe5c5ded";
-        const TS_ATTR_CLASS: &str = "888744e1-b616-11d4-9436-004095e12fc7";
-        const FORM_CLASS: &str = "d5b0e5ed-256d-401c-9c36-f630cafd8a62";
-        const FORM_ID: &str = "11111111-1111-4111-8111-111111111111";
-
-        const ATTR_KEEP: &str = "22222222-2222-4222-8222-222222222201";
-        const ATTR_DROP: &str = "22222222-2222-4222-8222-222222222202";
-        const ATTR_ADD: &str = "22222222-2222-4222-8222-222222222203";
-
-        const TS_KEEP: &str = "33333333-3333-4333-8333-333333333301";
-        const TS_A_KEEP: &str = "33333333-3333-4333-8333-333333333302";
-        const TS_A_DROP: &str = "33333333-3333-4333-8333-333333333303";
-        const TS_A_ADD: &str = "33333333-3333-4333-8333-333333333304";
-
-        let base_text = format!(
-            "\u{feff}{{1,{{56,{{0,{{3,{{1,0,{OWNER}}},\"Owner\",{{0}},\"\",0,0,00000000-0000-0000-0000-000000000000,0}}}},\"OWNER_NATIVE_MARKER\"}},3,{{{ATTR_CLASS},2,{{{{0,{{3,{{1,0,{ATTR_KEEP}}},\"Keep\",{{0}},\"\",0,0,00000000-0000-0000-0000-000000000000,0}},\"KEEP_NATIVE_MARKER\"}}}},{{{{0,{{3,{{1,0,{ATTR_DROP}}},\"Drop\",{{0}},\"\",0,0,00000000-0000-0000-0000-000000000000,0}}}}}}}},{{{TS_CLASS},1,{{{{0,{{3,{{1,0,{TS_KEEP}}},\"Lines\",{{0}},\"\",0,0,00000000-0000-0000-0000-000000000000,0}},\"TS_NATIVE_MARKER\"}},1,{{{TS_ATTR_CLASS},2,{{{{0,{{3,{{1,0,{TS_A_KEEP}}},\"LineKeep\",{{0}},\"\",0,0,00000000-0000-0000-0000-000000000000,0}},\"LINE_KEEP_NATIVE\"}}}},{{{{0,{{3,{{1,0,{TS_A_DROP}}},\"LineDrop\",{{0}},\"\",0,0,00000000-0000-0000-0000-000000000000,0}}}}}}}}}}}},{{{FORM_CLASS},1,{FORM_ID}}}}}"
-        );
-        let donor_text = format!(
-            "\u{feff}{{1,{{56,{{0,{{3,{{1,0,{OWNER}}},\"Owner\",{{0}},\"\",0,0,00000000-0000-0000-0000-000000000000,0}}}},\"DONOR_OWNER_DEFAULT\"}},3,{{{ATTR_CLASS},2,{{{{0,{{3,{{1,0,{ATTR_KEEP}}},\"Keep\",{{0}},\"\",0,0,00000000-0000-0000-0000-000000000000,0}},\"DONOR_KEEP_DEFAULT\"}}}},{{{{0,{{3,{{1,0,{ATTR_ADD}}},\"Added\",{{0}},\"\",0,0,00000000-0000-0000-0000-000000000000,0}},\"ADDED_FROM_DONOR\"}}}}}},{{{TS_CLASS},1,{{{{0,{{3,{{1,0,{TS_KEEP}}},\"Lines\",{{0}},\"\",0,0,00000000-0000-0000-0000-000000000000,0}},\"DONOR_TS_DEFAULT\"}},1,{{{TS_ATTR_CLASS},2,{{{{0,{{3,{{1,0,{TS_A_KEEP}}},\"LineKeep\",{{0}},\"\",0,0,00000000-0000-0000-0000-000000000000,0}},\"DONOR_LINE_DEFAULT\"}}}},{{{{0,{{3,{{1,0,{TS_A_ADD}}},\"LineAdd\",{{0}},\"\",0,0,00000000-0000-0000-0000-000000000000,0}},\"LINE_ADD_FROM_DONOR\"}}}}}}}}}},{{{FORM_CLASS},1,{FORM_ID}}}}}"
-        );
-
-        let base_packed = crate::module_blob::deflate_raw(base_text.as_bytes())?;
-        let donor_packed = crate::module_blob::deflate_raw(donor_text.as_bytes())?;
-        let expected = [OWNER, ATTR_KEEP, ATTR_ADD, TS_KEEP, TS_A_KEEP, TS_A_ADD]
-            .into_iter()
-            .map(str::to_owned)
-            .collect();
-        let synced_packed = sync_adopted_children(OWNER, &base_packed, &donor_packed, &expected)?;
-        let synced = String::from_utf8(crate::module_blob::inflate_raw(&synced_packed)?)?;
-
-        assert!(synced.contains("OWNER_NATIVE_MARKER"), "{synced}");
-        assert!(!synced.contains("DONOR_OWNER_DEFAULT"), "{synced}");
-        assert!(synced.contains("KEEP_NATIVE_MARKER"), "{synced}");
-        assert!(!synced.contains("DONOR_KEEP_DEFAULT"), "{synced}");
-        assert!(synced.contains("ADDED_FROM_DONOR"), "{synced}");
-        assert!(!synced.contains(ATTR_DROP), "{synced}");
-        assert!(synced.contains("TS_NATIVE_MARKER"), "{synced}");
-        assert!(synced.contains("LINE_KEEP_NATIVE"), "{synced}");
-        assert!(synced.contains("LINE_ADD_FROM_DONOR"), "{synced}");
-        assert!(!synced.contains(TS_A_DROP), "{synced}");
-        assert!(synced.contains(FORM_ID), "{synced}");
-
-        // Mismatched expected identity set fails closed.
-        let mut bad_expected = expected;
-        bad_expected.insert("99999999-9999-4999-8999-999999999999".into());
-        assert!(sync_adopted_children(OWNER, &base_packed, &donor_packed, &bad_expected).is_err());
         Ok(())
     }
 }

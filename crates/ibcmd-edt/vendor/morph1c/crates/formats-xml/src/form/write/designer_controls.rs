@@ -484,7 +484,6 @@ pub(crate) fn push_designer_tooltip_body(
         }
         _ => {}
     }
-    emit_field_designer(el, tt_field(ld::F_TOOL_TIP), &body.properties)?;
     // groupVerticalAlign/groupHorizontalAlign — Enum, ПОСЛЕ Title, порядок групп ОБРАТНЫЙ EDT
     // (witness ВнешниеКомпоненты Title→GroupVerticalAlign).
     emit_field_designer(el, tt_field(ld::F_GROUP_VERTICAL_ALIGN), &body.properties)?;
@@ -696,11 +695,6 @@ pub(crate) fn designer_data_attribute_named(
     // spreadsheet/dynamic_list — та же `<Settings>`-семья.
     if let Some(cs) = &a.chart_settings {
         el.push(super::super::chart::designer_chart_settings(cs)?);
-    }
-    // Планировщик — Designer-инлайн `<Settings xmlns:pl=… xsi:type="pl:Planner">` (EDT держит
-    // тело в сайдкаре `Attributes/<attr>/ExtInfo/PlannerSettings.pnrs`, транскодит pipeline).
-    if let Some(ps) = &a.planner_settings {
-        el.push(super::super::planner::write_designer_planner_settings(ps)?);
     }
     // `<Settings xsi:type="DynamicList">` — динамический список, ПОСЛЕДНИМ (после UseAlways/
     // FunctionalOptions; corpus fact ВыборКонтакта/АдреснаяКнига).

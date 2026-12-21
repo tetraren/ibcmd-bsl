@@ -396,7 +396,6 @@ fn decode_register_object(
     family: &str,
 ) -> Result<MetadataEnvelope, MetadataDecodeError> {
     validate_decode_profile(document, &source, &path)?;
-    let optional_defaults = family == CHART_OF_ACCOUNTS && source.as_str() == "xml-2.22";
     let references: &[&str] = match family {
         CALCULATION_REGISTER => &["Form", "Template", RECALCULATION],
         RECALCULATION => &[],
@@ -423,16 +422,7 @@ fn decode_register_object(
         ));
     }
     let sections = exact_object_sections(object, family, &uris)?;
-    let map = super::business_objects::property_map_with_defaults(
-        sections.properties,
-        property_schema(family),
-        &uris,
-        if optional_defaults {
-            &["StandardAttributes", "StandardTabularSections"]
-        } else {
-            &[]
-        },
-    )?;
+    let map = exact_property_map(sections.properties, property_schema(family), &uris)?;
 
     let mut root_parts = copy_object_parts(generic.root());
     project_root(&mut root_parts, family, &map, &uris)?;
@@ -828,9 +818,7 @@ fn project_coa(
         "StandardTabularSections",
         "DataLockFields",
     ] {
-        if let Some(value) = map.get(name) {
-            require_empty(value, CHART_OF_ACCOUNTS, name)?;
-        }
+        require_empty(map[name], CHART_OF_ACCOUNTS, name)?;
     }
     push_presentations(
         parts,

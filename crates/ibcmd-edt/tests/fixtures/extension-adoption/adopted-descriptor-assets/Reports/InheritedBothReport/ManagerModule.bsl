@@ -1,2 +1,0 @@
-﻿Procedure ProbeManagerModule() Export
-EndProcedure

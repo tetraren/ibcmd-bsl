@@ -4,7 +4,7 @@
 //! by 8.5.1.1529 over its base configuration and dumped by that platform
 //! (`_onecdec/make_v85_extension_fixtures.py`).
 
-use crate::common;
+mod common;
 
 use std::{path::Path, process::Command};
 
@@ -152,13 +152,5 @@ fn adopted_document_with_adopted_children() {
     assert_case(
         "adopted_document_children",
         "adopted/document_children/input.cfe",
-    );
-}
-
-#[test]
-fn adopted_form_interceptors_without_a_base_form() {
-    assert_case(
-        "adopted_form_no_base",
-        "v85_extension_inputs/adopted_form_no_base/input.cfe",
     );
 }

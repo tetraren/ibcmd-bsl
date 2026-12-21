@@ -4,7 +4,7 @@
 //! what a `.cf` element holds, so the rows become the container's entries as
 //! they are.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use anyhow::{Result, bail};
@@ -12,8 +12,6 @@ use ibcmd_core::storage::{
     MultipartIdentity, StorageKey, StoragePatch, StoragePatchEntry, StoragePatchOutcome,
     StoragePatchTarget, StorageProvenance,
 };
-
-use ibcmd_xml::source_tree::BootstrapTemplate;
 
 use crate::legacy_version::InfobaseConfigSourceVersion;
 
@@ -23,11 +21,21 @@ pub fn base_free_entries(
     root: &Path,
     source_version: InfobaseConfigSourceVersion,
 ) -> Result<BTreeMap<String, Vec<u8>>> {
-    let stage = super::empty_stage::prepare_empty_stage(root, Some(source_version.as_str()))?;
-    collect_entries(stage)
+    base_free_entries_for(root, source_version, None, &BTreeSet::new())
 }
 
-fn collect_entries(stage: super::empty_stage::EmptyStage) -> Result<BTreeMap<String, Vec<u8>>> {
+fn base_free_entries_for(
+    root: &Path,
+    source_version: InfobaseConfigSourceVersion,
+    plan: Option<&crate::format_resolver::FormatPlan>,
+    deferred: &BTreeSet<String>,
+) -> Result<BTreeMap<String, Vec<u8>>> {
+    let stage = super::empty_stage::prepare_empty_stage_with_deferred_parents(
+        root,
+        Some(source_version.as_str()),
+        plan,
+        deferred,
+    )?;
     let failures = stage.failures().collect::<Vec<_>>();
     if !failures.is_empty() {
         let shown = failures
@@ -66,54 +74,37 @@ fn collect_entries(stage: super::empty_stage::EmptyStage) -> Result<BTreeMap<Str
     Ok(entries)
 }
 
-/// Preserve the complete inventory used by the XML conversion adapter.
+/// [`base_free_entries`] as the patch `cf bootstrap` publishes, and the
+/// entries' total stored bytes.
 pub fn base_free_patch(
     root: &Path,
     source_version: InfobaseConfigSourceVersion,
 ) -> Result<(StoragePatch, usize)> {
-    build_patch(|| base_free_entries(root, source_version))
+    base_free_patch_for(root, source_version, None)
 }
 
-/// Only cf bootstrap treats the root export index as operational data.
-pub(crate) fn bootstrap_patch(
+pub(crate) fn base_free_patch_for(
     root: &Path,
     source_version: InfobaseConfigSourceVersion,
-    templates: Vec<BootstrapTemplate>,
-) -> Result<(StoragePatch, usize, BTreeMap<StorageKey, BootstrapTemplate>)> {
-    let mut owners = BTreeMap::new();
-    for template in templates {
-        let Some(owner) = template.path.as_str().strip_suffix("/Ext/Template.bin") else {
-            bail!("unknown binary template path {}", template.path);
-        };
-        owners.insert(root.join(format!("{owner}.xml")), template);
-    }
-    let mut bodies = BTreeMap::new();
-    let (patch, retained) = build_patch(|| {
-        let stage =
-            super::empty_stage::prepare_cf_bootstrap(root, source_version.as_str(), &owners)?;
-        for object in &stage.objects {
-            if let Some(template) = owners.remove(&object.xml) {
-                let key = StorageKey::new(&format!("{}.0", object.uuid))?;
-                if bodies.insert(key, template).is_some() {
-                    bail!("duplicate streamed template body for {}", object.uuid);
-                }
-            }
-        }
-        if let Some(template) = owners.values().next() {
-            bail!("no template descriptor for {}", template.path);
-        }
-        collect_entries(stage)
-    })?;
-    Ok((patch, retained, bodies))
+    plan: Option<&crate::format_resolver::FormatPlan>,
+) -> Result<(StoragePatch, usize)> {
+    base_free_patch_with_deferred_parents(root, source_version, plan, &BTreeSet::new())
 }
 
-fn build_patch(
-    compile: impl FnOnce() -> Result<BTreeMap<String, Vec<u8>>>,
+pub(crate) fn base_free_patch_with_deferred_parents(
+    root: &Path,
+    source_version: InfobaseConfigSourceVersion,
+    plan: Option<&crate::format_resolver::FormatPlan>,
+    deferred: &BTreeSet<String>,
 ) -> Result<(StoragePatch, usize)> {
     #[cfg(not(feature = "platform-oracle"))]
-    let entries = compile()?;
+    let entries = base_free_entries_for(root, source_version, plan, deferred)?;
     #[cfg(feature = "platform-oracle")]
-    let entries = research_entries(compile)?;
+    let entries = if plan.is_some() || !deferred.is_empty() {
+        base_free_entries_for(root, source_version, plan, deferred)?
+    } else {
+        research_entries(root, source_version)?
+    };
     let total: usize = entries.values().map(Vec::len).sum();
     let mut patch = Vec::with_capacity(entries.len());
     for (name, bytes) in entries {
@@ -136,17 +127,52 @@ fn build_patch(
     ))
 }
 
+/// Validate the named XML input and give the file-backed publisher only the
+/// checked ordinary source footprint. Vendor CFs are bounded separately and
+/// cannot enlarge the ordinary compiler's decoded budget.
+pub(crate) fn scan_file_backed_xml_source(
+    root: &Path,
+    parents: &super::parent_configuration_spool::DeferredVendorParents,
+) -> Result<(ibcmd_xml::source_tree::SourceInventory, u64)> {
+    use ibcmd_xml::source_tree::{
+        MAX_SOURCE_DEPTH, MAX_SOURCE_DIRECTORIES, MAX_SOURCE_FILES, MAX_SOURCE_FILE_BYTES,
+        MAX_SOURCE_RETAINED_BYTES, ReaderLimits, SourceInventory,
+    };
+    let owned = parents.inventory_lengths()?;
+    let parent_bytes = owned
+        .values()
+        .try_fold(0_usize, |sum, n| sum.checked_add(*n))
+        .ok_or_else(|| anyhow::anyhow!("validated vendor parent source byte total overflow"))?;
+    let inventory = SourceInventory::scan_with_owned_parent_lengths(
+        root,
+        ReaderLimits {
+            files: MAX_SOURCE_FILES,
+            directories: MAX_SOURCE_DIRECTORIES,
+            depth: MAX_SOURCE_DEPTH,
+            asset_bytes: MAX_SOURCE_FILE_BYTES,
+            total_bytes: MAX_SOURCE_RETAINED_BYTES,
+        },
+        owned,
+    )?;
+    let ordinary = inventory
+        .bytes
+        .checked_sub(parent_bytes)
+        .ok_or_else(|| anyhow::anyhow!("validated vendor parents exceed source inventory"))?;
+    Ok((inventory, u64::try_from(ordinary)?))
+}
+
 /// Entry substitution is an oracle diagnostic, excluded from portable builds.
 #[cfg(feature = "platform-oracle")]
 fn research_entries(
-    compile: impl FnOnce() -> Result<BTreeMap<String, Vec<u8>>>,
+    root: &Path,
+    source_version: InfobaseConfigSourceVersion,
 ) -> Result<BTreeMap<String, Vec<u8>>> {
     let mut entries = if std::env::var_os("IBCMD_RS_BASE_FREE_ENTRIES_FROM").is_some()
         && std::env::var_os("IBCMD_RS_BASE_FREE_KEEP_OURS").is_none()
     {
         BTreeMap::new()
     } else {
-        compile()?
+        base_free_entries(root, source_version)?
     };
     // Diagnostics: IBCMD_RS_BASE_FREE_ENTRIES_FROM=<file.cf> takes every
     // entry from that file instead, except those whose name contains one of

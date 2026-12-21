@@ -2250,17 +2250,13 @@ pub fn audit_help_writer(
                     crate::mssql::object_help_body_id(&target.owner_xml, &properties)
                 };
                 let stored = fs::read(inflated.join(format!("{row}__part0.txt"))).ok();
-                let render = |plain: &[u8]| {
-                    if target.template {
-                        context.render_template(plain, source_version)
-                    } else {
-                        context.render(plain, source_version)
-                    }
-                };
-                let stored_round_trip = stored.as_ref().map(|stored| match render(stored) {
-                    Ok(rendered) => rendered_help_difference(&rendered, &target.body),
-                    Err(error) => Some(format!("{error:#}")),
-                });
+                let stored_round_trip =
+                    stored
+                        .as_ref()
+                        .map(|stored| match context.render(stored, source_version) {
+                            Ok(rendered) => rendered_help_difference(&rendered, &target.body),
+                            Err(error) => Some(format!("{error:#}")),
+                        });
                 let compiled = if target.template {
                     crate::mssql::html_template_source_row(
                         &target.owner_xml,
@@ -2306,7 +2302,7 @@ pub fn audit_help_writer(
                         {
                             outcome.plain = Some(first_byte_difference(&plain, stored));
                         }
-                        outcome.round_trip = match render(&plain) {
+                        outcome.round_trip = match context.render(&plain, source_version) {
                             Ok(rendered) => rendered_help_difference(&rendered, &target.body),
                             Err(error) => Some(format!("{error:#}")),
                         };
@@ -3365,7 +3361,6 @@ mod tests {
             "ibcmd-rs-audit-spreadsheet-{}",
             uuid::Uuid::new_v4().hyphenated()
         ));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
         fs::create_dir_all(root.join("CommonTemplates/Good/Ext"))?;
         fs::create_dir_all(root.join("CommonTemplates/Broken/Ext"))?;
         fs::write(
@@ -3440,7 +3435,6 @@ mod tests {
             "ibcmd-rs-audit-spreadsheet-roundtrip-{}",
             uuid::Uuid::new_v4().hyphenated()
         ));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
         fs::create_dir_all(root.join("CommonTemplates/Good/Ext"))?;
         fs::write(
             root.join("CommonTemplates/Good.xml"),
@@ -3596,7 +3590,6 @@ mod tests {
             "ibcmd-rs-audit-forms-{}",
             uuid::Uuid::new_v4().hyphenated()
         ));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
         fs::create_dir_all(root.join("Catalogs/Products/Forms/ListForm/Ext/Form/Items/Icon"))?;
         fs::create_dir_all(root.join("CommonForms/Broken/Ext"))?;
         fs::write(
@@ -3796,7 +3789,6 @@ mod tests {
             "ibcmd-rs-audit-load-coverage-{}",
             uuid::Uuid::new_v4().hyphenated()
         ));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
         fs::create_dir_all(root.join("Catalogs/Products/Forms/ListForm/Ext/Form/Items/Icon"))?;
         fs::create_dir_all(root.join("Catalogs/Products/Ext"))?;
         fs::create_dir_all(root.join("CommonModules/Foo/Ext"))?;

@@ -1,10 +1,13 @@
+#![cfg(not(feature = "platform-oracle"))]
+
 use std::{fs, path::PathBuf, process::Command};
 
 #[path = "support/elf_debug.rs"]
 mod elf_debug;
 
-/// Research commands that locate or run an installed platform. The released
-/// `infobase config export|import` commands access supported databases directly.
+/// Commands that locate or run an installed platform: never in a release.
+/// `infobase` is released: its `config export|import` read and write SQL
+/// Server directly and every other native command is refused, never run.
 const ORACLE_COMMANDS: &[&str] = &["probe", "profile-run", "dump-sources"];
 /// `infobase config` research commands that run the platform's own ibcmd.
 const ORACLE_INFOBASE_COMMANDS: &[&str] = &["roundtrip", "sweep"];
@@ -25,63 +28,26 @@ const EDT_SOURCE_IDS: &[&[u8]] = &[
     b"org.eclipse.xtext.ui.shared.xtextBuilder",
     b"org.eclipse.xtext.ui.shared.xtextNature",
     b".settings/org.eclipse.core.resources.prefs",
-    b".settings/org.eclipse.core.runtime.prefs",
 ];
 
 fn exclude_declarative_edt_ids(bytes: &mut [u8]) {
     for identifier in EDT_SOURCE_IDS {
-        // `memmem` rather than a window scan: the debug test binary scans
-        // the whole debug executable, which a window scan takes minutes on.
-        let positions: Vec<_> = memchr::memmem::find_iter(bytes, identifier)
-            .filter(|&index| {
-                identifier.starts_with(b".settings/")
-                    || !matches!(
-                        bytes.get(index + identifier.len()),
-                        Some(b'.' | b'/' | b'$')
-                    )
+        let positions: Vec<_> = bytes
+            .windows(identifier.len())
+            .enumerate()
+            .filter_map(|(index, window)| {
+                (window == *identifier
+                    && (identifier.starts_with(b".settings/")
+                        || !matches!(
+                            bytes.get(index + identifier.len()),
+                            Some(b'.' | b'/' | b'$')
+                        )))
+                .then_some(index)
             })
             .collect();
         for index in positions {
             bytes[index..index + identifier.len()].fill(0);
         }
-    }
-}
-
-#[cfg(windows)]
-fn assert_reviewed_windows_observer_source() {
-    use sha2::{Digest, Sha256};
-
-    // The marker belongs only to a reviewed, digest-pinned observer identity.
-    // The independent release audit also checks for additional source
-    // references across the repository. These hashes must be re-reviewed if
-    // an identity consumer changes; they are not a general executable waiver.
-    let reviewed = [
-        (
-            include_str!("../crates/ibcmd-mssql-live/src/mssql_managed_worker/native.rs"),
-            "7fb629959463773c044610d6e9bb1c47b1c0e31839d307aec0e7bf625d970262",
-        ),
-        (
-            include_str!("../crates/ibcmd-mssql-live/src/mssql_managed_worker/native/observer.rs"),
-            "23d4bfbd9b7cf0f09606d1b2f44486ee3c2df671905f073227a206836225f831",
-        ),
-        (
-            include_str!(
-                "../crates/ibcmd-mssql-live/src/mssql_managed_worker/native/quarantine.rs"
-            ),
-            "3910b1602f7bd9db77544ce509f87d5369841d0bf9a599db47e27e98c7d429bd",
-        ),
-        (
-            include_str!("../crates/ibcmd-mssql-live/src/mssql_managed_worker/native/listeners.rs"),
-            "c0ee3c3367406372f105ddd4caf7471196dec88f8f3c5ee48877dd28d038b0df",
-        ),
-    ];
-    for (source, expected) in reviewed {
-        let normalized = source.replace("\r\n", "\n");
-        assert_eq!(
-            format!("{:x}", Sha256::digest(normalized.as_bytes())),
-            expected,
-            "Windows observer identity consumer changed; independent review required"
-        );
     }
 }
 
@@ -132,18 +98,27 @@ fn released_infobase_mode_refuses_rather_than_runs_the_platform() {
         assert!(stdout.contains("Указана неполная команда"), "{stdout}");
     }
     // What only the platform does is refused by name, with no PATH to find
-    // it on and nothing launched. `infobase create` and `config apply` are
-    // served by ibcmd-rs without the platform; `config apply`'s dynamic update
-    // is served since 0.5 (#347), and its extension writes require an explicit
-    // verified target.
-    for args in [&[
-        "infobase",
-        "dump",
-        "--dbms=MSSQLServer",
-        "--db-server=localhost",
-        "--db-name=ibcmd_rs_boundary",
-    ][..]]
-    {
+    // it on and nothing launched. `config apply` itself is served by
+    // ibcmd-rs (without the platform) since 0.4, and its dynamic update since 0.5 (#347); its
+    // extensions are not.
+    for args in [
+        &[
+            "infobase",
+            "create",
+            "--dbms=MSSQLServer",
+            "--db-server=localhost",
+            "--db-name=ibcmd_rs_boundary",
+        ][..],
+        &[
+            "infobase",
+            "config",
+            "apply",
+            "--dbms=MSSQLServer",
+            "--db-server=localhost",
+            "--db-name=ibcmd_rs_boundary",
+            "--extension=E",
+        ][..],
+    ] {
         let output = run(args);
         assert_eq!(output.status.code(), Some(1), "{args:?}");
         let stderr = String::from_utf8(output.stderr).unwrap();
@@ -152,54 +127,6 @@ fn released_infobase_mode_refuses_rather_than_runs_the_platform() {
             "{args:?}: {stderr}"
         );
     }
-    // With no PATH, the own direct extension route fails its exact-build
-    // guard before any SQL connection or external program. A managed request
-    // still fails its verified-target binding guard, never falling back to
-    // the platform.
-    let missing_target = run(&["infobase", "config", "apply", "--extension=E"]);
-    assert_eq!(
-        missing_target.status.code(),
-        Some(if cfg!(windows) { -1 } else { 255 })
-    );
-    assert!(
-        String::from_utf8(missing_target.stderr)
-            .unwrap()
-            .contains("не указана информационная база")
-    );
-    let output = run(&[
-        "infobase",
-        "config",
-        "apply",
-        "--extension=E",
-        "--dbms=MSSQLServer",
-        "--db-server=localhost",
-        "--db-name=ibcmd_rs_boundary",
-    ]);
-    assert_eq!(
-        output.status.code(),
-        Some(if cfg!(windows) { -1 } else { 255 })
-    );
-    assert!(
-        String::from_utf8(output.stderr)
-            .unwrap()
-            .contains("ordinary extension apply requires the exact measured platform build")
-    );
-    let managed = run(&[
-        "infobase",
-        "config",
-        "apply",
-        "--extension=E",
-        "--infobase-id=00000000-0000-0000-0000-000000000002",
-    ]);
-    assert_eq!(
-        managed.status.code(),
-        Some(if cfg!(windows) { -1 } else { 255 })
-    );
-    assert!(
-        String::from_utf8(managed.stderr)
-            .unwrap()
-            .contains("extension writes require --cluster-id")
-    );
 }
 
 #[test]
@@ -214,12 +141,10 @@ fn default_binary_has_no_known_platform_or_edt_payload_markers() {
     exclude_declarative_edt_ids(&mut bytes);
 
     for marker in FORBIDDEN_BINARY_MARKERS {
-        if let Some(offset) = memchr::memmem::find(&bytes, marker) {
-            #[cfg(windows)]
-            if *marker == b"1cv8c.exe" && memchr::memmem::find_iter(&bytes, marker).count() == 1 {
-                assert_reviewed_windows_observer_source();
-                continue;
-            }
+        if let Some(offset) = bytes
+            .windows(marker.len())
+            .position(|window| window == *marker)
+        {
             let start = offset.saturating_sub(32);
             let end = (offset + marker.len() + 32).min(bytes.len());
             panic!(

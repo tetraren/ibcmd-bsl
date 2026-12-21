@@ -12,13 +12,6 @@
 //! with a database's stored Config rows without touching any database, and
 //! `mssql-stage-source-objects --base-free`, which loads it into ConfigSave
 //! with SQL that does not read Config at all.
-//!
-//! Explicit live XML import also uses the compiler. With a matching prepared
-//! target, verification may preserve the active representation after comparing
-//! the source with the active export and again with the complete staged export.
-
-mod existing;
-mod neutral;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
@@ -32,14 +25,14 @@ use serde::Serialize;
 
 use super::stage_timing;
 use super::{
-    BASE_FREE_MISSING_ROW, BulkStageRow, GeneratedBlobReport, MetadataBodyFamily, PreparedImport,
+    BASE_FREE_MISSING_ROW, BulkStageRow, GeneratedBlobReport, MetadataBodyFamily,
     StageSourceObjectsReport, StagedMetadataBodyReport, StagedMetadataObjectReport,
     StorageTableManifest, build_bulk_stage_prepare_sql, bulk_stage_paths,
     bulk_stage_rows_file_needed, bulk_stage_table_name, command_interface_body_suffix,
     infer_common_module_text_path, mssql_compile_axes_from_metadata_xml, pack_module_body_source,
-    prepare_metadata_body_family, quote_ident, require_non_lab_confirmation, run_bulk_stage,
-    source_module_body_path, source_xml_version_from_bytes, storage_table_stats,
-    write_bulk_stage_rows,
+    prepare_metadata_body_family, quote_ident, require_non_lab_confirmation,
+    resolve_sqlcmd_password, run_bulk_stage, source_module_body_path,
+    source_xml_version_from_bytes, stage_sql, storage_table_stats, write_bulk_stage_rows,
 };
 use crate::cli::MssqlStageSourceObjectsArgs;
 use crate::compiler::families::assets::SourceAssetRegistry;
@@ -49,9 +42,9 @@ use crate::metadata_model::root::{
     ConfigurationFacts, MODULE_GROUP_CLASS_ID, configuration_facts, root_row, version_row,
     versions_row,
 };
-use crate::metadata_model::{DescriptorContext, compile_descriptor, compile_patch_descriptor};
+use crate::metadata_model::{DescriptorContext, compile_descriptor};
 use crate::module_blob::{
-    MetadataSource, SimpleMetadataXmlProperties, deflate_raw, hex_sha256, inflate_raw,
+    SimpleMetadataXmlProperties, deflate_raw, hex_sha256, inflate_raw,
     parse_simple_metadata_xml_properties,
 };
 use crate::parallel;
@@ -94,13 +87,11 @@ pub(crate) struct EmptyStageObject {
     pub properties: Option<SimpleMetadataXmlProperties>,
     pub rows: Vec<EmptyStageRow>,
     pub failures: Vec<EmptyStageFailure>,
-    pub warnings: Vec<crate::extension::build::BuildIssue>,
 }
 
 /// What every row of a tree needs besides its own XML.
 pub(crate) struct EmptyStageContext {
     pub extension: bool,
-    patch: bool,
     pub root: PathBuf,
     pub version: String,
     pub facts: ConfigurationFacts,
@@ -111,9 +102,6 @@ pub(crate) struct EmptyStageContext {
     /// The tree's files and folders, listed once (`source_listing::walk`):
     /// every object's writers answer their existence probes from it.
     pub listing: Option<std::sync::Arc<SourceListing>>,
-    /// Optional verified original `.cfe` archive for preserving uncontrolled
-    /// native properties of adopted objects during extension compilation.
-    pub reference_cfe: Option<std::sync::Arc<crate::extension::reference_cfe::ReferenceCfe>>,
 }
 
 impl EmptyStageContext {
@@ -125,6 +113,16 @@ impl EmptyStageContext {
         files: &[(PathBuf, std::sync::Arc<Vec<u8>>)],
         listing: Option<std::sync::Arc<SourceListing>>,
     ) -> Result<Self> {
+        Self::new_for(root, version, files, listing, None)
+    }
+
+    pub(crate) fn new_for(
+        root: &Path,
+        version: Option<&str>,
+        files: &[(PathBuf, std::sync::Arc<Vec<u8>>)],
+        listing: Option<std::sync::Arc<SourceListing>>,
+        plan: Option<&crate::format_resolver::FormatPlan>,
+    ) -> Result<Self> {
         // Nor any always-used constant: track A compiles each constant with
         // the flag clear, and a constants set is written against that.
         if crate::module_blob::clear_always_used_constants() {
@@ -132,7 +130,7 @@ impl EmptyStageContext {
                 "IBCMD_RS_ALWAYS_USED_CONSTANTS is ignored: it names a target database's flags, and an empty infobase's constants carry none"
             );
         }
-        Self::for_objects(root, version, files, listing, true)
+        Self::for_objects_with_plan(root, version, files, listing, plan)
     }
 
     /// The context for compiling single objects inside a patch stage
@@ -141,159 +139,90 @@ impl EmptyStageContext {
     /// stage still has base rows and the target's always-used constants. Each
     /// object is compiled with `SqlExec::detached(BASE_FREE_MISSING_ROW)`, which
     /// its writers take for "no base row".
-    pub fn for_patch(
+    pub fn for_objects(
         root: &Path,
         version: Option<&str>,
         files: &[(PathBuf, std::sync::Arc<Vec<u8>>)],
         listing: Option<std::sync::Arc<SourceListing>>,
     ) -> Result<Self> {
-        Self::for_objects(root, version, files, listing, false)
+        Self::for_objects_with_plan(root, version, files, listing, None)
     }
 
-    /// Context for incremental single-object compilation where `Configuration.xml`
-    /// may be absent (sparse directory). Falls back to `fallback_facts` derived
-    /// from the active database's `Configuration` root descriptor when
-    /// `Configuration.xml` is not on disk.
-    pub(super) fn for_incremental(
-        root: &Path,
-        version: Option<&str>,
-        files: &[(PathBuf, std::sync::Arc<Vec<u8>>)],
-        fallback_facts: crate::metadata_model::root::ConfigurationFacts,
-        fallback_module_group: Option<String>,
-        listing: Option<std::sync::Arc<SourceListing>>,
-    ) -> Result<Self> {
-        let configuration_path = root.join("Configuration.xml");
-        if configuration_path.is_file() {
-            return Self::for_patch(root, version, files, listing);
-        }
-        let declared_version = files
-            .iter()
-            .find_map(|(_, bytes)| source_xml_version_from_bytes(bytes).ok().flatten());
-        let version = version
-            .map(str::to_owned)
-            .or(declared_version)
-            .unwrap_or_else(|| "2.20".to_owned());
-        let platform = crate::platform::of_xml_dialect(&version);
-        let xml_2_21 = platform.xml_version() == crate::cli::InfobaseConfigSourceVersion::V2_21;
-        let layout_8_5_1 =
-            fallback_facts.shape == crate::metadata_model::root::ConfigurationShape::V76;
-        crate::module_blob::XML_2_21_TREE_IN_LAYOUT_8_3
-            .store(xml_2_21 && !layout_8_5_1, Ordering::Relaxed);
-        let facts = fallback_facts;
-        let mut descriptors = DescriptorContext::with_files(root, &version, files)?;
-        if descriptors.index.configuration_uuid.is_none() {
-            descriptors.index.configuration_uuid = Some(facts.uuid.clone());
-        }
-        if descriptors.index.compatibility_mode.is_none() {
-            descriptors.index.compatibility_mode = Some(
-                ibcmd_metadata_model::metadata_model::root::export::version_text(
-                    facts.compatibility,
-                ),
-            );
-        }
-        Ok(Self {
-            extension: false,
-            patch: true,
-            root: root.to_path_buf(),
-            version,
-            facts,
-            descriptors,
-            module_group: fallback_module_group,
-            listing,
-            reference_cfe: None,
-        })
-    }
-
-    fn for_objects(
+    fn for_objects_with_plan(
         root: &Path,
         version: Option<&str>,
         files: &[(PathBuf, std::sync::Arc<Vec<u8>>)],
         listing: Option<std::sync::Arc<SourceListing>>,
-        initial: bool,
+        plan: Option<&crate::format_resolver::FormatPlan>,
     ) -> Result<Self> {
         let configuration_path = root.join("Configuration.xml");
-        // The root facts and ownership checks must describe the bytes that
-        // descriptor compilation will see, even when the source tree changes.
-        let configuration = if initial
-            && let Some((_, bytes)) = files.iter().find(|(p, _)| *p == configuration_path)
-        {
-            std::sync::Arc::clone(bytes)
-        } else {
-            std::sync::Arc::new(
-                fs::read(&configuration_path)
-                    .with_context(|| format!("failed to read {}", configuration_path.display()))?,
-            )
+        let configuration = fs::read(&configuration_path)
+            .with_context(|| format!("failed to read {}", configuration_path.display()))?;
+        let version = match version {
+            Some(version) => version.to_string(),
+            None => source_xml_version_from_bytes(&configuration)?
+                .ok_or_else(|| anyhow!("Configuration.xml declares no source version"))?,
         };
-        let declared_version = source_xml_version_from_bytes(&configuration)?;
-        let version = version
-            .map(str::to_owned)
-            .or(declared_version)
-            .ok_or_else(|| anyhow!("Configuration.xml declares no source version"))?;
-        let extension = crate::extension::build::is_extension_root(
-            crate::metadata_model::xml::MetadataXml::parse(&configuration)?.object()?,
-        );
+        let extension = crate::metadata_model::xml::MetadataXml::parse(&configuration)?
+            .object()?
+            .path(&["Properties", "ConfigurationExtensionPurpose"])
+            .is_some();
         let mut facts = configuration_facts(&configuration)?;
-        // Body layouts follow the configuration, not the XML dialect: a 2.21
-        // tree of an 8.3-compatible configuration stores 8.3 bodies (the
-        // layout the registry's `FormLayout::stored` gives it) unless its
-        // forms show it is stored the 8.5 way
-        // (`metadata_model::common::tree_stores_layout_8_5_1`); the
-        // Configuration tuple takes the same layout.
         let platform = crate::platform::of_xml_dialect(&version);
-        let xml_2_21 = platform.xml_version() == crate::cli::InfobaseConfigSourceVersion::V2_21;
-        let layout_8_5_1 = xml_2_21
-            && platform.form_layout() >= crate::platform::FormLayout::V8_5_1
-            && crate::metadata_model::common::tree_stores_layout_8_5_1(root);
-        crate::module_blob::XML_2_21_TREE_IN_LAYOUT_8_3
-            .store(xml_2_21 && !layout_8_5_1, Ordering::Relaxed);
-        if layout_8_5_1 {
-            facts.shape = crate::metadata_model::root::ConfigurationShape::V76;
-        }
-        let descriptors = if initial && !extension {
-            DescriptorContext::with_initial_files(root, &version, files, &configuration)?
+        let xml_dialect = platform.xml_version();
+        let xml_2_21 = xml_dialect == crate::cli::InfobaseConfigSourceVersion::V2_21;
+        let build_route = if let Some(plan) = plan {
+            let compat_matches = if plan.is_extension() {
+                facts.compatibility == plan.manifest.compatibility()
+                    || Some(facts.compatibility) == plan.manifest.extension_compatibility()
+            } else {
+                facts.compatibility == plan.manifest.compatibility()
+            };
+            anyhow::ensure!(
+                facts.uuid == plan.manifest.configuration_uuid()
+                    && compat_matches
+                    && version == plan.manifest.xml(),
+                "configuration changed since format resolution"
+            );
+            for (path, xml) in files {
+                plan.check_xml_root(xml, "MetaDataObject")
+                    .with_context(|| path.display().to_string())?;
+            }
+            facts.shape = plan.shape();
+            plan.build_route()
         } else {
-            DescriptorContext::with_files(root, &version, files)?
+            let layout_8_5_1 = xml_2_21
+                && platform.form_layout() >= crate::platform::FormLayout::V8_5_1
+                && crate::metadata_model::common::tree_stores_layout_8_5_1(root);
+            if layout_8_5_1 {
+                facts.shape = crate::metadata_model::root::ConfigurationShape::V76;
+            }
+            let storage = match facts.shape {
+                crate::metadata_model::root::ConfigurationShape::V67 => {
+                    crate::format_resolver::StorageProfile::V67
+                }
+                crate::metadata_model::root::ConfigurationShape::V68 => {
+                    crate::format_resolver::StorageProfile::V68
+                }
+                crate::metadata_model::root::ConfigurationShape::V76 => {
+                    crate::format_resolver::StorageProfile::V76
+                }
+            };
+            crate::format_resolver::BuildCodecRoute::resolve(xml_dialect, storage).ok()
         };
+        let mut descriptors = DescriptorContext::with_files(root, &version, files)?;
+        descriptors.source.cf_format = plan.cloned();
+        descriptors.source.build_route = build_route;
         let module_group = module_group_of(&configuration);
         Ok(Self {
             extension,
-            patch: !initial,
             root: root.to_path_buf(),
             version,
             facts,
             descriptors,
             module_group,
             listing,
-            reference_cfe: None,
         })
-    }
-
-    pub(super) fn compile_descriptor(
-        &self,
-        kind: &str,
-        path: &Path,
-        xml: &[u8],
-    ) -> Result<Vec<u8>> {
-        use ibcmd_schema::external_data_source_children as child;
-        if !self.patch
-            && !self.extension
-            && (kind == ibcmd_schema::external_data_source::KIND || child::is_child_kind(kind))
-        {
-            let dimension_ids = (kind == child::DIMENSION_TABLE_KIND)
-                .then(|| std::array::from_fn(|_| uuid::Uuid::new_v4().to_string()));
-            return crate::metadata_model::compile_initial_external_source(
-                kind,
-                path,
-                xml,
-                &self.descriptors,
-                dimension_ids,
-            );
-        }
-        if self.patch && !self.extension {
-            compile_patch_descriptor(kind, path, xml, &self.descriptors)
-        } else {
-            compile_descriptor(kind, path, xml, &self.descriptors)
-        }
     }
 }
 
@@ -511,14 +440,16 @@ pub(crate) fn prepare_empty_object(
     path: &Path,
     keep_plain: bool,
 ) -> EmptyStageObject {
-    prepare_object(context, path, keep_plain, false)
+    prepare_empty_object_impl(context, path, None, false, false, keep_plain)
 }
 
-fn prepare_object(
+fn prepare_empty_object_impl(
     context: &EmptyStageContext,
     path: &Path,
+    xml_override: Option<&[u8]>,
+    skip_bodies: bool,
+    skip_kind_body: bool,
     keep_plain: bool,
-    stream_template: bool,
 ) -> EmptyStageObject {
     let relative = relative_of(&context.root, path);
     // The writers' existence probes answer from the tree's list.
@@ -531,7 +462,6 @@ fn prepare_object(
         properties: None,
         rows: Vec::new(),
         failures: Vec::new(),
-        warnings: Vec::new(),
     };
     let fail = |object: &mut EmptyStageObject, family: &str, error: String| {
         object.failures.push(EmptyStageFailure {
@@ -544,12 +474,19 @@ fn prepare_object(
     };
     let read_started = stage_timing::start();
     // Read once, up front (`read_descriptor_xmls`); from disk only when not.
-    let xml = match context.descriptors.source.read_source(path) {
-        Ok(xml) => xml,
-        Err(error) => {
-            fail(&mut object, "read", error.to_string());
-            return object;
-        }
+    let xml_owned;
+    let xml: &[u8] = match xml_override {
+        Some(bytes) => bytes,
+        None => match context.descriptors.source.read_source(path) {
+            Ok(loaded) => {
+                xml_owned = loaded;
+                &xml_owned
+            }
+            Err(error) => {
+                fail(&mut object, "read", error.to_string());
+                return object;
+            }
+        },
     };
     let properties = match parse_simple_metadata_xml_properties(&xml) {
         Ok(properties) => properties,
@@ -567,21 +504,6 @@ fn prepare_object(
             return object;
         }
     };
-    if stream_template {
-        let result = (|| -> Result<()> {
-            let kind = super::parse_template_type_from_xml(&xml)?;
-            if !matches!(properties.kind.as_str(), "CommonTemplate" | "Template")
-                || !matches!(kind.as_deref(), Some("BinaryData" | "AddIn"))
-            {
-                bail!("oversized Ext/Template.bin requires a BinaryData or AddIn template");
-            }
-            super::ensure_template_axes(&axes)
-        })();
-        if let Err(error) = result {
-            fail(&mut object, "kind body", error_text(&error));
-            return object;
-        }
-    }
     let kind = if stage_timing::enabled() {
         timing_kind(&properties.kind, &xml)
     } else {
@@ -593,33 +515,26 @@ fn prepare_object(
     let started = stage_timing::start();
     let descriptor = catch(|| {
         if context.extension {
-            crate::extension::build::compile_descriptor_with_reference(
+            crate::extension::build::compile_descriptor(
                 &properties.kind,
                 path,
                 &xml,
                 &context.descriptors,
-                context.reference_cfe.as_deref(),
-                &relative,
             )
         } else {
-            context
-                .compile_descriptor(&properties.kind, path, &xml)
-                .map(|plain| (plain, Vec::new()))
+            compile_descriptor(&properties.kind, path, &xml, &context.descriptors)
         }
     })
-    .and_then(|(plain, warnings)| Ok((deflate_raw(&plain)?, plain, warnings)));
+    .and_then(|plain| Ok((deflate_raw(&plain)?, plain)));
     stage_timing::record(started, "descriptor", &kind, &relative);
     match descriptor {
-        Ok((blob, plain, warnings)) => {
-            object.warnings.extend(warnings);
-            object.rows.push(EmptyStageRow {
-                file_name: properties.uuid.clone(),
-                family: "descriptor".to_string(),
-                source: relative.clone(),
-                blob,
-                plain: keep_plain.then_some(plain),
-            });
-        }
+        Ok((blob, plain)) => object.rows.push(EmptyStageRow {
+            file_name: properties.uuid.clone(),
+            family: "descriptor".to_string(),
+            source: relative.clone(),
+            blob,
+            plain: keep_plain.then_some(plain),
+        }),
         Err(error) => object.failures.push(EmptyStageFailure {
             file_name: Some(properties.uuid.clone()),
             kind: properties.kind.clone(),
@@ -630,6 +545,10 @@ fn prepare_object(
     }
 
     // The bodies.
+    if skip_bodies {
+        object.properties = Some(properties);
+        return object;
+    }
     let source = Some(&context.descriptors.source);
     if properties.kind == "CommonModule" {
         if let Some(text_path) = source_module_body_path(infer_common_module_text_path(path)) {
@@ -660,9 +579,11 @@ fn prepare_object(
         track_d_body_rows(context, path, &xml, &properties, &relative, &mut object);
         stage_timing::record(started, "model bodies", &kind, &relative);
         for family in MetadataBodyFamily::ALL {
+            if skip_kind_body && family == MetadataBodyFamily::KindBody {
+                continue;
+            }
             if family == MetadataBodyFamily::KindBody
-                && (stream_template
-                    || crate::metadata_model::bodies_rows::owns_kind_body(&properties.kind, &xml))
+                && crate::metadata_model::bodies_rows::owns_kind_body(&properties.kind, &xml)
             {
                 continue;
             }
@@ -757,9 +678,22 @@ pub(crate) fn service_rows(
 ) -> Result<Vec<EmptyStageRow>> {
     let fresh = || uuid::Uuid::new_v4().hyphenated().to_string();
     let mut rows = Vec::with_capacity(3);
+    let version = match &context.descriptors.source.cf_format {
+        Some(plan) if !plan.is_extension() => {
+            let mut version_facts = context.facts.clone();
+            if let Some(compat) = plan.manifest.version_compatibility() {
+                version_facts.compatibility = compat;
+            }
+            crate::metadata_model::root::version_row_with_code(
+                &version_facts,
+                i64::from(plan.manifest.version_code().unwrap_or(216)),
+            )?
+        }
+        _ => version_row(&context.facts)?,
+    };
     for (file_name, plain) in [
         ("root", root_row(&context.facts)),
-        ("version", version_row(&context.facts)?),
+        ("version", version),
         ("versions", versions_row(names, fresh)),
     ] {
         rows.push(EmptyStageRow {
@@ -780,22 +714,16 @@ pub(crate) struct EmptyStage {
     pub objects: Vec<EmptyStageObject>,
     pub stubs: StubRows,
     pub service: Vec<EmptyStageRow>,
-    pub preparation_failures: Vec<EmptyStageFailure>,
     /// Every file of the tree, as the stage walked it: what the guard compares
     /// with the export without walking the tree again.
     pub tree_files: Vec<PathBuf>,
-    pub projected_forms: crate::extension::inherited_form_body::ProjectedForms,
 }
 
 impl EmptyStage {
     pub fn failures(&self) -> impl Iterator<Item = &EmptyStageFailure> {
-        self.preparation_failures
+        self.objects
             .iter()
-            .chain(
-                self.objects
-                    .iter()
-                    .flat_map(|object| object.failures.iter()),
-            )
+            .flat_map(|object| object.failures.iter())
             .chain(self.stubs.failures.iter())
     }
 
@@ -806,39 +734,20 @@ impl EmptyStage {
             .chain(self.stubs.rows.iter())
             .chain(self.service.iter())
     }
-
-    pub fn warnings(&self) -> impl Iterator<Item = &crate::extension::build::BuildIssue> {
-        self.objects
-            .iter()
-            .flat_map(|object| object.warnings.iter())
-    }
 }
 
 /// The rows of the objects `selected` (descriptor XMLs of the tree) alone,
 /// base-free, against the whole tree's context: objects a container does not
 /// have yet (`offline_compile`, `cf load` of an added object). Each object
 /// carries its own detached SQL context; other calls retain their base rows.
-pub(crate) fn prepare_empty_objects_with_base(
+pub(crate) fn prepare_empty_objects(
     root: &Path,
     selected: &[PathBuf],
-    base: Option<&crate::mssql_dump::extension::ResolvedIndexes>,
-    register_descriptors: &crate::extension::adopted_type_witness::DescriptorOverrides,
 ) -> Result<Vec<EmptyStageObject>> {
     let walked = source_listing::walk(root);
     let paths = descriptor_xmls_of(root, &walked.files);
-    let mut files = read_descriptor_xmls(&paths)?;
-    for (path, bytes) in &mut files {
-        if let Some(completed) = register_descriptors.get(path) {
-            *bytes = completed.clone();
-        }
-    }
-    let mut context = EmptyStageContext::new(root, None, &files, walked.listing)?;
-    if let Some(base) = base {
-        if !context.extension {
-            bail!("a main-configuration reference context is only for extensions");
-        }
-        crate::extension::base_context::install_descriptor(&mut context.descriptors, base)?;
-    }
+    let files = read_descriptor_xmls(&paths)?;
+    let context = EmptyStageContext::new(root, None, &files, walked.listing)?;
     drop(files);
     Ok(selected
         .iter()
@@ -847,111 +756,31 @@ pub(crate) fn prepare_empty_objects_with_base(
 }
 
 pub(crate) fn prepare_empty_stage(root: &Path, version: Option<&str>) -> Result<EmptyStage> {
-    prepare_empty_stage_with_base(root, version, None, None)
+    prepare_empty_stage_with_deferred_parents(root, version, None, &BTreeSet::new())
 }
 
-pub(crate) fn prepare_empty_stage_with_base(
+pub(crate) fn prepare_empty_stage_with_deferred_parents(
     root: &Path,
     version: Option<&str>,
-    base: Option<&crate::mssql_dump::extension::ResolvedIndexes>,
-    overrides: Option<&crate::extension::adopted_type_witness::DescriptorOverrides>,
-) -> Result<EmptyStage> {
-    prepare_empty_stage_with_source_origin(root, version, base, overrides, None, false)
-}
-
-pub(crate) fn prepare_empty_stage_with_source_origin(
-    root: &Path,
-    version: Option<&str>,
-    base: Option<&crate::mssql_dump::extension::ResolvedIndexes>,
-    overrides: Option<&crate::extension::adopted_type_witness::DescriptorOverrides>,
-    reference_cfe: Option<std::sync::Arc<crate::extension::reference_cfe::ReferenceCfe>>,
-    edt_stage: bool,
-) -> Result<EmptyStage> {
-    prepare_stage(
-        root,
-        version,
-        base,
-        overrides,
-        reference_cfe,
-        edt_stage,
-        None,
-    )
-}
-
-pub(super) fn prepare_cf_bootstrap(
-    root: &Path,
-    version: &str,
-    templates: &BTreeMap<PathBuf, ibcmd_xml::source_tree::BootstrapTemplate>,
-) -> Result<EmptyStage> {
-    prepare_stage(
-        root,
-        Some(version),
-        None,
-        None,
-        None,
-        false,
-        Some(templates),
-    )
-}
-
-fn prepare_stage(
-    root: &Path,
-    version: Option<&str>,
-    base: Option<&crate::mssql_dump::extension::ResolvedIndexes>,
-    overrides: Option<&crate::extension::adopted_type_witness::DescriptorOverrides>,
-    reference_cfe: Option<std::sync::Arc<crate::extension::reference_cfe::ReferenceCfe>>,
-    edt_stage: bool,
-    bootstrap_templates: Option<&BTreeMap<PathBuf, ibcmd_xml::source_tree::BootstrapTemplate>>,
+    plan: Option<&crate::format_resolver::FormatPlan>,
+    deferred: &BTreeSet<String>,
 ) -> Result<EmptyStage> {
     stage_timing::reset_from_env();
     let setup = stage_timing::start();
-    let walked = if bootstrap_templates.is_some() {
-        source_listing::walk_cf_bootstrap(root)
-    } else {
-        source_listing::walk(root)
-    };
-    let streams_body = |path: &Path| bootstrap_templates.is_some_and(|m| m.contains_key(path));
+    let walked = source_listing::walk(root);
     let paths = descriptor_xmls_of(root, &walked.files);
     stage_timing::record(setup, "setup: tree walk", "", "");
     let setup = stage_timing::start();
-    let mut files = read_descriptor_xmls(&paths)?;
-    if let Some(overrides) = overrides {
-        for (path, bytes) in &mut files {
-            if let Some(completed) = overrides.get(path) {
-                *bytes = completed.clone();
-            }
-        }
-    }
+    let files = read_descriptor_xmls(&paths)?;
     stage_timing::record(setup, "setup: descriptor reads", "", "");
     let setup = stage_timing::start();
-    let mut context = EmptyStageContext::new(root, version, &files, walked.listing)?;
-    context.reference_cfe = reference_cfe;
-    if edt_stage {
-        context.descriptors.source.enable_edt_form_projection();
-    }
-    let mut projected_forms = crate::extension::inherited_form_body::ProjectedForms::new();
-    let mut preparation_failures = Vec::new();
-    if let Some(base) = base {
-        if !context.extension {
-            bail!("a main-configuration reference context is only for extensions");
+    let mut context = EmptyStageContext::new_for(root, version, &files, walked.listing, plan)?;
+    if !deferred.is_empty() {
+        let expected_owner = format!("{}.", context.facts.uuid);
+        if context.extension || deferred.iter().any(|id| !id.starts_with(&expected_owner)) {
+            bail!("deferred vendor parent row does not belong to the main configuration");
         }
-        crate::extension::base_context::install_descriptor(&mut context.descriptors, base)?;
-        let prepared =
-            crate::extension::inherited_form_body::prepare(&files, base, &context.version);
-        projected_forms = prepared.layouts;
-        preparation_failures.extend(prepared.failures.into_iter().map(|(path, error)| {
-            EmptyStageFailure {
-                file_name: None,
-                kind: "Form".into(),
-                family: "inherited form layout".into(),
-                source: relative_of(root, &path),
-                error: error_text(&error),
-            }
-        }));
-        context
-            .descriptors
-            .source
-            .add_preloaded_inputs(&projected_forms);
+        context.descriptors.source.deferred_vendor_parents = Some(std::sync::Arc::new(deferred.clone()));
     }
     drop(files);
     stage_timing::record(setup, "setup: context", "", "");
@@ -959,7 +788,7 @@ fn prepare_stage(
     // One task per source XML, each mostly waiting for its files: the
     // file-bound pool, heaviest first.
     let objects = map_heaviest_first(root, &paths, |path| {
-        prepare_object(&context, path, false, streams_body(path))
+        prepare_empty_object(&context, path, false)
     })?;
     if stage_timing::enabled() {
         eprintln!(
@@ -967,19 +796,19 @@ fn prepare_stage(
             stage_timing::report(started.elapsed(), parallel::io_bound_worker_count())
         );
     }
-    // Native `ibcmd config import` does not synthesize deleted-part stub rows
-    // from `ConfigDumpInfo.xml` when no XML file exists on disk.
-    let stubs = StubRows::default();
+    let stubs = stub_rows(
+        &context,
+        &objects
+            .iter()
+            .flat_map(|object| object.rows.iter().map(|row| row.file_name.as_str()))
+            .chain(deferred.iter().map(String::as_str))
+            .collect(),
+    )?;
     let names = objects
         .iter()
         .flat_map(|object| object.rows.iter().map(|row| row.file_name.clone()))
-        .chain(
-            objects
-                .iter()
-                .filter(|object| streams_body(&object.xml))
-                .map(|object| format!("{}.0", object.uuid)),
-        )
         .chain(stubs.rows.iter().map(|row| row.file_name.clone()))
+        .chain(deferred.iter().cloned())
         .collect::<Vec<_>>();
     let service = service_rows(&context, &names)?;
     Ok(EmptyStage {
@@ -987,10 +816,184 @@ fn prepare_stage(
         objects,
         stubs,
         service,
-        preparation_failures,
         tree_files: walked.files,
-        projected_forms,
     })
+}
+
+/// Compiles only the metadata objects touched by `raw_files` (plus a slimmed
+/// `Configuration` root and implicit `DefaultLanguage`) against the full tree's
+/// `ConfigIndex`, so cross-object UUID references resolve cleanly without
+/// compiling unrelated objects.
+pub(crate) fn prepare_empty_stage_partial(
+    root: &Path,
+    version: Option<&str>,
+    raw_files: &[String],
+) -> Result<(EmptyStage, super::partial_cf::PartialSelection)> {
+    prepare_empty_stage_partial_for(root, version, raw_files, None)
+}
+
+pub(crate) fn prepare_empty_stage_partial_for(
+    root: &Path,
+    version: Option<&str>,
+    raw_files: &[String],
+    plan: Option<&crate::format_resolver::FormatPlan>,
+) -> Result<(EmptyStage, super::partial_cf::PartialSelection)> {
+    stage_timing::reset_from_env();
+    let walked = source_listing::walk(root);
+    let paths = descriptor_xmls_of(root, &walked.files);
+    // Validate and resolve the partial file list before reading all descriptors.
+    let mut selection = super::partial_cf::resolve_partial_selection(root, &paths, raw_files)?;
+
+    let files = read_descriptor_xmls(&paths)?;
+    let context = EmptyStageContext::new_for(root, version, &files, walked.listing, plan)?;
+    drop(files);
+
+    // Determine `(Kind, Name)` pairs for the slimmed `<ChildObjects>`, and
+    // map top-level relative paths to `(Kind, Name)` for form full-name lookup.
+    let mut allowed_children = BTreeSet::<(String, String)>::new();
+    let mut top_kind_name_by_lower = BTreeMap::<String, (String, String)>::new();
+    for rel in &selection.compiled_top_level {
+        let abs = root.join(rel);
+        let xml = context.descriptors.source.read_source(&abs)?;
+        let doc = crate::metadata_model::xml::MetadataXml::parse(&xml)?;
+        let obj = doc.object()?;
+        let name = obj
+            .path(&["Properties", "Name"])
+            .map(|el| el.text.trim().to_owned())
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| anyhow!("{rel} declares no <Properties><Name>"))?;
+        allowed_children.insert((obj.name.clone(), name.clone()));
+        top_kind_name_by_lower.insert(rel.to_lowercase(), (obj.name.clone(), name));
+    }
+
+    // Resolve full 1C metadata names for forms whose module alone was edited.
+    for form_rel in &selection.form_module_only_descriptors {
+        let abs = root.join(form_rel);
+        let xml = context.descriptors.source.read_source(&abs)?;
+        let doc = crate::metadata_model::xml::MetadataXml::parse(&xml)?;
+        let obj = doc.object()?;
+        let form_name = obj
+            .path(&["Properties", "Name"])
+            .map(|el| el.text.trim().to_owned())
+            .unwrap_or_default();
+        if form_name.is_empty() {
+            continue;
+        }
+        let lower = form_rel.to_lowercase();
+        if lower.starts_with("commonforms/") {
+            selection
+                .form_module_only_full_names
+                .push(format!("CommonForm.{form_name}"));
+        } else {
+            let mut segs = lower.split('/');
+            if let (Some(col), Some(parent_seg)) = (segs.next(), segs.next()) {
+                let top_key = format!("{col}/{parent_seg}.xml");
+                if let Some((parent_kind, parent_name)) = top_kind_name_by_lower.get(&top_key) {
+                    selection
+                        .form_module_only_full_names
+                        .push(format!("{parent_kind}.{parent_name}.Form.{form_name}"));
+                }
+            }
+        }
+    }
+
+    let config_path = root.join("Configuration.xml");
+    let orig_cfg_xml = context.descriptors.source.read_source(&config_path)?;
+    let slim_cfg_xml =
+        super::partial_cf::build_slim_configuration_xml(&orig_cfg_xml, &allowed_children)?;
+
+    // Always compile lightweight root bodies (ManagedApplicationModule,
+    // SessionModule, ExternalConnectionModule, Help, CommandInterface,
+    // HomePageWorkArea, ClientApplicationInterface, etc.) so 1C never offers
+    // to wipe root modules even if the user forgets MergeSettings.xml; skip
+    // only heavy Ext/ParentConfigurations unless explicitly requested.
+    let _skip_parents =
+        super::SkipParentConfigurationsGuard::enter(!selection.include_parent_configurations);
+    let config_obj = prepare_empty_object_impl(
+        &context,
+        &config_path,
+        Some(&slim_cfg_xml),
+        false,
+        false,
+        false,
+    );
+
+    let selected_descriptors_lower: BTreeSet<String> = selection
+        .selected_descriptors
+        .iter()
+        .filter_map(|p| p.strip_prefix(root).ok())
+        .map(|rel| rel.to_string_lossy().replace('\\', "/").to_lowercase())
+        .collect();
+
+    let mut objects = Vec::with_capacity(1 + selection.selected_descriptors.len());
+    objects.push(config_obj);
+    objects.extend(map_heaviest_first(
+        root,
+        &selection.selected_descriptors,
+        |path| {
+            let rel = relative_of(root, path);
+            let slim_xml = context
+                .descriptors
+                .source
+                .read_source(path)
+                .ok()
+                .and_then(|xml| {
+                    super::partial_cf::slim_object_child_descriptors(
+                        &xml,
+                        &rel,
+                        &selected_descriptors_lower,
+                    )
+                    .ok()
+                    .flatten()
+                });
+            prepare_empty_object_impl(&context, path, slim_xml.as_deref(), false, false, false)
+        },
+    )?);
+
+    let compiled_uuids: BTreeSet<String> = objects
+        .iter()
+        .filter(|obj| !obj.uuid.is_empty())
+        .map(|obj| obj.uuid.to_ascii_lowercase())
+        .collect();
+    let existing_row_names: HashSet<&str> = objects
+        .iter()
+        .flat_map(|object| object.rows.iter().map(|row| row.file_name.as_str()))
+        .collect();
+    let mut stubs = stub_rows(&context, &existing_row_names)?;
+    stubs.rows.retain(|row| {
+        let base = row
+            .file_name
+            .split('.')
+            .next()
+            .unwrap_or(&row.file_name)
+            .to_ascii_lowercase();
+        compiled_uuids.contains(&base)
+    });
+    stubs.failures.retain(|failure| {
+        failure
+            .file_name
+            .as_deref()
+            .and_then(|name| name.split('.').next())
+            .is_some_and(|base| compiled_uuids.contains(&base.to_ascii_lowercase()))
+    });
+
+    let names = objects
+        .iter()
+        .flat_map(|object| object.rows.iter().map(|row| row.file_name.clone()))
+        .chain(stubs.rows.iter().map(|row| row.file_name.clone()))
+        .collect::<Vec<_>>();
+    let service = service_rows(&context, &names)?;
+
+    Ok((
+        EmptyStage {
+            context,
+            objects,
+            stubs,
+            service,
+            tree_files: walked.files,
+        },
+        selection,
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -1918,25 +1921,6 @@ pub fn empty_stage_summary(report: &EmptyStageAuditReport) -> String {
 /// ConfigSave through the bulk path, with no read of the target's Config.
 pub(super) fn stage_source_objects_base_free(
     args: &MssqlStageSourceObjectsArgs,
-    sql_override: Option<crate::sql::SqlExec>,
-    snapshot: Option<&ibcmd_sql::mssql_import::ImportSnapshot>,
-) -> Result<StageSourceObjectsReport> {
-    stage_base_free(args, false, sql_override, snapshot)
-}
-
-pub(crate) fn stage_existing_base_free(
-    args: &MssqlStageSourceObjectsArgs,
-    prepared: PreparedImport,
-) -> Result<StageSourceObjectsReport> {
-    let PreparedImport { sql, snapshot } = prepared;
-    stage_base_free(args, true, Some(sql), Some(&snapshot))
-}
-
-fn stage_base_free(
-    args: &MssqlStageSourceObjectsArgs,
-    retain_neutral: bool,
-    sql_override: Option<SqlExec>,
-    snapshot: Option<&ibcmd_sql::mssql_import::ImportSnapshot>,
 ) -> Result<StageSourceObjectsReport> {
     require_non_lab_confirmation(args.allow_non_lab, "source tree staging")?;
     if !args.replace_config_save {
@@ -1954,19 +1938,8 @@ fn stage_base_free(
         super::OFFLINE_STAGE.store(true, Ordering::Relaxed);
     }
     let version = args.source_version.map(|version| version.as_str());
-    let mut stage = prepare_empty_stage(&args.source_root, version)?;
+    let stage = prepare_empty_stage(&args.source_root, version)?;
     let tail_started = std::time::Instant::now();
-    let proof = std::sync::Arc::new(super::stage_guard::Bindings::default());
-    let changed = if retain_neutral
-        && snapshot.is_some_and(|s| s.holds_configuration())
-        && super::stage_guard::wanted(args.verify)
-        && std::env::var_os("IBCMD_RS_BASE_ROWS_DIR").is_none()
-        && let Some(sql) = &sql_override
-    {
-        existing::retain(&mut stage, args, sql, proof.clone())?
-    } else {
-        None
-    };
     let failures = stage.failures().collect::<Vec<_>>();
     // A partial row set is only ever written, never loaded: it lets the
     // bcp file be checked against the audit before every writer is done.
@@ -2005,21 +1978,6 @@ fn stage_base_free(
         );
     }
 
-    // The SQL handle is built before the first write, so a wrong server name or
-    // a missing password stops the stage before any file is written.
-    let sql = if args.script_only {
-        None
-    } else if let Some(sql) = sql_override {
-        Some(sql)
-    } else {
-        Some(super::source_stage_sql(args)?)
-    };
-    let retained = match &sql {
-        Some(sql) if retain_neutral && changed.is_none() => {
-            neutral::retain(&mut stage, sql, &args.database)?
-        }
-        _ => Vec::new(),
-    };
     let rows = stage.rows().collect::<Vec<_>>();
     let mut seen = BTreeSet::new();
     for row in &rows {
@@ -2035,11 +1993,6 @@ fn stage_base_free(
             blob: &row.blob,
         })
         .collect::<Vec<_>>();
-    let expected_stage = if args.script_only {
-        None
-    } else {
-        Some(super::base_free_stage_identity(&bulk)?)
-    };
     let (rows_path, prepare_path, apply_path) =
         bulk_stage_paths(args.script_output.as_ref(), &args.database);
     if let Some(parent) = rows_path.parent() {
@@ -2047,17 +2000,30 @@ fn stage_base_free(
             .with_context(|| format!("failed to create {}", parent.display()))?;
     }
     let table = bulk_stage_table_name(&args.database);
+    // The SQL handle is built before the first write, so a wrong server name or
+    // a missing password stops the stage before any file is written.
+    let sql = if args.script_only {
+        None
+    } else {
+        let sql_password = resolve_sqlcmd_password(
+            args.sql_user.as_deref(),
+            args.sql_pwd.as_deref(),
+            &args.sql_pwd_env,
+        );
+        Some(stage_sql(
+            args.sqlcmd.as_deref(),
+            args.bcp_executable.as_deref(),
+            &args.server,
+            args.sql_user.as_deref(),
+            sql_password.as_deref(),
+            &args.sql_pwd_env,
+        )?)
+    };
     // The guard: the state this stage would leave, exported with the model and
     // compared with the tree, before anything is written.
     let verification = if super::stage_guard::wanted(args.verify) {
         Some(super::timed_stage_step("verify the staged state", || {
-            super::stage_guard::verify_base_free_stage(
-                args,
-                sql.as_ref(),
-                &bulk,
-                &stage.tree_files,
-                changed.as_ref().map(|_| proof),
-            )
+            super::stage_guard::verify_base_free_stage(args, sql.as_ref(), &bulk, &stage.tree_files)
         })?)
     } else {
         None
@@ -2077,16 +2043,13 @@ fn stage_base_free(
     }
     fs::write(&prepare_path, build_bulk_stage_prepare_sql(&table))
         .with_context(|| format!("failed to write {}", prepare_path.display()))?;
-    let statements = base_free_bulk_stage_sql(
-        &args.database,
-        &table,
-        super::bulk_stage_part_count(&bulk),
-        &retained,
-        changed.as_deref(),
-    );
     fs::write(
         &apply_path,
-        super::import_guard::protect(snapshot, &args.database, &table, &bulk, statements)?,
+        build_base_free_bulk_stage_apply_sql(
+            &args.database,
+            &table,
+            super::bulk_stage_part_count(&bulk),
+        ),
     )
     .with_context(|| format!("failed to write {}", apply_path.display()))?;
 
@@ -2176,11 +2139,9 @@ fn stage_base_free(
         before,
         after,
         versions_blob: versions,
-        expected_stage,
         version_replacements: Vec::new(),
         verification,
         overrides: None,
-        exact_stage: None,
     })
 }
 
@@ -2194,30 +2155,7 @@ pub(super) fn build_base_free_bulk_stage_apply_sql(
     table: &str,
     staged_rows: usize,
 ) -> String {
-    base_free_bulk_stage_sql(database, table, staged_rows, &[], None)
-}
-
-fn base_free_bulk_stage_sql(
-    database: &str,
-    table: &str,
-    staged_rows: usize,
-    retained: &[String],
-    changed: Option<&[String]>,
-) -> String {
     let stage = format!("tempdb.dbo.{}", quote_ident(table));
-    let guard = match changed {
-        Some(names) => existing::guard_sql(names, &stage),
-        None => neutral::guard_sql(retained, &stage),
-    };
-    let retained_postimage = neutral::postimage_sql(changed.is_some() || !retained.is_empty());
-    let retained_rows = if retained.is_empty() && changed.is_none() {
-        ""
-    } else {
-        " WHERE NOT EXISTS (SELECT 1 FROM @retained n WHERE n.name COLLATE DATABASE_DEFAULT = s.FileName)
-          UNION ALL
-          SELECT c.FileName COLLATE DATABASE_DEFAULT, c.Creation, c.Modified, c.Attributes, c.DataSize, c.BinaryData, c.PartNo
-          FROM dbo.Config c JOIN @retained n ON n.name COLLATE DATABASE_DEFAULT = c.FileName"
-    };
     format!(
         "SET NOCOUNT ON;\n\
          SET XACT_ABORT ON;\n\
@@ -2231,13 +2169,13 @@ fn base_free_bulk_stage_sql(
          IF (SELECT COUNT_BIG(*) FROM {stage} WHERE FileName IN (N'root', N'version', N'versions')) <> 3\n\
              THROW 55005, 'A base-free stage must carry root, version and versions', 1;\n\
          BEGIN TRAN;\n\
-         {guard}DELETE FROM dbo.ConfigSave;\n\
+         DELETE FROM dbo.ConfigSave;\n\
          INSERT INTO dbo.ConfigSave (FileName, Creation, Modified, Attributes, DataSize, BinaryData, PartNo)\n\
          SELECT s.FileName, DATEADD(year, 2000, SYSUTCDATETIME()), DATEADD(year, 2000, SYSUTCDATETIME()), 0, s.DataSize, s.BinaryData, s.PartNo\n\
-         FROM {stage} s{retained_rows};\n\
+         FROM {stage} s;\n\
          IF (SELECT COUNT_BIG(*) FROM dbo.ConfigSave) <> {staged_rows}\n\
              THROW 56999, 'Unexpected ConfigSave row count after base-free staging', 1;\n\
-         {retained_postimage}COMMIT;\n\
+         COMMIT;\n\
          DROP TABLE {stage};\n",
         db = quote_ident(database),
     )
@@ -2419,39 +2357,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn explicit_xml_selector_cannot_admit_an_unsupported_tree() {
-        let root =
-            std::env::temp_dir().join(format!("ibcmd-rs-legacy-stage-{}", uuid::Uuid::new_v4()));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
-        fs::create_dir_all(&root).unwrap();
-        fs::write(
-            root.join("Configuration.xml"),
-            r#"<MetaDataObject version="2.19"/>"#,
-        )
-        .unwrap();
-
-        let result = EmptyStageContext::for_objects(&root, Some("2.20"), &[], None, true);
-        assert_eq!(
-            result.err().unwrap().to_string(),
-            "SQL staging does not support XML dialect 2.19"
-        );
-    }
-
-    #[test]
-    fn initial_stage_checks_the_dialect_of_the_preloaded_root() {
-        let root = Path::new("in-memory");
-        let files = [(
-            root.join("Configuration.xml"),
-            std::sync::Arc::new(br#"<MetaDataObject version="2.19"/>"#.to_vec()),
-        )];
-        let result = EmptyStageContext::for_objects(root, Some("2.20"), &files, None, true);
-        assert_eq!(
-            result.err().unwrap().to_string(),
-            "SQL staging does not support XML dialect 2.19"
-        );
-    }
-
-    #[test]
     fn patterns_and_reasons() {
         assert_eq!(pattern_of("66193438-abc5-410b-a1f1-a204102d1a62"), "<uuid>");
         assert_eq!(
@@ -2481,7 +2386,6 @@ mod tests {
             "ibcmd-rs-descriptor-walk-{}",
             uuid::Uuid::new_v4().hyphenated()
         ));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
         for file in [
             "Configuration.xml",
             "ConfigDumpInfo.xml",
@@ -2515,7 +2419,6 @@ mod tests {
             "ibcmd-rs-dump-info-stubs-{}",
             uuid::Uuid::new_v4().hyphenated()
         ));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
         fs::create_dir_all(&root).unwrap();
         assert!(dump_info_stub_candidates(&root).unwrap().is_empty());
         fs::write(
@@ -2568,34 +2471,5 @@ mod tests {
         assert!(!sql.contains("dbo.Config "));
         assert!(!sql.contains("dbo.Config\n"));
         assert!(sql.contains("DELETE FROM dbo.ConfigSave"));
-    }
-
-    #[test]
-    fn prepared_base_free_checks_retained_rows_before_replacing_the_stage() {
-        let hash = "A".repeat(64);
-        let snapshot = ibcmd_sql::mssql_import::ImportSnapshot::parse(&format!(
-            "IBCMD_IMPORT|11111111-1111-4111-8111-111111111111|1|{hash}|0|{hash}|0|{hash}|1"
-        ))
-        .unwrap();
-        let rows = ["root", "version", "versions"].map(|file_name| BulkStageRow {
-            file_name,
-            requires_config_row: false,
-            blob: b"test row",
-        });
-        let statements =
-            base_free_bulk_stage_sql("db", "stage", rows.len(), &["root".to_owned()], None);
-        let sql =
-            super::super::import_guard::protect(Some(&snapshot), "db", "stage", &rows, statements)
-                .unwrap();
-        let expected = [
-            "THROW 55191",
-            "THROW 55192",
-            "THROW 55006",
-            "DELETE FROM dbo.ConfigSave",
-            "THROW 55007",
-            "THROW 55193",
-        ];
-        let positions = expected.map(|statement| sql.find(statement).unwrap());
-        assert!(positions.windows(2).all(|pair| pair[0] < pair[1]));
     }
 }

@@ -138,7 +138,6 @@ fn attach_one(
     // ИСТОЧНИКА; версия — свойство файла, §1.6) — как у flowchart_read.
     let back = match (format, src_version) {
         (Format::Designer, Some(v)) => crate::flowchart_read::serialize_designer(&canon, v),
-        (Format::Edt, _) => crate::flowchart_read::serialize_edt_matching_source(&canon, &bytes),
         _ => crate::flowchart_read::serialize(format, &canon),
     };
     if back != bytes {
@@ -164,7 +163,6 @@ fn attach_one(
         name: target.name.clone(),
         properties: Vec::new(),
         body: Some(canon),
-        source_edt_lf: false,
     });
     Ok(())
 }
@@ -209,7 +207,7 @@ fn read_referenced_pictures(
 }
 
 /// Пары `(<ИмяЭлемента>, <файл из <Abs>>)` схемы в порядке элементов.
-pub(crate) fn picture_refs(canon: &[u8]) -> Result<Vec<(String, String)>, String> {
+fn picture_refs(canon: &[u8]) -> Result<Vec<(String, String)>, String> {
     let doc = formats_xml::parse(canon).map_err(|e| format!("sidecar XML does not parse: {e}"))?;
     let mut out = Vec::new();
     let Some(items) = doc.root.child("Items") else {

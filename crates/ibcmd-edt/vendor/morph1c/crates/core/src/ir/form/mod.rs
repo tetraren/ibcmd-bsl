@@ -36,7 +36,6 @@ mod decorations;
 mod event_order;
 mod items;
 mod picture_semantics;
-mod planner;
 
 pub use body::*;
 pub use data_attributes::*;
@@ -46,4 +45,3 @@ pub use decorations::*;
 pub use event_order::*;
 pub use items::*;
 pub use picture_semantics::*;
-pub use planner::*;

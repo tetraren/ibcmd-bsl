@@ -104,9 +104,6 @@ pub fn run(mut request: ApplyRequest) -> i32 {
     if let Err(message) = read_requested_password(&mut request.common) {
         return APPLY.fail_with(&message, report.as_deref());
     }
-    if request.common.extension.is_some() {
-        return super::extension::run_apply(&request);
-    }
     tell(execute(&request), report.as_deref())
 }
 
@@ -261,14 +258,13 @@ fn connect(request: &ApplyRequest) -> Result<(SqlExec, ConfigApplyOptions)> {
         format: None,
         platform: common.platform,
         source_version: common.source_version,
-        db_path: None,
         dbms: common.dbms.as_deref(),
         db_server: server.as_deref(),
         db_name: common.db_name.as_deref(),
         db_user: common.db_user.as_deref(),
         db_pwd: common.db_pwd.as_deref(),
         db_pwd_env: &db_pwd_env,
-        need: PlatformNeed::Publish,
+        need: PlatformNeed::Given,
     })?;
     ensure_mssql(&config.dbms)?;
     let profile = native_profile(common, &config.db_server, &config.db_name)?;
@@ -302,13 +298,7 @@ pub fn apply_options(
     database: &str,
     profile: MssqlNativePlatformProfile,
 ) -> ConfigApplyOptions {
-    let mut options = ConfigApplyOptions::new(
-        database,
-        profile,
-        crate::restructure::extensions::read_adoptions,
-        &crate::mssql_dump::StoredActivationRows,
-    );
-    options.expected_stage = request.expected_stage;
+    let mut options = ConfigApplyOptions::new(database, profile);
     options.exclusivity = match request.exclusivity {
         ExclusivityMode::Sql => Exclusivity::SqlSessions,
         ExclusivityMode::Assumed => Exclusivity::Assumed,
@@ -1055,30 +1045,16 @@ mod tests {
             profile("8.5.1.1150"),
             MssqlNativePlatformProfile::Platform8_5_1_1150
         );
-        let initial = profile("8.5.1.1529");
-        assert_eq!(initial, MssqlNativePlatformProfile::Platform8_5_1_1529);
-        initial.require_initial_config_apply_supported().unwrap();
-        initial
-            .require_portable_existing_module_supported()
-            .unwrap();
-        assert!(initial.require_config_apply_supported().is_err());
-        assert!(initial.require_config_apply_dynamic_supported().is_err());
-        let online_source = profile("8.3.27.2342");
-        assert_eq!(
-            online_source,
-            MssqlNativePlatformProfile::Platform8_3_27_2342
-        );
-        online_source
-            .require_online_configuration_module_source_supported()
-            .unwrap();
-        online_source
-            .require_initial_config_apply_supported()
-            .unwrap();
-        assert!(online_source.require_config_apply_supported().is_err());
+        // Known XML builds are not evidence for another build's native write
+        // protocol. Only a declared release alias may choose its measured build.
+        let unmeasured = crate::platform::parse("8.5.1.1529").unwrap();
+        assert!(unmeasured.is_exact_build());
+        assert!(unmeasured.native_profile().is_none());
         assert!(
-            online_source
-                .require_config_apply_dynamic_supported()
-                .is_err()
+            profile_of(unmeasured)
+                .unwrap_err()
+                .to_string()
+                .contains("8.5.1.1529")
         );
         assert!(crate::platform::parse("8.5.1.1151").is_err());
     }

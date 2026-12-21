@@ -1,2 +1,0 @@
-Procedure ProbeCommandModule() Export
-EndProcedure

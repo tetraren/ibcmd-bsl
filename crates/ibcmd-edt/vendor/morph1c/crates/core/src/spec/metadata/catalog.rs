@@ -167,8 +167,7 @@ fn build_fields() -> Vec<FieldSpec> {
         e(F_HIERARCHY_TYPE, "hierarchyType", "HierarchyFoldersAndItems"),
         b(F_LIMIT_LEVEL_COUNT, "limitLevelCount"),
         // levelCount — int, present 74/74 у обоих → required (EDT всегда несёт).
-        FieldSpec::required(F_LEVEL_COUNT, "levelCount", ValueKind::Int)
-            .tolerating_absent(PropertyValue::Int(2)),
+        FieldSpec::required(F_LEVEL_COUNT, "levelCount", ValueKind::Int),
         b(F_FOLDERS_ON_TOP, "foldersOnTop"),
         b(F_USE_STANDARD_COMMANDS, "useStandardCommands"),
         list(F_OWNERS, "owners"),
@@ -268,10 +267,6 @@ const S_CHOICE_FORM: usize = 10;
 const S_DATA_HISTORY: usize = 11;
 // Genuine UH ПредметыКомментирования/Description: mutable multiLine=true.
 const S_MULTI_LINE: usize = 12;
-// Current-EDT sparse projects may carry localized standard-attribute format/editFormat
-// (witnessed ZUP СобеседникиЧатботов/Code: `ЧГ=`); 2025 corpora kept both empty/constant.
-const S_FORMAT: usize = 13;
-const S_EDIT_FORMAT: usize = 14;
 
 /// 9 предопределённых атрибута КОРНЯ. `name_consts[0]` = TypeReductionMode
 /// (Owner=Deny, иначе TransformValues — сверено 74/74).
@@ -306,8 +301,6 @@ const VAR_SLOTS: &[VarSlotKind] = &[
     VarSlotKind::Str,               // choiceForm (ERP-witnessed; путь Kind.Name.Form.F)
     VarSlotKind::Enum("DontUse"), // dataHistory (ERP-witnessed переменная)
     VarSlotKind::Bool, // multiLine (UH witnessed Description=true)
-    VarSlotKind::Loc,  // format (current-EDT writer-emitted standard-attribute format)
-    VarSlotKind::Loc,  // editFormat (current-EDT writer-emitted standard-attribute edit format)
 ];
 
 /// EDT-листья блока (позиционный порядок, сверено корпусом; позиции новых листьев —
@@ -337,10 +330,6 @@ const EDT_LEAVES: &[EdtLeaf] = &[
     EdtLeaf::OptCpl("choiceParameterLinks", S_CPL),
     EdtLeaf::OptCp("choiceParameters", S_CHOICE_PARAMS),
     EdtLeaf::OptEnum("fullTextSearch", S_FULL_TEXT),
-    // Current-EDT standard-attribute formatting leaves (witnessed ZUP Code `ЧГ=`),
-    // physically between fullTextSearch and minValue in the sparse writer.
-    EdtLeaf::OptLoc("format", S_FORMAT),
-    EdtLeaf::OptLoc("editFormat", S_EDIT_FORMAT),
     EdtLeaf::OptStr("mask", S_MASK),
     EdtLeaf::OptBool("multiLine", S_MULTI_LINE),
     EdtLeaf::ConstValueUndef { tag: "minValue" },
@@ -359,12 +348,12 @@ const DENSE_LEAVES: &[(&str, DenseLeaf)] = &[
     ("MaxValue", DenseLeaf::Nil),
     ("ToolTip", DenseLeaf::VarLoc(S_TOOLTIP)),
     ("ExtendedEdit", DenseLeaf::Text("false")),
-    ("Format", DenseLeaf::VarLoc(S_FORMAT)),
+    ("Format", DenseLeaf::Empty),
     // ChoiceForm БЫЛ Empty-константой — ERP-witnessed путь формы (текст-лист).
     ("ChoiceForm", DenseLeaf::VarStr(S_CHOICE_FORM)),
     ("QuickChoice", DenseLeaf::Text("Auto")),
     ("ChoiceHistoryOnInput", DenseLeaf::Text("Auto")),
-    ("EditFormat", DenseLeaf::VarLoc(S_EDIT_FORMAT)),
+    ("EditFormat", DenseLeaf::Empty),
     ("PasswordMode", DenseLeaf::Text("false")),
     ("DataHistory", DenseLeaf::VarEnum(S_DATA_HISTORY)),
     ("MarkNegatives", DenseLeaf::Text("false")),

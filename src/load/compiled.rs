@@ -66,65 +66,18 @@ fn parent_descriptor(path: &str) -> String {
     format!("{}.xml", segments[..segments.len() - 2].join("/"))
 }
 
-/// The parents (still in the tree) of the descriptors the tree added,
-/// removed, or replaced with a new UUID: their child lists changed, which a
-/// patch of the base row keeps.
-fn parents_of_changed_membership(
-    diff: &TreeDiff,
-    replaced: &BTreeMap<String, (String, String)>,
-    edited: &Path,
-) -> Vec<String> {
+/// The parents (still in the tree) of the descriptors the tree added or
+/// removed: their child lists changed, which a patch of the base row keeps.
+fn parents_of_added_or_removed(diff: &TreeDiff, edited: &Path) -> Vec<String> {
     diff.added
         .iter()
         .chain(&diff.removed)
-        .chain(replaced.keys())
         .filter(|path| is_descriptor_xml(path))
         .map(|path| parent_descriptor(path))
         .filter(|parent| edited.join(parent).is_file())
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect()
-}
-
-/// Changed descriptor XML files whose UUID differs from the base entry at the
-/// same path (`path -> (old_uuid, new_uuid)`).
-fn replaced_descriptors(
-    diff: &TreeDiff,
-    edited: &Path,
-    keys: &BTreeMap<String, String>,
-) -> Result<BTreeMap<String, (String, String)>> {
-    let mut replaced = BTreeMap::new();
-    for path in &diff.changed {
-        if !is_descriptor_xml(path) {
-            continue;
-        }
-        let Some(old_uuid) = keys.get(path) else {
-            continue;
-        };
-        let bytes = fs::read(edited.join(path))
-            .with_context(|| format!("failed to read descriptor `{path}`"))?;
-        let new_uuid = crate::module_blob::parse_simple_metadata_xml_properties(&bytes)?
-            .uuid
-            .to_ascii_lowercase();
-        if !new_uuid.eq_ignore_ascii_case(old_uuid) {
-            replaced.insert(path.clone(), (old_uuid.clone(), new_uuid));
-        }
-    }
-    Ok(replaced)
-}
-
-/// Maps a base storage key (`<uuid>` or `<uuid>.<suffix>`) through replaced
-/// descriptor UUIDs so edited-key verification checks the new identity.
-fn remap_replaced_key(key: &str, old_to_new: &BTreeMap<String, String>) -> String {
-    if let Some(new_id) = old_to_new.get(key) {
-        return new_id.clone();
-    }
-    if let Some((owner, suffix)) = key.split_once('.')
-        && let Some(new_owner) = old_to_new.get(owner)
-    {
-        return format!("{new_owner}.{suffix}");
-    }
-    key.to_owned()
 }
 
 /// The objects the tree lost whole: their metadata file is gone.
@@ -147,22 +100,6 @@ pub(crate) struct CompiledEdit {
     pub removed: BTreeSet<String>,
 }
 
-pub(crate) fn compile_edit_with_base_references(
-    edited: &Path,
-    base_rows: HashMap<String, Vec<u8>>,
-    whole_diff: &TreeDiff,
-    keys: &BTreeMap<String, String>,
-    base: Option<super::ExtensionCompileContext<'_>>,
-) -> std::result::Result<CompiledEdit, LoadError> {
-    compile_edit(
-        edited,
-        base_rows,
-        whole_diff,
-        keys,
-        base.map(super::CompileContext::Extension),
-    )
-}
-
 /// Compiles the objects `diff` touches in `edited` (a tree in configuration
 /// layout) against `base_rows` (the base's entries), `keys` mapping the base
 /// export's files to their entries.
@@ -171,7 +108,6 @@ pub(crate) fn compile_edit(
     base_rows: HashMap<String, Vec<u8>>,
     whole_diff: &TreeDiff,
     keys: &BTreeMap<String, String>,
-    base: Option<super::CompileContext<'_>>,
 ) -> std::result::Result<CompiledEdit, LoadError> {
     // Module text is overlaid on the base's body as `cf load` always did
     // (a form's module into its base body); only the other edits compile --
@@ -245,14 +181,7 @@ pub(crate) fn compile_edit(
         .filter(|prefix| !removed.contains(prefix))
         .collect::<BTreeSet<_>>();
 
-    let replaced = replaced_descriptors(diff, edited, keys)?;
-    let old_to_new = replaced
-        .values()
-        .map(|(old_uuid, new_uuid)| (old_uuid.clone(), new_uuid.clone()))
-        .collect::<BTreeMap<_, _>>();
-    let base_keys = base_rows.keys().cloned().collect::<BTreeSet<_>>();
-    // Every entry of a removed object or replaced-UUID descriptor goes: its
-    // metadata row and its bodies (`<old_uuid>.<n>`).
+    // Every entry of a removed object goes: its metadata row and its bodies.
     let mut dropped = BTreeSet::new();
     for object in &removed {
         let Some(uuid) = keys.get(&format!("{object}.xml")) else {
@@ -272,40 +201,26 @@ pub(crate) fn compile_edit(
             }
         }
     }
-    for old_uuid in old_to_new.keys() {
-        dropped.insert(old_uuid.clone());
-    }
-    for (path, (_, new_uuid)) in &replaced {
-        if base_keys.contains(new_uuid) && !dropped.contains(new_uuid) {
-            return Err(anyhow::anyhow!(
-                "`{path}` changed UUID to `{new_uuid}`, which already exists in the base container"
-            )
-            .into());
-        }
-    }
-    let changed_parents = parents_of_changed_membership(diff, &replaced, edited);
-    let root_children_changed = changed_parents
+    let base_keys = base_rows.keys().cloned().collect::<BTreeSet<_>>();
+    let root_children_changed = parents_of_added_or_removed(diff, edited)
         .iter()
         .any(|parent| parent == "Configuration.xml");
     let root_key = keys.get("Configuration.xml").cloned();
     let base_root = root_key
         .as_ref()
         .and_then(|key| base_rows.get(key).cloned());
-    let fresh = changed_parents
-        .into_iter()
-        .filter(|parent| parent != "Configuration.xml")
-        .collect::<Vec<_>>();
     let compiled = if prefixes.is_empty() {
         crate::mssql::CompiledContainerRows::default()
     } else {
         let prefixes = prefixes.iter().cloned().collect::<Vec<_>>();
-        crate::mssql::offline_compile::compile_source_rows_offline_with_base(
-            edited, base_rows, &prefixes, &fresh, base,
-        )
-        .context("failed to compile the edited objects")?
+        let fresh = parents_of_added_or_removed(diff, edited)
+            .into_iter()
+            .filter(|parent| parent != "Configuration.xml")
+            .collect::<Vec<_>>();
+        crate::mssql::compile_source_rows_offline(edited, base_rows, &prefixes, &fresh)
+            .context("failed to compile the edited objects")?
     };
-    // Only the entries of the files the tree changed or added are taken,
-    // parents whose child membership or child UUIDs changed (`fresh`), and
+    // Only the entries of the files the tree changed or added are taken, and
     // new entries: an object's other bodies stay the base's byte for byte (a
     // recompile may lose what the compiler cannot read, as a type it does
     // not know).
@@ -313,47 +228,18 @@ pub(crate) fn compile_edit(
         .changed
         .iter()
         .chain(&diff.added)
-        .chain(&fresh)
-        .filter_map(|path| {
-            keys.get(path)
-                .map(|key| (remap_replaced_key(key, &old_to_new), path.clone()))
-        })
+        .filter_map(|path| keys.get(path).map(|key| (key.clone(), path.clone())))
         .collect::<BTreeMap<_, _>>();
     let mut rows = compiled
         .rows
         .into_iter()
-        .filter(|(key, _)| {
-            !is_dropped(&dropped, key)
-                && (edited_keys.contains_key(key) || !base_keys.contains(key))
-        })
+        .filter(|(key, _)| edited_keys.contains_key(key) || !base_keys.contains(key))
         .collect::<BTreeMap<_, _>>();
-    let mut lost = edited_keys
+    let lost = edited_keys
         .iter()
         .filter(|(key, _)| !rows.contains_key(*key))
         .map(|(_, path)| path.clone())
         .collect::<Vec<_>>();
-    // When a descriptor changes UUID, every owned body `<old_uuid>.<suffix>`
-    // in the base must have its compiled counterpart `<new_uuid>.<suffix>`
-    // (unless that body file was explicitly removed from the tree).
-    for (path, (old_uuid, new_uuid)) in &replaced {
-        let old_prefix = format!("{old_uuid}.");
-        for base_key in &base_keys {
-            let Some(suffix) = base_key.strip_prefix(&old_prefix) else {
-                continue;
-            };
-            let body_removed = diff
-                .removed
-                .iter()
-                .any(|removed_path| keys.get(removed_path).is_some_and(|k| k == base_key));
-            if body_removed {
-                continue;
-            }
-            let expected_new_body = format!("{new_uuid}.{suffix}");
-            if !rows.contains_key(&expected_new_body) {
-                lost.push(format!("{path} (body {expected_new_body})"));
-            }
-        }
-    }
     if !lost.is_empty() {
         let skipped = crate::mssql::skipped_bodies();
         return Err(anyhow::anyhow!(
@@ -392,14 +278,11 @@ pub(crate) fn compile_edit(
         let patched = with_tree_families(&plain, &tree_root_children(edited)?)?;
         rows.insert(key, crate::module_blob::deflate_raw(patched.as_bytes())?);
     }
-    // The module edits, unless their entry was compiled or dropped with a
-    // replaced UUID (a form whose Form.xml or UUID changed compiles with its
-    // module).
+    // The module edits, unless their entry was compiled (a form whose
+    // Form.xml changed too compiles with its module).
     for edit in &modules {
         match edit {
-            super::Edit::Module { key, text_path }
-                if !rows.contains_key(key) && !is_dropped(&dropped, key) =>
-            {
+            super::Edit::Module { key, text_path } if !rows.contains_key(key) => {
                 let text = super::module_text(edited, text_path)
                     .map_err(|error| anyhow::anyhow!(error))?;
                 let packed = match module_bases.get(key) {
@@ -410,9 +293,7 @@ pub(crate) fn compile_edit(
                 };
                 rows.insert(key.clone(), packed);
             }
-            super::Edit::FormBody { key, module }
-                if !rows.contains_key(key) && !is_dropped(&dropped, key) =>
-            {
+            super::Edit::FormBody { key, module } if !rows.contains_key(key) => {
                 let text =
                     super::module_text(edited, module).map_err(|error| anyhow::anyhow!(error))?;
                 let base = module_bases
@@ -443,7 +324,6 @@ pub(crate) fn load_compiled(
     diff: &TreeDiff,
     keys: &BTreeMap<String, String>,
     report: &mut LoadReport,
-    main: Option<super::ExtensionCompileContext<'_>>,
 ) -> std::result::Result<(), LoadError> {
     let (archive, limits) = decode_base(base)?;
     let base_rows = archive
@@ -457,7 +337,7 @@ pub(crate) fn load_compiled(
             )
         })
         .collect::<HashMap<_, _>>();
-    let edit = compile_edit_with_base_references(edited, base_rows, diff, keys, main)?;
+    let edit = compile_edit(edited, base_rows, diff, keys)?;
     write_edit(&archive, edit.rows, &edit.dropped, output, limits)?;
     report.compiled_objects = edit.prefixes.into_iter().collect();
     report.removed_objects = edit.removed.into_iter().collect();
@@ -510,7 +390,7 @@ pub(crate) fn write_edit(
     };
     if let Some(base_versions) = base_payload("versions") {
         let changes = rows.keys().cloned().collect::<Vec<_>>();
-        let mut versions = if changes.is_empty() && dropped.is_empty() {
+        let mut versions = if changes.is_empty() {
             base_versions
         } else {
             crate::module_blob::patch_versions_blob_bytes_allowing_additions(
@@ -594,20 +474,30 @@ fn rebuilt_image(
 /// The root's child objects in the tree: family kind -> the objects' uuids
 /// in `<ChildObjects>` order, read from their own XML files.
 fn tree_root_children(edited: &Path) -> Result<BTreeMap<String, Vec<String>>> {
-    let xml =
-        fs::read(edited.join("Configuration.xml")).context("failed to read Configuration.xml")?;
-    let references = ibcmd_xml::extension_root::configuration_child_references(&xml)
-        .map_err(|errors| anyhow::anyhow!("Configuration.xml: {}", errors.join(", ")))?;
+    let xml = fs::read_to_string(edited.join("Configuration.xml"))
+        .context("failed to read Configuration.xml")?;
+    let section = xml
+        .split_once("<ChildObjects>")
+        .and_then(|(_, rest)| rest.split_once("</ChildObjects>"))
+        .map_or("", |(inner, _)| inner);
     let mut children = BTreeMap::<String, Vec<String>>::new();
-    for ibcmd_xml::extension_root::RootChildReference { kind, name } in references {
-        let Some(folder) = crate::mssql_dump::root_family_folder(&kind) else {
+    for line in section.lines() {
+        let line = line.trim();
+        let Some((kind, rest)) = line.strip_prefix('<').and_then(|rest| rest.split_once('>'))
+        else {
+            continue;
+        };
+        let Some(name) = rest.strip_suffix(&format!("</{kind}>")) else {
+            continue;
+        };
+        let Some(folder) = crate::mssql_dump::root_family_folder(kind) else {
             anyhow::bail!("Configuration.xml names a child kind `{kind}` no family holds");
         };
         let path = edited.join(folder).join(format!("{name}.xml"));
         let bytes =
             fs::read(&path).with_context(|| format!("failed to read {}", path.display()))?;
         let uuid = crate::module_blob::parse_simple_metadata_xml_properties(&bytes)?.uuid;
-        children.entry(kind).or_default().push(uuid);
+        children.entry(kind.to_owned()).or_default().push(uuid);
     }
     Ok(children)
 }
@@ -630,7 +520,7 @@ fn with_tree_families(plain: &str, children: &BTreeMap<String, Vec<String>>) -> 
         let Some(class) = plain.get(start + 1..start + 37) else {
             continue;
         };
-        let Some(kind) = ibcmd_format_schema::configuration_root::root_class_kind(class) else {
+        let Some(kind) = crate::compiler::root::configuration_family_kind(class) else {
             continue;
         };
         // `{<class>,<count>` then `,<uuid>` * count then `}`.

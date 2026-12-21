@@ -9,21 +9,20 @@
 //! again and must equal the tree, `ConfigDumpInfo.xml` aside: an edit the
 //! compiler does not write faithfully is refused by name and nothing is staged.
 //!
-//! The ordinary route admits nonstructural changes. The schema-planned route
-//! can compile structural changes as a proposal, but its caller must prove the
-//! physical transition before staging or publishing any row.
+//! Activation publishes rows and restructures nothing, so an edit that changes
+//! what a database table holds is refused here too: only the bodies of an
+//! object (module, form, template, picture, rights, help) and the descriptors
+//! of the families that own no table are taken.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail};
 use ibcmd_core::limits::ResourceLimits;
 use ibcmd_core::storage::{StorageEntry, StorageImage};
 
 use crate::legacy_version::InfobaseConfigSourceVersion;
-use crate::load::compiled::{
-    compile_edit_with_base_references, is_dropped, new_entry, with_payload,
-};
+use crate::load::compiled::{compile_edit, is_dropped, new_entry, with_payload};
 use crate::load::{TreeDiff, keys_by_output, relative_files};
 use crate::mssql_extension_stage::ExtensionStageRow;
 use crate::sql::SqlExec;
@@ -37,10 +36,6 @@ const CONFIG_DUMP_INFO: &str = "ConfigDumpInfo.xml";
 /// change in place).
 const TABLELESS_FAMILIES: &[(&str, &str)] = &[
     ("CommonForms", "CommonForm"),
-    ("DataProcessors", "DataProcessor"),
-    ("Reports", "Report"),
-    ("HTTPServices", "HTTPService"),
-    ("Subsystems", "Subsystem"),
     ("CommonModules", "CommonModule"),
     ("CommonPictures", "CommonPicture"),
     ("CommonTemplates", "CommonTemplate"),
@@ -101,11 +96,7 @@ impl Drop for Scratch {
 ///
 /// One extension per process: the offline staging compiler reads its base rows
 /// from a process-wide table.
-///
-/// Compiles a proposed schema update without authorising publication. The
-/// caller must prove it nonstructural or validate its physical schema plan
-/// before staging or activating any row.
-pub(crate) fn compile_tree_edit_for_restructure(
+pub(crate) fn compile_tree_edit(
     sql: &SqlExec,
     database: &str,
     source_version: InfobaseConfigSourceVersion,
@@ -133,49 +124,17 @@ pub(crate) fn compile_tree_edit_for_restructure(
             report.storage.opaque
         );
     }
-    let main = crate::mssql_dump::extension::base_index_provider(sql, database, source_version)();
-    compile_tree_edit_from_export(
-        input_dir,
-        active,
-        prefixes,
-        &base_export.0,
-        keys_by_output(&report),
-        main.as_ref().map(|index| (index, source_version)),
-        |image, expected| {
-            verify_export(
-                image,
-                expected,
-                source_version,
-                Some(crate::mssql_dump::extension::base_index_provider(
-                    sql,
-                    database,
-                    source_version,
-                )),
-                main.as_ref(),
-            )
-        },
-    )
-}
-
-fn compile_tree_edit_from_export(
-    input_dir: &Path,
-    active: &StorageImage,
-    prefixes: &[String],
-    base_export: &Path,
-    mut keys: BTreeMap<String, String>,
-    context: Option<(
-        &crate::mssql_dump::extension::ResolvedIndexes,
-        InfobaseConfigSourceVersion,
-    )>,
-    verify: impl FnOnce(&StorageImage, &Expected<'_>) -> Result<()>,
-) -> Result<Option<TreeEdit>> {
-    let mut full_diff = diff_trees_normalized(base_export, input_dir)?;
-    let compile_context = context.map(|(main, version)| {
-        let mut ctx = crate::load::ExtensionCompileContext::new(main);
-        full_diff.omit_restored_register_types(base_export, input_dir, &mut ctx, version);
-        ctx
-    });
-    let (diff, prefixes) = select_diff_for_prefixes(full_diff, prefixes, input_dir);
+    let mut keys = keys_by_output(&report);
+    let mut diff = diff_trees_normalized(&base_export.0, input_dir)?;
+    let prefixes = prefixes
+        .iter()
+        .map(|prefix| prefix.trim_matches('/').replace('\\', "/"))
+        .collect::<Vec<_>>();
+    if !prefixes.is_empty() {
+        for list in [&mut diff.changed, &mut diff.added, &mut diff.removed] {
+            list.retain(|path| under_prefixes(path, &prefixes));
+        }
+    }
     add_side_file_keys(
         &mut keys,
         diff.changed.iter().chain(&diff.added).chain(&diff.removed),
@@ -183,24 +142,26 @@ fn compile_tree_edit_from_export(
     if diff.changed.is_empty() && diff.added.is_empty() && diff.removed.is_empty() {
         return Ok(None);
     }
-    let root_edit = compilation_root_edit(base_export, input_dir, &diff, &prefixes)?;
-    let default_roles_uuids = match &root_edit.default_roles {
-        Some(roles_edit) => Some(resolve_default_role_uuids(
-            input_dir,
-            &root_edit,
-            roles_edit.new.as_deref(),
-        )?),
-        None => None,
-    };
-    let version_edit = root_edit.version.clone();
-    let root_patched = root_edit.has_property_edits();
-    let mut expected = Expected {
-        tree: input_dir,
-        active_export: base_export,
-        prefixes: &prefixes,
-        preserved_common_forms: BTreeMap::new(),
-    };
-    expected.preserved_common_forms = expected.common_form_states_to_preserve(&diff);
+    let mut version_edit = None;
+    let root_edit_supported = diff.changed.iter().any(|path| path == "Configuration.xml")
+        && match (
+            std::fs::read_to_string(base_export.0.join("Configuration.xml")),
+            std::fs::read_to_string(input_dir.join("Configuration.xml")),
+        ) {
+            (Ok(active_root), Ok(tree_root)) => {
+                version_edit = root_version_edit(&active_root, &tree_root);
+                root_children_only_change(&active_root, &tree_root) || version_edit.is_some()
+            }
+            _ => false,
+        };
+    let refused = structural_refusals(&diff, root_edit_supported);
+    if !refused.is_empty() {
+        bail!(
+            "these changes are not loaded (activation restructures nothing, so an edit of what a \
+             table holds is the platform's own load): {}",
+            list_paths(&refused)
+        );
+    }
 
     let base_rows = active
         .entries()
@@ -212,73 +173,60 @@ fn compile_tree_edit_from_export(
             )
         })
         .collect::<HashMap<_, _>>();
-    // The generic configuration patcher edits its header, not Version or
-    // adopted DefaultRoles. Keep the root out of that compile and patch only
-    // its evidenced fields.
+    // The generic configuration patcher edits its header, not Version. Keep
+    // the root out of that compile and replace only its evidenced scalar.
     let compile_diff = TreeDiff {
         changed: diff
             .changed
             .iter()
-            .filter(|path| {
-                (!root_patched || path.as_str() != "Configuration.xml")
-                    && !expected.preserved_common_forms.contains_key(*path)
-            })
+            .filter(|path| version_edit.is_none() || path.as_str() != "Configuration.xml")
             .cloned()
             .collect(),
         added: diff.added.clone(),
         removed: diff.removed.clone(),
     };
-    let root_base = if root_patched {
+    let version_row = if let Some((old, new)) = &version_edit {
         let key = keys
             .get("Configuration.xml")
             .context("the active export does not name the root row")?;
         let packed = base_rows
             .get(key)
             .context("the active image has no root row")?;
-        // Keep the base only as a fallback. Added child descriptors cause
-        // compile_edit to rewrite the root's collections; root property edits
-        // must be applied to that result rather than replacing it with the old root.
-        Some((key.clone(), packed.clone()))
+        Some((key.clone(), patch_root_version(packed, key, old, new)?))
     } else {
         None
     };
-    let mut edit = compile_edit_with_base_references(
-        input_dir,
-        base_rows,
-        &compile_diff,
-        &keys,
-        compile_context,
-    )
-    .map_err(|error| {
-        let text = error.to_string();
-        if text.contains("has already run in this process") {
-            anyhow!(
-                "the staging compiler reads its base rows from a process-wide table, so one \
+    let mut edit = compile_edit(input_dir, base_rows, &compile_diff, &keys)
+        .map_err(|error| {
+            let text = error.to_string();
+            if text.contains("has already run in this process") {
+                anyhow!(
+                    "the staging compiler reads its base rows from a process-wide table, so one \
                      process compiles one extension's tree; load each changed extension with its \
                      own --extension"
-            )
-        } else {
-            anyhow!("{text}")
-        }
-    })
-    .context("failed to compile the changed objects")?;
-    if let Some((key, base)) = root_base {
-        let mut packed = edit.rows.get(&key).cloned().unwrap_or(base);
-        if let Some((old, new)) = &version_edit {
-            packed = patch_root_version(&packed, &key, old, new)?;
-        }
-        if let Some(new_roles) = &default_roles_uuids {
-            packed = patch_root_default_roles(&packed, &key, new_roles.as_deref())?;
-        }
-        if root_edit.has_text_property_edits() {
-            packed = patch_root_text_properties(&packed, &key, &root_edit)?;
-        }
+                )
+            } else {
+                anyhow!("{text}")
+            }
+        })
+        .context("failed to compile the changed objects")?;
+    if let Some((key, packed)) = version_row {
         edit.rows.insert(key, packed);
         edit.prefixes.insert("Configuration.xml".to_owned());
     }
 
     let image = proposed_image(active, &edit.rows, &edit.dropped)?;
-    verify(&image, &expected)?;
+    verify_export(
+        &image,
+        &Expected {
+            tree: input_dir,
+            active_export: &base_export.0,
+            prefixes: &prefixes,
+        },
+        source_version,
+        sql,
+        database,
+    )?;
 
     let rows = image
         .entries()
@@ -321,324 +269,16 @@ fn module_text_normalized(bytes: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Judge a complete externally staged image as well: an activation must not
-/// publish a native schema edit merely because its CAS graph hashes correctly.
-pub(crate) fn require_nonstructural_stage(
-    sql: &SqlExec,
-    database: &str,
-    version: InfobaseConfigSourceVersion,
-    active: &StorageImage,
-    stage: &crate::mssql_extension_stage::ExtensionStagePlan,
-) -> Result<()> {
-    let proposed = stage_image(active, stage)?;
-    let base = Scratch::new("activation-base");
-    let next = Scratch::new("activation-next");
-    for (image, dir) in [(active, &base.0), (&proposed, &next.0)] {
-        let report = crate::mssql_dump::extension::export_extension_image_to_source(
-            image,
-            dir,
-            version,
-            Some(crate::mssql_dump::extension::base_index_provider(
-                sql, database, version,
-            )),
-        )?;
-        if report.storage.failed > 0 || report.storage.opaque > 0 {
-            bail!(
-                "cannot prove extension stage schema safety: incomplete source export; nothing was published"
-            );
-        }
-    }
-    require_nonstructural_source_transition(&base.0, &next.0)
-}
-
-/// The same pure source proof used by activation after its complete exports.
-pub(crate) fn require_nonstructural_source_transition(base: &Path, next: &Path) -> Result<()> {
-    let diff = diff_trees_normalized(base, next)?;
-    let old = std::fs::read_to_string(base.join("Configuration.xml"))?;
-    let new = std::fs::read_to_string(next.join("Configuration.xml"))?;
-    let root_edit = root_policy(&old, &new, false).map_err(|paths| anyhow!(
-        "extension stage requires an unmodeled schema transition, nothing was published: Configuration.xml ({})", paths.join(", ")
-    ))?;
-    validate_root_membership(base, next, &diff, &root_edit)?;
-    let refused = structural_refusals(&diff, true);
-    if !refused.is_empty() {
-        bail!(
-            "extension stage requires an unmodeled schema transition, nothing was published: {}",
-            list_paths(&refused)
-        );
-    }
-    Ok(())
-}
-
-fn reference_path(reference: &ibcmd_xml::extension_root::RootChildReference) -> Option<String> {
-    crate::mssql_dump::root_family_folder(&reference.kind)
-        .map(|folder| format!("{folder}/{}.xml", reference.name))
-}
-fn descriptor_identity(
-    root: &Path,
-    path: &str,
-    reference: &ibcmd_xml::extension_root::RootChildReference,
-) -> Result<uuid::Uuid> {
-    use ibcmd_xml::{AttributeKind, XmlNode, XmlReader};
-    let xml = XmlReader::from_slice(&std::fs::read(root.join(path)).with_context(|| {
-        format!(
-            "root reference {}.{} lacks descriptor {path}",
-            reference.kind, reference.name
-        )
-    })?)?;
-    fn children(element: &ibcmd_xml::XmlElement) -> Vec<&ibcmd_xml::XmlElement> {
-        element
-            .children()
-            .iter()
-            .filter_map(|node| {
-                if let XmlNode::Element(element) = node {
-                    Some(element)
-                } else {
-                    None
-                }
-            })
-            .collect::<Vec<_>>()
-    }
-    let objects = children(xml.root());
-    let [object] = objects.as_slice() else {
-        bail!("descriptor {path} has no unique metadata object");
-    };
-    if xml.root().name().raw() != "MetaDataObject" || object.name().raw() != reference.kind {
-        bail!(
-            "descriptor {path} does not have root reference kind {}",
-            reference.kind
-        );
-    }
-    let properties = children(object)
-        .into_iter()
-        .filter(|e| e.name().raw() == "Properties")
-        .collect::<Vec<_>>();
-    let [properties] = properties.as_slice() else {
-        bail!("descriptor {path} lacks unique Properties");
-    };
-    let names = children(properties)
-        .into_iter()
-        .filter(|e| e.name().raw() == "Name")
-        .collect::<Vec<_>>();
-    let [name] = names.as_slice() else {
-        bail!("descriptor {path} lacks unique Name");
-    };
-    let value = name
-        .children()
-        .iter()
-        .filter_map(|node| {
-            if let XmlNode::Text(text) = node {
-                Some(text.value())
-            } else {
-                None
-            }
-        })
-        .collect::<String>();
-    if value != reference.name
-        || !name.attributes().is_empty()
-        || name
-            .children()
-            .iter()
-            .any(|n| !matches!(n, XmlNode::Text(_)))
-    {
-        bail!(
-            "descriptor {path} does not have root reference name {}",
-            reference.name
-        );
-    }
-    let id = object
-        .attributes()
-        .iter()
-        .find_map(|attribute| match attribute.kind() {
-            AttributeKind::Ordinary(name) if name.raw() == "uuid" => Some(attribute.value()),
-            _ => None,
-        })
-        .with_context(|| format!("descriptor {path} lacks uuid"))?;
-    uuid::Uuid::parse_str(id).with_context(|| format!("descriptor {path} has invalid uuid"))
-}
-fn validate_root_membership(
-    base: &Path,
-    next: &Path,
-    diff: &TreeDiff,
-    edit: &ibcmd_xml::extension_root::ExtensionRootEdit,
-) -> Result<()> {
-    let selected = |path: &String| {
-        diff.changed.contains(path) || diff.added.contains(path) || diff.removed.contains(path)
-    };
-    let mut retained = BTreeMap::new();
-    let mut removed = BTreeMap::new();
-    for child in &edit.removed_children {
-        let path = reference_path(child).context("removed root reference has unknown family")?;
-        if !diff.removed.contains(&path) || next.join(&path).exists() {
-            bail!(
-                "root removal {}.{} requires the selected removal of descriptor {path}",
-                child.kind,
-                child.name
-            );
-        }
-        removed.insert(descriptor_identity(base, &path, child)?, child);
-    }
-    for child in &edit.retained_children {
-        let Some(path) = reference_path(child) else {
-            continue;
-        };
-        if !edit.added_children.is_empty() || selected(&path) {
-            let before = descriptor_identity(base, &path, child)?;
-            if selected(&path) && descriptor_identity(next, &path, child)? != before {
-                bail!(
-                    "retained root reference {}.{} changes descriptor uuid",
-                    child.kind,
-                    child.name
-                );
-            }
-            if retained.insert(before, child).is_some() {
-                bail!("retained root references share a descriptor uuid");
-            }
-        }
-    }
-    let mut added = BTreeSet::new();
-    for child in &edit.added_children {
-        let path = reference_path(child).context("added root reference has unknown family")?;
-        if !(diff.added.contains(&path) || diff.changed.contains(&path)) {
-            bail!(
-                "root addition {}.{} requires descriptor {path} selected for compilation",
-                child.kind,
-                child.name
-            );
-        }
-        let id = descriptor_identity(next, &path, child)?;
-        if retained.contains_key(&id) || !added.insert(id) {
-            bail!(
-                "root addition {}.{} aliases another descriptor uuid",
-                child.kind,
-                child.name
-            );
-        }
-        if removed
-            .get(&id)
-            .is_some_and(|before| before.kind != child.kind)
-        {
-            bail!(
-                "root addition {}.{} reuses the identity of a different metadata kind",
-                child.kind,
-                child.name
-            );
-        }
-    }
-    Ok(())
-}
-/// A structural schema plan replaces a source refusal only after proving the
-/// same root/descriptor identities as the whole-tree compiler. DATA additions
-/// are admitted here; their physical effects are classified by the planner.
-pub(crate) fn require_structural_root_correspondence(base: &Path, next: &Path) -> Result<()> {
-    let diff = diff_trees_normalized(base, next)?;
-    compilation_root_edit(base, next, &diff, &[]).map(|_| ())
-}
-fn compilation_root_edit(
-    base: &Path,
-    input: &Path,
-    diff: &TreeDiff,
-    prefixes: &[String],
-) -> Result<ibcmd_xml::extension_root::ExtensionRootEdit> {
-    let root_selected = prefixes.is_empty() || under_prefixes("Configuration.xml", prefixes);
-    if !root_selected && diff.added.iter().chain(&diff.removed).any(|path| {
-        let parts = path.split('/').collect::<Vec<_>>();
-        matches!(parts.as_slice(), [family,file] if file.ends_with(".xml") && crate::metadata_model::index::kind_of_collection(family).is_some())
-    }) {
-        bail!("top-level descriptor additions/removals require selecting Configuration.xml with the descriptor");
-    }
-    let old = std::fs::read_to_string(base.join("Configuration.xml"))?;
-    let new = std::fs::read_to_string(
-        if root_selected { input } else { base }.join("Configuration.xml"),
-    )?;
-    let edit = root_policy(&old, &new, true).map_err(|changed| {
-        anyhow!(
-            "unsupported extension root transition, nothing was staged: Configuration.xml ({})",
-            changed.join(", ")
-        )
-    })?;
-    validate_root_membership(base, input, diff, &edit)?;
-    Ok(edit)
-}
-
-/// Materialises the stage's content rows as an extension image. The caller
-/// must first verify the stage's manifest/CAS graph; this helper intentionally
-/// provides no schema-safety or publication authorisation.
-pub(crate) fn stage_image(
-    active: &StorageImage,
-    stage: &crate::mssql_extension_stage::ExtensionStagePlan,
-) -> Result<StorageImage> {
-    let rows: BTreeMap<_, _> = stage
-        .rows()
-        .iter()
-        .filter(|r| r.logical_name != "configinfo")
-        .map(|r| (r.logical_name.clone(), r.binary_data.clone()))
-        .collect();
-    let dropped = active
-        .entries()
-        .iter()
-        .map(|e| e.logical_key().as_str().to_owned())
-        .filter(|key| !rows.contains_key(key))
-        .collect();
-    proposed_image(active, &rows, &dropped)
-}
-
 /// Two files of a tree are the same file: byte for byte, and a module
 /// (`.bsl`) also when only its byte order mark or line ends differ.
 fn same_content(path: &str, left: &[u8], right: &[u8]) -> bool {
     left == right
         || (path.ends_with(".bsl") && module_text_normalized(left) == module_text_normalized(right))
-        || (path == "Configuration.xml" && ibcmd_xml::equal_ignoring_source_formatting(left, right))
-        || (path.ends_with("/Ext/Form.xml")
-            && ibcmd_xml::source_defaults::form_source_input_equal(left, right))
-        || (path.ends_with("/Ext/Template.xml")
-            && ibcmd_xml::dcs_template_source_equivalent(left, right))
-        || (metadata_descriptor(path, left)
-            && ibcmd_xml::source_defaults::metadata_source_input_equal(left, right))
-}
-fn metadata_descriptor(path: &str, bytes: &[u8]) -> bool {
-    if !path.ends_with(".xml") || path.contains("/Ext/") || path.starts_with("Ext/") {
-        return false;
-    }
-    let Ok(xml) = ibcmd_xml::XmlReader::from_slice(bytes) else {
-        return false;
-    };
-    if xml.root().name().raw() != "MetaDataObject" {
-        return false;
-    }
-    let objects = xml
-        .root()
-        .children()
-        .iter()
-        .filter_map(|n| {
-            if let ibcmd_xml::XmlNode::Element(e) = n {
-                Some(e)
-            } else {
-                None
-            }
-        })
-        .collect::<Vec<_>>();
-    let [object] = objects.as_slice() else {
-        return false;
-    };
-    let parts = path.split('/').collect::<Vec<_>>();
-    match parts.as_slice() {
-        [family, _] => crate::mssql_dump::root_family_folder(object.name().raw()) == Some(*family),
-        [family, _, "Forms", _] => {
-            crate::metadata_model::index::kind_of_collection(family).is_some()
-                && object.name().raw() == "Form"
-        }
-        [family, _, "Templates", _] => {
-            crate::metadata_model::index::kind_of_collection(family).is_some()
-                && object.name().raw() == "Template"
-        }
-        _ => false,
-    }
 }
 
 /// `diff_trees` for a tree an editor may have saved: `ConfigDumpInfo.xml` is
 /// derived and left out, and a module counts as changed only by its text.
-pub(crate) fn diff_trees_normalized(base: &Path, edited: &Path) -> Result<TreeDiff> {
+fn diff_trees_normalized(base: &Path, edited: &Path) -> Result<TreeDiff> {
     let (a, b) = (relative_files(base)?, relative_files(edited)?);
     let mut diff = TreeDiff::default();
     for path in a.intersection(&b) {
@@ -747,7 +387,6 @@ struct Expected<'a> {
     tree: &'a Path,
     active_export: &'a Path,
     prefixes: &'a [String],
-    preserved_common_forms: BTreeMap<String, String>,
 }
 
 impl Expected<'_> {
@@ -759,134 +398,6 @@ impl Expected<'_> {
             self.active_export
         }
     }
-
-    fn common_form_states_to_preserve(&self, diff: &TreeDiff) -> BTreeMap<String, String> {
-        // Keep the active descriptor row itself when the source supplies a
-        // missing body and omits only the existing Form block state.
-        diff.changed
-            .iter()
-            .filter_map(|path| {
-                let object = path.strip_prefix("CommonForms/")?.strip_suffix(".xml")?;
-                if object.contains('/') {
-                    return None;
-                }
-                let form = format!("CommonForms/{object}/Ext/Form.xml");
-                let ordinary = format!("CommonForms/{object}/Ext/Form.bin");
-                if !diff.added.contains(&form)
-                    || self.active_export.join(ordinary).try_exists().ok()?
-                {
-                    return None;
-                }
-                let source = std::fs::read(self.tree.join(path)).ok()?;
-                let active = std::fs::read(self.active_export.join(path)).ok()?;
-                crate::extension::build::source_equivalence::common_form_state_preserved(
-                    &source, &active, &active,
-                )
-                .then(|| (path.clone(), form))
-            })
-            .collect()
-    }
-
-    fn preserves_common_form_state(
-        &self,
-        path: &str,
-        source: &[u8],
-        exported: &[u8],
-        proposed_files: &BTreeSet<String>,
-    ) -> bool {
-        let Some(form) = self.preserved_common_forms.get(path) else {
-            return false;
-        };
-        // The body participates in the same full readback proof.
-        proposed_files.contains(form)
-            && std::fs::read(self.active_export.join(path)).is_ok_and(|active| {
-                crate::extension::build::source_equivalence::common_form_state_preserved(
-                    source, exported, &active,
-                )
-            })
-    }
-}
-
-fn nested_parent_descriptor(path: &str) -> Option<String> {
-    if !path.ends_with(".xml")
-        || path.starts_with("Ext/")
-        || path.contains("/Ext/")
-        || path == CONFIG_DUMP_INFO
-        || path == "Configuration.xml"
-    {
-        return None;
-    }
-    let segments = path.split('/').collect::<Vec<_>>();
-    if segments.len() <= 2 {
-        return None;
-    }
-    Some(format!("{}.xml", segments[..segments.len() - 2].join("/")))
-}
-
-/// Filters `full_diff` to `prefixes`, automatically widening to include the
-/// exact parent descriptor XML file whenever a nested descriptor (such as an
-/// owned form or template) is added or removed under a narrower prefix.
-/// Otherwise the parent's child-UUID list would remain stale and the child
-/// would re-export as an unowned `CommonForms/...` entry.
-fn select_diff_for_prefixes(
-    full_diff: TreeDiff,
-    prefixes: &[String],
-    input_dir: &Path,
-) -> (TreeDiff, Vec<String>) {
-    let mut normalized = prefixes
-        .iter()
-        .map(|prefix| prefix.trim_matches('/').replace('\\', "/"))
-        .collect::<Vec<_>>();
-    if normalized.is_empty() {
-        return (full_diff, normalized);
-    }
-    let mut selected = TreeDiff {
-        changed: full_diff
-            .changed
-            .iter()
-            .filter(|path| under_prefixes(path, &normalized))
-            .cloned()
-            .collect(),
-        added: full_diff
-            .added
-            .iter()
-            .filter(|path| under_prefixes(path, &normalized))
-            .cloned()
-            .collect(),
-        removed: full_diff
-            .removed
-            .iter()
-            .filter(|path| under_prefixes(path, &normalized))
-            .cloned()
-            .collect(),
-    };
-    let mut needed_owners = BTreeSet::new();
-    for path in selected.added.iter().chain(&selected.removed) {
-        let mut cursor = path.as_str();
-        while let Some(parent) = nested_parent_descriptor(cursor) {
-            let inserted = !under_prefixes(&parent, &normalized)
-                && input_dir.join(&parent).is_file()
-                && needed_owners.insert(parent.clone());
-            if !inserted {
-                break;
-            }
-            cursor = needed_owners.get(&parent).expect("just inserted").as_str();
-        }
-    }
-    if !needed_owners.is_empty() {
-        normalized.extend(needed_owners.iter().cloned());
-        for path in &full_diff.changed {
-            if needed_owners.contains(path) && !selected.changed.contains(path) {
-                selected.changed.push(path.clone());
-            }
-        }
-        for path in &full_diff.added {
-            if needed_owners.contains(path) && !selected.added.contains(path) {
-                selected.added.push(path.clone());
-            }
-        }
-    }
-    (selected, normalized)
 }
 
 /// `path` is one of the `prefixes`, or a file under it (`Catalogs/К` takes
@@ -901,56 +412,24 @@ fn under_prefixes(path: &str, prefixes: &[String]) -> bool {
     })
 }
 
-/// A synthesized block state requires a matching side file in both trees.
-fn descriptor_readback(
-    path: &str,
-    source: &[u8],
-    output: &[u8],
-    expected: &Expected<'_>,
-    back: &BTreeSet<String>,
-) -> bool {
-    if matches!(
-        path.rsplit('/').next(),
-        Some("Help.xml" | "Picture.xml" | "Schedule.xml" | "CommandInterface.xml")
-    ) && path.contains("/Ext/")
-    {
-        return ibcmd_xml::equal_ignoring_source_formatting(source, output);
-    }
-    if path.starts_with("Subsystems/") && path.contains("/Subsystems/") && !path.contains("/Ext/") {
-        return ibcmd_xml::equal_ignoring_source_formatting(source, output);
-    }
-    if path != "Configuration.xml" && !metadata_descriptor(path, source) {
-        return false;
-    }
-    let stem = path.trim_end_matches(".xml");
-    let block = if stem.contains("/Forms/") {
-        Some(("Form", "Form.xml"))
-    } else if stem.starts_with("Catalogs/") || stem.starts_with("Documents/") {
-        Some(("ObjectModule", "ObjectModule.bsl"))
-    } else {
-        None
-    };
-    let verified = block.and_then(|(name, file)| {
-        let side = format!("{stem}/Ext/{file}");
-        (back.contains(&side) && expected.root_of(&side).join(&side).is_file()).then_some(name)
-    });
-    ibcmd_xml::source_defaults::extension_readback_equal(source, output, verified)
-}
-
 /// The proposed image exported back must be the tree, file for file.
 fn verify_export(
     image: &StorageImage,
     expected: &Expected<'_>,
     source_version: InfobaseConfigSourceVersion,
-    base_provider: Option<crate::mssql_dump::extension::BaseIndexProvider>,
-    main: Option<&crate::mssql_dump::extension::ResolvedIndexes>,
+    sql: &SqlExec,
+    database: &str,
 ) -> Result<()> {
     let scratch = Scratch::new("proposed");
     crate::mssql_dump::extension::export_extension_image_to_source(
         image,
         &scratch.0,
         source_version,
-        base_provider,
+        Some(crate::mssql_dump::extension::base_index_provider(
+            sql,
+            database,
+            source_version,
+        )),
     )
     .context("failed to export the proposed extension image")?;
     let back = relative_files(&scratch.0)?;
@@ -960,117 +439,22 @@ fn verify_export(
         paths.extend(relative_files(expected.active_export)?);
     }
     let mut differ = Vec::new();
-    let mut source_context = None;
-    let mut rights_source = None;
     for path in &paths {
         if path == CONFIG_DUMP_INFO {
             continue;
         }
         let want = expected.root_of(path).join(path);
-        let mut detail = None;
         let same = match (want.is_file(), back.contains(path)) {
-            (true, true) => {
-                let left = std::fs::read(&want).context("expected file")?;
-                let right = std::fs::read(scratch.0.join(path)).context("exported file")?;
-                let accepted = if same_content(path, &left, &right)
-                    || crate::extension::adopted_type_witness::matches_sparse_register(
-                        path,
-                        &left,
-                        &right,
-                        main,
-                        source_version,
-                    )
-                    || (path.ends_with("/Ext/Form.xml")
-                        && (ibcmd_xml::source_defaults::extension_form_equal(
-                            &left,
-                            &right,
-                            path.starts_with("Documents/"),
-                        ) || std::fs::read(expected.active_export.join(path)).is_ok_and(
-                            |active| {
-                                ibcmd_xml::source_defaults::extension_form_with_active_equal(
-                                    &left,
-                                    &right,
-                                    path.starts_with("Documents/"),
-                                    &active,
-                                )
-                            },
-                        )))
-                    || expected.preserves_common_form_state(path, &left, &right, &back)
-                    || (path.ends_with(".xml")
-                        && descriptor_readback(path, &left, &right, expected, &back))
-                {
-                    true
-                } else if path
-                    .strip_prefix("Roles/")
-                    .and_then(|path| path.split_once('/'))
-                    .is_some_and(|(_, body)| body == "Ext/Rights.xml")
-                {
-                    if rights_source.is_none() {
-                        let mut source = crate::module_blob::MetadataSourceContext::new(
-                            expected.tree.to_path_buf(),
-                        );
-                        if let Some(main) = main {
-                            crate::extension::base_context::install_source(&mut source, main)?;
-                        }
-                        rights_source = Some(source);
-                    }
-                    crate::compiler::bodies::role_rights_writer::source_input_matches(
-                        &left,
-                        &right,
-                        rights_source.as_ref().unwrap().role_rights_source(),
-                    )
-                    .unwrap_or(false)
-                } else if main.is_some()
-                    && path.ends_with(".xml")
-                    && !path.ends_with("/Ext/Form.xml")
-                {
-                    if source_context.is_none() {
-                        source_context = Some(crate::metadata_model::DescriptorContext::new(
-                            expected.tree,
-                            source_version.as_str(),
-                        )?);
-                    }
-                    let context = source_context.as_ref().expect("source context initialized");
-                    crate::extension::build::source_equivalence::staged_descriptor_matches(
-                        &left,
-                        &right,
-                        main,
-                        |name| context.index.generated_types.contains_key(name),
-                        &|source, output| {
-                            descriptor_readback(path, source, output, expected, &back)
-                        },
-                    )
-                } else {
-                    false
-                };
-                if !accepted {
-                    detail = Some(difference_detail(path, &left, &right));
-                }
-                accepted
-            }
+            (true, true) => same_content(
+                path,
+                &std::fs::read(&want).context("expected file")?,
+                &std::fs::read(scratch.0.join(path)).context("exported file")?,
+            ),
             (false, false) => true,
-            // An empty form module has no text in the form record. A
-            // missing form or even one authored byte must still fail.
-            (true, false)
-                if path.contains("/Forms/")
-                    && path
-                        .strip_suffix("/Form/Module.bsl")
-                        .is_some_and(|stem| back.contains(&format!("{stem}/Form.xml")))
-                    && std::fs::read(&want)
-                        .is_ok_and(|bytes| module_text_normalized(&bytes).is_empty()) =>
-            {
-                true
-            }
-            (exists, _) => {
-                detail = Some(if exists { "missing-file" } else { "extra-file" }.to_owned());
-                false
-            }
+            _ => false,
         };
         if !same {
-            differ.push(format!(
-                "{path} [{}]",
-                detail.expect("rejection has a reason")
-            ));
+            differ.push(path.clone());
         }
     }
     if differ.is_empty() {
@@ -1083,28 +467,23 @@ fn verify_export(
     };
     bail!(
         "the proposed extension does not export back to the tree -- the compiler does not write \
-         these faithfully yet, so nothing was staged ({} files):\n{}{kept}",
-        differ.len(),
+         these faithfully yet, so nothing was staged: {}{kept}",
         list_paths(&differ)
     );
 }
 
-fn difference_detail(path: &str, left: &[u8], right: &[u8]) -> String {
-    let xml = path.ends_with(".xml");
-    if xml && let Some(detail) = ibcmd_xml::readback_difference(left, right) {
-        return detail;
-    }
-    let offset = left.iter().zip(right).take_while(|(a, b)| a == b).count();
-    let kind = if xml {
-        "xml-lexical-or-invalid node=/"
-    } else {
-        "bytes"
-    };
-    format!("{kind} source_byte={offset}")
-}
-
 fn list_paths(paths: &[String]) -> String {
-    paths.join("\n")
+    const LISTED: usize = 20;
+    let mut text = paths
+        .iter()
+        .take(LISTED)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(", ");
+    if paths.len() > LISTED {
+        text.push_str(&format!(" and {} more", paths.len() - LISTED));
+    }
+    text
 }
 
 /// The changed, added or removed files a stage cannot carry: activation
@@ -1112,7 +491,7 @@ fn list_paths(paths: &[String]) -> String {
 /// object's table holds (a descriptor of a family that owns one, an object or
 /// a body added or removed) belongs to the platform's own load. Each is named
 /// with the reason. The root is accepted only after comparing it with the
-/// active export: table-less child lists, its Version, or both together.
+/// active export: table-less child lists alone, or its Version text alone.
 pub(crate) fn structural_refusals(diff: &TreeDiff, root_edit_supported: bool) -> Vec<String> {
     let mut refused = Vec::new();
     let mut check = |path: &str, moved: Option<&str>| {
@@ -1132,23 +511,8 @@ pub(crate) fn structural_refusals(diff: &TreeDiff, root_edit_supported: bool) ->
     refused
 }
 
-pub(crate) fn is_tableless_family(family: &str) -> bool {
+fn is_tableless_family(family: &str) -> bool {
     TABLELESS_FAMILIES.iter().any(|(dir, _)| *dir == family)
-}
-
-pub(crate) fn is_tableless_root_child(tag: &str) -> bool {
-    TABLELESS_FAMILIES.iter().any(|(_, child)| *child == tag)
-}
-
-fn subsystem_metadata_path(mut parts: &[&str]) -> bool {
-    loop {
-        match parts {
-            ["Subsystems", file] => return file.ends_with(".xml"),
-            ["Subsystems", _, "Ext", ..] => return true,
-            ["Subsystems", _, rest @ ..] if rest.first() == Some(&"Subsystems") => parts = rest,
-            _ => return false,
-        }
-    }
 }
 
 fn refusal(path: &str, moved: Option<&str>, root_edit_supported: bool) -> Option<&'static str> {
@@ -1156,9 +520,6 @@ fn refusal(path: &str, moved: Option<&str>, root_edit_supported: bool) -> Option
         return None;
     }
     let segments = path.split('/').collect::<Vec<_>>();
-    if subsystem_metadata_path(&segments) {
-        return None;
-    }
     if let Some(moved) = moved {
         // An object of a table-less family comes or goes with its descriptor
         // and its bodies (the root's child list follows, see
@@ -1169,14 +530,6 @@ fn refusal(path: &str, moved: Option<&str>, root_edit_supported: bool) -> Option
                 return None;
             }
             [family, _, "Ext", ..] if is_tableless_family(family) => return None,
-            [family, _, "Forms" | "Templates", file]
-                if is_tableless_family(family) && file.ends_with(".xml") =>
-            {
-                return None;
-            }
-            [family, _, "Forms" | "Templates", _, "Ext", ..] if is_tableless_family(family) => {
-                return None;
-            }
             [_, _, "Forms", _, "Ext", "Form", "Module.bsl"] => return None,
             _ => {}
         }
@@ -1216,39 +569,118 @@ fn refusal(path: &str, moved: Option<&str>, root_edit_supported: bool) -> Option
 
 /// The root descriptors differ in the `<ChildObjects>` lines of table-less
 /// families and nowhere else.
-#[cfg(test)]
 pub(crate) fn root_children_only_change(active: &str, tree: &str) -> bool {
-    root_children_change(active, tree, false)
+    fn without_tableless_children(text: &str) -> Option<String> {
+        let open = "<ChildObjects>";
+        let close = "</ChildObjects>";
+        let start = text.find(open)? + open.len();
+        let end = start + text[start..].find(close)?;
+        let kept = text[start..end]
+            .lines()
+            .filter(|line| {
+                let line = line.trim();
+                !TABLELESS_FAMILIES.iter().any(|(_, tag)| {
+                    line.strip_prefix(&format!("<{tag}>"))
+                        .is_some_and(|rest| rest.ends_with(&format!("</{tag}>")))
+                })
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        Some(format!("{}{}{}", &text[..start], kept, &text[end..]))
+    }
+    let (active, tree) = (active.replace("\r\n", "\n"), tree.replace("\r\n", "\n"));
+    match (
+        without_tableless_children(&active),
+        without_tableless_children(&tree),
+    ) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
 }
 
-fn root_policy(
-    active: &str,
-    tree: &str,
-    all_families: bool,
-) -> std::result::Result<ibcmd_xml::extension_root::ExtensionRootEdit, Vec<String>> {
-    ibcmd_xml::extension_root::extension_root_edit(active.as_bytes(), tree.as_bytes(), |tag| {
-        if all_families {
-            crate::mssql_dump::root_family_folder(tag).is_some()
-        } else {
-            is_tableless_root_child(tag)
-        }
-    })
-}
-#[cfg(test)]
-fn root_children_change(active: &str, tree: &str, all_families: bool) -> bool {
-    root_policy(active, tree, all_families).is_ok_and(|edit| !edit.has_property_edits())
-}
-#[cfg(test)]
+/// A canonical root descriptor changes only its dotted numeric Version,
+/// preserving the active version's component count. Every other byte,
+/// including adopted state, identity and child lists, must remain unchanged.
 fn root_version_edit(active: &str, tree: &str) -> Option<(String, String)> {
-    root_version_edit_for_policy(active, tree, false)
-}
-#[cfg(test)]
-fn root_version_edit_for_policy(
-    active: &str,
-    tree: &str,
-    all_families: bool,
-) -> Option<(String, String)> {
-    root_policy(active, tree, all_families).ok()?.version
+    fn version_and_mask(text: &str) -> Option<(String, String)> {
+        let xml = ibcmd_xml::XmlReader::from_slice(text.as_bytes()).ok()?;
+        fn elements(node: &ibcmd_xml::XmlElement) -> Vec<&ibcmd_xml::XmlElement> {
+            node.children()
+                .iter()
+                .filter_map(|child| match child {
+                    ibcmd_xml::XmlNode::Element(element) => Some(element),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        }
+        if xml.root().name().raw() != "MetaDataObject" {
+            return None;
+        }
+        let configurations = elements(xml.root())
+            .into_iter()
+            .filter(|node| node.name().raw() == "Configuration")
+            .collect::<Vec<_>>();
+        let [configuration] = configurations.as_slice() else {
+            return None;
+        };
+        let properties = elements(configuration)
+            .into_iter()
+            .filter(|node| node.name().raw() == "Properties")
+            .collect::<Vec<_>>();
+        let [properties] = properties.as_slice() else {
+            return None;
+        };
+        let versions = elements(properties)
+            .into_iter()
+            .filter(|node| node.name().raw() == "Version")
+            .collect::<Vec<_>>();
+        let [version] = versions.as_slice() else {
+            return None;
+        };
+        if !version.attributes().is_empty() || !elements(version).is_empty() {
+            return None;
+        }
+        // Noncanonical tags or a second Version elsewhere cannot provide a
+        // different masking range from the semantic property above.
+        let open = "<Version>";
+        let close = "</Version>";
+        if text.matches(open).count() != 1 || text.matches(close).count() != 1 {
+            return None;
+        }
+        let start = text.find(open)? + open.len();
+        let end = start + text[start..].find(close)?;
+        let value = &text[start..end];
+        let semantic = version
+            .children()
+            .iter()
+            .filter_map(|child| match child {
+                ibcmd_xml::XmlNode::Text(text) => Some(text.value()),
+                _ => None,
+            })
+            .collect::<String>();
+        if semantic != value {
+            return None;
+        }
+        let components = value.split('.').collect::<Vec<_>>();
+        if components.len() < 2
+            || components
+                .iter()
+                .any(|part| part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()))
+        {
+            return None;
+        }
+        Some((
+            value.to_owned(),
+            format!("{}{}", &text[..start], &text[end..]),
+        ))
+    }
+    match (version_and_mask(active), version_and_mask(tree)) {
+        (Some((old, a)), Some((new, b))) => {
+            (old != new && old.split('.').count() == new.split('.').count() && a == b)
+                .then_some((old, new))
+        }
+        _ => None,
+    }
 }
 
 /// The native 8.3.27 extension properties tuple stores Version in member15.
@@ -1256,6 +688,7 @@ fn root_version_edit_for_policy(
 /// Called only after a complete active-image export validates its class
 /// sequence and adopted layout; the proposed image is exported again too.
 fn patch_root_version(packed: &[u8], key: &str, old: &str, new: &str) -> Result<Vec<u8>> {
+    use crate::module_blob::{inflate_raw, scan_braced_fields};
     if old == new
         || old.split('.').count() != new.split('.').count()
         || [old, new].iter().any(|value| {
@@ -1267,20 +700,7 @@ fn patch_root_version(packed: &[u8], key: &str, old: &str, new: &str) -> Result<
     {
         bail!("unsupported extension Version format change");
     }
-    let (mut text, version) = root_version_range(packed, key)?;
-    if text[version.clone()] != format!("\"{old}\"") {
-        bail!("extension root Version differs from the active source");
-    }
-    text.replace_range(version, &format!("\"{new}\""));
-    crate::module_blob::deflate_raw(text.as_bytes())
-}
-
-fn root_properties_ranges(
-    packed: &[u8],
-    key: &str,
-) -> Result<(String, Vec<std::ops::Range<usize>>)> {
-    use crate::module_blob::{inflate_raw, scan_braced_fields};
-    let text =
+    let mut text =
         String::from_utf8(inflate_raw(packed)?).context("the extension root is not UTF-8")?;
     let start = text
         .find('{')
@@ -1288,321 +708,40 @@ fn root_properties_ranges(
     if !text[..start].trim_matches('\u{feff}').trim().is_empty() {
         bail!("unsupported extension root prefix");
     }
-    use ibcmd_schema::configuration_root::ExtensionRootVersionLayout as L;
     let root = scan_braced_fields(&text, start)?;
-    if root.len() != L::ROOT_FIELDS
-        || &text[root[L::ROOT_TAG].clone()] != "2"
-        || &text[root[L::ROOT_SECTIONS].clone()] != "7"
-    {
+    if root.len() != 11 || &text[root[0].clone()] != "2" || &text[root[2].clone()] != "7" {
         bail!("unsupported extension root envelope");
     }
-    let identity = scan_braced_fields(&text, root[L::ROOT_IDENTITY].start)?;
+    let identity = scan_braced_fields(&text, root[1].start)?;
     if identity.len() != 1 || text[identity[0].clone()] != *key {
         bail!("extension root identity differs from its storage key");
     }
-    let section = scan_braced_fields(&text, root[L::ROOT_PROPERTIES_SECTION].start)?;
-    if section.len() != L::SECTION_FIELDS
-        || uuid::Uuid::parse_str(&text[section[L::SECTION_CLASS].clone()]).is_err()
-    {
+    let section = scan_braced_fields(&text, root[3].start)?;
+    if section.len() != 2 || uuid::Uuid::parse_str(&text[section[0].clone()]).is_err() {
         bail!("unsupported extension root properties section");
     }
-    let payload = scan_braced_fields(&text, section[L::SECTION_PAYLOAD].start)?;
-    if payload.len() <= L::PAYLOAD_MEMBERS || &text[payload[L::PAYLOAD_TAG].clone()] != "1" {
+    let payload = scan_braced_fields(&text, section[1].start)?;
+    if payload.len() != 28 || &text[payload[0].clone()] != "1" || &text[payload[2].clone()] != "25"
+    {
         bail!("unsupported extension root properties payload");
     }
-    let properties = scan_braced_fields(&text, payload[L::PAYLOAD_PROPERTIES].start)?;
-    if properties.is_empty()
-        || !L::accepts(
-            payload.len(),
-            &text[payload[L::PAYLOAD_MEMBERS].clone()],
-            properties.len(),
-            &text[properties[L::PROPERTIES_TAG].clone()],
-        )
-    {
-        bail!("unsupported extension root properties layout");
+    let properties = scan_braced_fields(&text, payload[1].start)?;
+    // 68 is the layout discriminator, not its field count. This native
+    // sample contains 60 members after that discriminator.
+    if properties.len() != 61 || &text[properties[0].clone()] != "68" {
+        bail!("unsupported extension root properties layout (expected layout 68, 60 members)");
     }
-    Ok((text, properties))
-}
-
-fn root_version_range(packed: &[u8], key: &str) -> Result<(String, std::ops::Range<usize>)> {
-    use ibcmd_schema::configuration_root::ExtensionRootVersionLayout as L;
-    let (text, properties) = root_properties_ranges(packed, key)?;
-    let version = properties[L::VERSION].clone();
-    Ok((text, version))
-}
-
-pub(crate) fn resolve_default_role_uuids(
-    root: &Path,
-    edit: &ibcmd_xml::extension_root::ExtensionRootEdit,
-    roles: Option<&[String]>,
-) -> Result<Option<Vec<uuid::Uuid>>> {
-    let Some(roles) = roles else {
-        return Ok(None);
-    };
-    let mut uuids = Vec::with_capacity(roles.len());
-    for role in roles {
-        let name = role
-            .strip_prefix("Role.")
-            .with_context(|| format!("DefaultRoles item {role:?} is not a Role reference"))?;
-        let reference = ibcmd_xml::extension_root::RootChildReference {
-            kind: "Role".to_owned(),
-            name: name.to_owned(),
-        };
-        ensure!(
-            edit.retained_children.contains(&reference) || edit.added_children.contains(&reference),
-            "DefaultRoles references Role.{name}, which is not listed in Configuration.xml ChildObjects"
-        );
-        let path = format!("Roles/{name}.xml");
-        uuids.push(descriptor_identity(root, &path, &reference)?);
+    let version = properties[15].clone();
+    if text[version.clone()] != format!("\"{old}\"") {
+        bail!("extension root Version differs from the active source");
     }
-    Ok(Some(uuids))
-}
-
-/// Patch the extension root's adopted `DefaultRoles` control flag (in header
-/// member 1) and role list (member 39) while preserving every other byte of
-/// the native root tuple verbatim.
-pub(crate) fn patch_root_default_roles(
-    packed: &[u8],
-    key: &str,
-    new_roles: Option<&[uuid::Uuid]>,
-) -> Result<Vec<u8>> {
-    use crate::module_blob::scan_braced_fields;
-    use ibcmd_schema::configuration_root::ExtensionRootVersionLayout as L;
-
-    let (mut text, properties) = root_properties_ranges(packed, key)?;
-    let default_roles_range = properties[L::DEFAULT_ROLES].clone();
-    let existing_list = scan_braced_fields(&text, default_roles_range.start)
-        .context("unsupported extension root DefaultRoles tuple")?;
-    ensure!(
-        existing_list.len() >= 2 && text[existing_list[0].clone()].trim() == "0",
-        "unsupported extension root DefaultRoles format"
-    );
-
-    let header_wrapper = scan_braced_fields(&text, properties[L::HEADER].start)
-        .context("unsupported extension root header wrapper")?;
-    ensure!(
-        header_wrapper.len() == 2 && text[header_wrapper[0].clone()].trim() == "0",
-        "unsupported extension root header wrapper layout"
-    );
-    let header = scan_braced_fields(&text, header_wrapper[1].start)
-        .context("unsupported extension root header tuple")?;
-    ensure!(
-        header.len() >= 7 && text[header[5].clone()].trim() == "1",
-        "extension root header is not adopted"
-    );
-    let count: usize = text[header[6].clone()]
-        .trim()
-        .parse()
-        .context("invalid adopted property count in extension root header")?;
-    let pairs_end_index = 7 + count * 2;
-    ensure!(
-        header.len() == pairs_end_index || header.len() == pairs_end_index + 2,
-        "unsupported adopted property list length in extension root header"
-    );
-    let property =
-        ibcmd_format_schema::extension_properties::guid_for("Configuration", "DefaultRoles")
-            .context("schema has no Configuration.DefaultRoles property ID")?;
-    let existing_pair = (0..count).find(|&i| {
-        text[header[7 + i * 2].clone()]
-            .trim()
-            .eq_ignore_ascii_case(property)
-    });
-
-    // Apply edits from highest byte offset to lowest so earlier ranges stay valid.
-    let encoded_roles = match new_roles {
-        None | Some([]) => "{0,0}".to_owned(),
-        Some(uuids) => {
-            let mut out = format!("{{0,{}", uuids.len());
-            for id in uuids {
-                out.push_str(&format!(
-                    ",{{\"#\",{},{{1,{id}}}}}",
-                    ibcmd_format_schema::DESIGN_TIME_REFERENCE_CLASS_ID
-                ));
-            }
-            out.push('}');
-            out
-        }
-    };
-    text.replace_range(default_roles_range, &encoded_roles);
-
-    match (new_roles.is_some(), existing_pair) {
-        (true, Some(pair_index)) => {
-            let state_range = header[8 + pair_index * 2].clone();
-            if text[state_range.clone()].trim() == "0" {
-                text.replace_range(state_range, "3");
-            }
-        }
-        (true, None) => {
-            let insert_at = header[pairs_end_index - 1].end;
-            text.insert_str(insert_at, &format!(",{property},3"));
-            text.replace_range(header[6].clone(), &(count + 1).to_string());
-        }
-        (false, Some(pair_index)) => {
-            let guid_index = 7 + pair_index * 2;
-            let state_index = 8 + pair_index * 2;
-            let remove_start = header[guid_index - 1].end;
-            let remove_end = header[state_index].end;
-            text.replace_range(remove_start..remove_end, "");
-            text.replace_range(header[6].clone(), &(count - 1).to_string());
-        }
-        (false, None) => {}
-    }
-
+    text.replace_range(version, &format!("\"{new}\""));
     crate::module_blob::deflate_raw(text.as_bytes())
 }
-
-fn format_1c_quoted_string(value: &str) -> String {
-    let mut normalized = String::with_capacity(value.len());
-    let mut chars = value.chars().peekable();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '\r' => {
-                if chars.peek() == Some(&'\n') {
-                    chars.next();
-                }
-                normalized.push_str("\r\n");
-            }
-            '\n' => normalized.push_str("\r\n"),
-            '"' => normalized.push_str("\"\""),
-            other => normalized.push(other),
-        }
-    }
-    format!("\"{normalized}\"")
-}
-
-fn format_1c_localized_string(items: &[ibcmd_xml::extension_root::LocalizedItem]) -> String {
-    if items.is_empty() {
-        return "{0}".to_owned();
-    }
-    let mut out = format!("{{{}", items.len());
-    for item in items {
-        out.push(',');
-        out.push_str(&format_1c_quoted_string(&item.lang));
-        out.push(',');
-        out.push_str(&format_1c_quoted_string(&item.content));
-    }
-    out.push('}');
-    out
-}
-
-/// Patches fixed string and multilingual root properties (`Synonym`, `Comment`,
-/// `BriefInformation`, `DetailedInformation`) in an extension root descriptor
-/// blob while preserving every other field and header entry byte-for-byte.
-pub(crate) fn patch_root_text_properties(
-    packed: &[u8],
-    key: &str,
-    edit: &ibcmd_xml::extension_root::ExtensionRootEdit,
-) -> Result<Vec<u8>> {
-    use crate::module_blob::scan_braced_fields;
-    use ibcmd_schema::configuration_root::ExtensionRootVersionLayout as L;
-
-    let (mut text, properties) = root_properties_ranges(packed, key)?;
-    let header_wrapper = scan_braced_fields(&text, properties[L::HEADER].start)
-        .context("unsupported extension root header wrapper")?;
-    ensure!(
-        header_wrapper.len() == 2 && text[header_wrapper[0].clone()].trim() == "0",
-        "unsupported extension root header wrapper layout"
-    );
-    let header = scan_braced_fields(&text, header_wrapper[1].start)
-        .context("unsupported extension root header tuple")?;
-    ensure!(
-        header.len() >= 7 && text[header[5].clone()].trim() == "1",
-        "extension root header is not adopted"
-    );
-
-    let mut replacements: Vec<(std::ops::Range<usize>, String)> = Vec::new();
-    if let Some(synonym) = &edit.synonym {
-        replacements.push((
-            header[L::HEADER_SYNONYM].clone(),
-            format_1c_localized_string(&synonym.new),
-        ));
-    }
-    if let Some((_, new_comment)) = &edit.comment {
-        replacements.push((
-            header[L::HEADER_COMMENT].clone(),
-            format_1c_quoted_string(new_comment),
-        ));
-    }
-    if let Some(detailed) = &edit.detailed_information {
-        replacements.push((
-            properties[L::DETAILED_INFORMATION].clone(),
-            format_1c_localized_string(&detailed.new),
-        ));
-    }
-    if let Some(brief) = &edit.brief_information {
-        replacements.push((
-            properties[L::BRIEF_INFORMATION].clone(),
-            format_1c_localized_string(&brief.new),
-        ));
-    }
-
-    // Apply from highest byte offset to lowest so earlier ranges stay valid.
-    replacements.sort_by(|left, right| right.0.start.cmp(&left.0.start));
-    for (range, replacement) in replacements {
-        text.replace_range(range, &replacement);
-    }
-
-    crate::module_blob::deflate_raw(text.as_bytes())
-}
-
-/// Complete verified first-stage source patch. The chosen root slot must
-/// match the original rendered scalar; the caller must verify the complete
-/// proposed export. The historic positional update stays unchanged.
-pub(crate) fn patch_verified_root_scalar(
-    packed: &[u8],
-    key: &str,
-    old: &str,
-    new: &str,
-) -> Result<Vec<u8>> {
-    let valid = |value: &str| {
-        value.is_empty()
-            || (value.split('.').count() >= 2
-                && value
-                    .split('.')
-                    .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())))
-    };
-    ensure!(
-        old != new && valid(old) && valid(new),
-        "unmeasured extension scalar Version"
-    );
-    let (mut text, range) = root_version_range(packed, key)?;
-    ensure!(
-        &text[range.clone()] == format!("\"{old}\""),
-        "captured root Version differs from complete source"
-    );
-    text.replace_range(range, &format!("\"{new}\""));
-    crate::module_blob::deflate_raw(text.as_bytes())
-}
-
-pub(crate) fn stored_root_version(packed: &[u8], key: &str) -> Result<String> {
-    let (text, span) = root_version_range(packed, key)?;
-    crate::mssql_dump::parse_1c_quoted_string(&text[span])
-        .context("extension Version is not a quoted string")
-}
-
-#[cfg(test)]
-mod versioned;
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn readback_reports_every_rejected_file() {
-        assert_eq!(
-            difference_detail("x.bin", b"abc", b"abcde"),
-            "bytes source_byte=3"
-        );
-        assert_eq!(
-            difference_detail("x.xml", b"<a/>", b"<a></a>"),
-            "xml-lexical-or-invalid node=/ source_byte=2"
-        );
-        let files: Vec<_> = (0..59).map(|i| format!("Forms/f{i}.xml")).collect();
-        let report = list_paths(&files);
-        for file in &files {
-            assert!(report.contains(file), "missing {file}");
-        }
-    }
 
     #[test]
     fn native_root_version_patch_preserves_adoption_and_all_other_bytes() {
@@ -1644,244 +783,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn extension_root_edits_preserve_the_compiled_record_across_dialects() -> Result<()> {
-        use crate::module_blob::{deflate_raw, inflate_raw};
-        use ibcmd_metadata_model::metadata_model::{
-            DescriptorContext, ObjectXml, brace::serialize, root, xml::MetadataXml,
-        };
-
-        let key = "11111111-1111-4111-8111-111111111111";
-        for (dialect, compatibility, tag) in [
-            ("2.20", "Version8_3_27", "68"),
-            ("2.21", "Version8_5_1", "76"),
-            ("2.22", "Version8_5_4", "79"),
-        ] {
-            let xml = format!(
-                r#"<MetaDataObject><Configuration uuid="{key}"><Properties>
-            <ObjectBelonging>Adopted</ObjectBelonging><Name>Probe</Name>
-            <ConfigurationExtensionPurpose>AddOn</ConfigurationExtensionPurpose>
-            <ConfigurationExtensionCompatibilityMode>{compatibility}</ConfigurationExtensionCompatibilityMode>
-            <NamePrefix>Own_</NamePrefix><Version>1.0.0.0</Version>
-            </Properties></Configuration></MetaDataObject>"#
-            );
-            let doc = MetadataXml::parse(xml.as_bytes())?;
-            let object = ObjectXml {
-                element: doc.object()?,
-                kind: "Configuration",
-                uuid: key.into(),
-                name: "Probe".into(),
-                path: Path::new("unused.xml"),
-            };
-            let row = root::compile(&object, &DescriptorContext::standalone(dialect))?;
-            assert_eq!(row.at(&[3, 1, 1, 0]).unwrap().as_atom(), Some(tag));
-            let original = serialize(&row);
-            let packed = deflate_raw(original.as_bytes())?;
-            let changed = patch_root_version(&packed, key, "1.0.0.0", "1.0.0.1")
-                .with_context(|| format!("Version patch for {dialect}"))?;
-            assert_eq!(
-                inflate_raw(&changed)?,
-                original.replace("\"1.0.0.0\"", "\"1.0.0.1\"").as_bytes()
-            );
-            let controlled = patch_root_default_roles(&packed, key, Some(&[]))?;
-            let removed = patch_root_default_roles(&controlled, key, None)?;
-            assert_eq!(inflate_raw(&removed)?, original.as_bytes(), "{dialect}");
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn native_root_default_roles_patch_round_trips_controlled_and_uncontrolled_states() {
-        use crate::module_blob::{deflate_raw, inflate_raw};
-        const BASE: &str =
-            include_str!("../tests/fixtures/native-evidence/extension-root-version/base.txt");
-        let key = "771688e2-4830-4129-94b9-8b18fb96ae8f";
-        let packed = deflate_raw(BASE.as_bytes()).unwrap();
-        let role_a = uuid::Uuid::parse_str("3a54bc9a-0ef6-4392-951a-941e9a29f8eb").unwrap();
-        let role_b = uuid::Uuid::parse_str("11111111-2222-3333-4444-555555555555").unwrap();
-
-        // 1. Replace existing single role with two roles (already controlled, count stays 6).
-        let two = patch_root_default_roles(&packed, key, Some(&[role_a, role_b])).unwrap();
-        let two_text = String::from_utf8(inflate_raw(&two).unwrap()).unwrap();
-        assert!(two_text.contains(&format!(
-            "{{0,2,{{\"#\",157fa490-4ce9-11d4-9415-008048da11f9,{{1,{role_a}}}}},{{\"#\",157fa490-4ce9-11d4-9415-008048da11f9,{{1,{role_b}}}}}}}"
-        )));
-        assert!(two_text.contains("1,6,"));
-        assert!(two_text.contains("6a447e3f-d9d7-4c97-a239-87e3fe6d8055,3"));
-
-        // 2. Clear to controlled empty <DefaultRoles/>.
-        let empty = patch_root_default_roles(&two, key, Some(&[])).unwrap();
-        let empty_text = String::from_utf8(inflate_raw(&empty).unwrap()).unwrap();
-        assert!(empty_text.contains("{0,0}"));
-        assert!(empty_text.contains("1,6,"));
-        assert!(empty_text.contains("6a447e3f-d9d7-4c97-a239-87e3fe6d8055,3"));
-
-        // 3. Remove DefaultRoles control entirely (count decrements 6 -> 5, GUID removed).
-        let uncontrolled = patch_root_default_roles(&empty, key, None).unwrap();
-        let uncontrolled_text = String::from_utf8(inflate_raw(&uncontrolled).unwrap()).unwrap();
-        assert!(uncontrolled_text.contains("1,5,"));
-        assert!(!uncontrolled_text.contains("6a447e3f-d9d7-4c97-a239-87e3fe6d8055"));
-
-        // 4. Re-add DefaultRoles control from uncontrolled state (count increments 5 -> 6, GUID added with state 3).
-        let recontrolled = patch_root_default_roles(&uncontrolled, key, Some(&[role_b])).unwrap();
-        let recontrolled_text = String::from_utf8(inflate_raw(&recontrolled).unwrap()).unwrap();
-        assert!(recontrolled_text.contains("1,6,"));
-        assert!(recontrolled_text.contains("6a447e3f-d9d7-4c97-a239-87e3fe6d8055,3"));
-        assert!(recontrolled_text.contains(&format!(
-            "{{0,1,{{\"#\",157fa490-4ce9-11d4-9415-008048da11f9,{{1,{role_b}}}}}}}"
-        )));
-    }
-
-    #[test]
-    fn native_root_text_properties_patch_round_trips_multilingual_and_comment_fields() {
-        use crate::module_blob::{deflate_raw, inflate_raw};
-        use ibcmd_metadata_model::metadata_model::brace::{Brace, parse_row};
-        use ibcmd_xml::extension_root::{ExtensionRootEdit, LocalizedItem, LocalizedStringEdit};
-
-        const BASE: &str =
-            include_str!("../tests/fixtures/native-evidence/extension-root-version/base.txt");
-        let key = "771688e2-4830-4129-94b9-8b18fb96ae8f";
-        let packed = deflate_raw(BASE.as_bytes()).unwrap();
-
-        let edit = ExtensionRootEdit {
-            version: None,
-            default_roles: None,
-            synonym: Some(LocalizedStringEdit {
-                old: vec![LocalizedItem {
-                    lang: "ru".into(),
-                    content: "ServiceDesk".into(),
-                }],
-                new: vec![
-                    LocalizedItem {
-                        lang: "en".into(),
-                        content: "Sample \"Ext\"".into(),
-                    },
-                    LocalizedItem {
-                        lang: "ro".into(),
-                        content: "Extensie exemplu".into(),
-                    },
-                    LocalizedItem {
-                        lang: "ru".into(),
-                        content: "Пример расширения".into(),
-                    },
-                ],
-            }),
-            comment: Some((String::new(), "Line 1\nLine \"2\"".into())),
-            brief_information: Some(LocalizedStringEdit {
-                old: Vec::new(),
-                new: vec![
-                    LocalizedItem {
-                        lang: "en".into(),
-                        content: "Brief EN".into(),
-                    },
-                    LocalizedItem {
-                        lang: "ru".into(),
-                        content: "Кратко RU".into(),
-                    },
-                ],
-            }),
-            detailed_information: Some(LocalizedStringEdit {
-                old: Vec::new(),
-                new: vec![
-                    LocalizedItem {
-                        lang: "en".into(),
-                        content: "Detailed\nEN".into(),
-                    },
-                    LocalizedItem {
-                        lang: "ro".into(),
-                        content: "Detaliat RO".into(),
-                    },
-                ],
-            }),
-            retained_children: Vec::new(),
-            added_children: Vec::new(),
-            removed_children: Vec::new(),
-        };
-
-        let decode_loc = |node: &Brace, _name: &str| {
-            let list = node.as_list().unwrap();
-            let count: usize = list[0].as_atom().unwrap().parse().unwrap();
-            assert_eq!(list.len(), 1 + count * 2);
-            list[1..]
-                .chunks_exact(2)
-                .map(|pair| {
-                    (
-                        pair[0].as_str().unwrap().to_owned(),
-                        pair[1].as_str().unwrap().to_owned(),
-                    )
-                })
-                .collect::<Vec<_>>()
-        };
-
-        let patched = patch_root_text_properties(&packed, key, &edit).unwrap();
-        let plain = inflate_raw(&patched).unwrap();
-        let tree = parse_row(&plain).unwrap();
-        let props = tree.at(&[3, 1, 1]).unwrap();
-        let header = props.at(&[1, 1]).unwrap();
-
-        assert_eq!(
-            header.at(&[4]).and_then(Brace::as_str),
-            Some("Line 1\r\nLine \"2\"")
-        );
-        assert_eq!(
-            decode_loc(header.at(&[3]).unwrap(), "Synonym"),
-            vec![
-                ("en".into(), "Sample \"Ext\"".into()),
-                ("ro".into(), "Extensie exemplu".into()),
-                ("ru".into(), "Пример расширения".into()),
-            ]
-        );
-        assert_eq!(
-            decode_loc(props.at(&[4]).unwrap(), "DetailedInformation"),
-            vec![
-                ("en".into(), "Detailed\r\nEN".into()),
-                ("ro".into(), "Detaliat RO".into()),
-            ]
-        );
-        assert_eq!(
-            decode_loc(props.at(&[5]).unwrap(), "BriefInformation"),
-            vec![
-                ("en".into(), "Brief EN".into()),
-                ("ru".into(), "Кратко RU".into()),
-            ]
-        );
-        // Untouched root fields (Version, DefaultRoles, adopted header) remain intact.
-        assert_eq!(props.at(&[15]).and_then(Brace::as_str), Some("1.7.0.0"));
-        assert_eq!(header.at(&[5]).and_then(Brace::as_atom), Some("1"));
-        assert_eq!(header.at(&[6]).and_then(Brace::as_atom), Some("6"));
-
-        // Clearing back to empty localized strings and empty comment works cleanly.
-        let clear = ExtensionRootEdit {
-            version: None,
-            default_roles: None,
-            synonym: Some(LocalizedStringEdit {
-                old: edit.synonym.unwrap().new,
-                new: Vec::new(),
-            }),
-            comment: Some(("Line 1\nLine \"2\"".into(), String::new())),
-            brief_information: Some(LocalizedStringEdit {
-                old: edit.brief_information.unwrap().new,
-                new: Vec::new(),
-            }),
-            detailed_information: Some(LocalizedStringEdit {
-                old: edit.detailed_information.unwrap().new,
-                new: Vec::new(),
-            }),
-            retained_children: Vec::new(),
-            added_children: Vec::new(),
-            removed_children: Vec::new(),
-        };
-        let cleared = patch_root_text_properties(&patched, key, &clear).unwrap();
-        let cleared_plain = inflate_raw(&cleared).unwrap();
-        let cleared_tree = parse_row(&cleared_plain).unwrap();
-        let cleared_props = cleared_tree.at(&[3, 1, 1]).unwrap();
-        let cleared_header = cleared_props.at(&[1, 1]).unwrap();
-        assert_eq!(cleared_header.at(&[4]).and_then(Brace::as_str), Some(""));
-        assert!(decode_loc(cleared_header.at(&[3]).unwrap(), "Synonym").is_empty());
-        assert!(decode_loc(cleared_props.at(&[4]).unwrap(), "DetailedInformation").is_empty());
-        assert!(decode_loc(cleared_props.at(&[5]).unwrap(), "BriefInformation").is_empty());
-    }
-
     fn diff(changed: &[&str], added: &[&str], removed: &[&str]) -> TreeDiff {
         let own = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect();
         TreeDiff {
@@ -1912,26 +813,6 @@ mod tests {
             false,
         );
         assert!(refused.is_empty(), "{refused:?}");
-    }
-
-    #[test]
-    fn report_updates_keep_descriptor_and_storage_guards() {
-        assert!(is_tableless_root_child("Report"));
-        let changes = diff(
-            &["Reports/Summary.xml", "Reports/Summary/Forms/Main.xml"],
-            &[
-                "Reports/Extra.xml",
-                "Reports/Extra/Templates/Data/Ext/Template.xml",
-            ],
-            &[],
-        );
-        assert!(structural_refusals(&changes, true).is_empty());
-        let unsupported = diff(
-            &["InformationRegisters/Sales.xml"],
-            &["Reports/Extra/Unknown/Unexpected.xml"],
-            &[],
-        );
-        assert_eq!(structural_refusals(&unsupported, true).len(), 2);
     }
 
     #[test]
@@ -2118,560 +999,5 @@ mod tests {
             );
         }
         assert!(root_version_edit(root, root).is_none());
-    }
-    #[test]
-    fn version_and_tableless_child_edits_compose() {
-        let before = "<MetaDataObject><Configuration uuid=\"root\"><Properties><ObjectBelonging>Adopted</ObjectBelonging><Name>Coverage</Name><Version>1.1.0.0</Version><Unknown>keep</Unknown></Properties><ChildObjects>\n<CommonModule>Existing</CommonModule>\n<Catalog>ExistingData</Catalog>\n</ChildObjects></Configuration></MetaDataObject>";
-        let after = before.replace("1.1.0.0", "1.1.0.1").replace(
-            "<CommonModule>Existing</CommonModule>",
-            "<CommonModule>Existing</CommonModule>\n<CommonModule>Added</CommonModule>",
-        );
-        assert_eq!(
-            root_version_edit(before, &after),
-            Some(("1.1.0.0".to_owned(), "1.1.0.1".to_owned()))
-        );
-        assert!(
-            root_version_edit(
-                before,
-                &after.replace("<Unknown>keep</Unknown>", "<Unknown>changed</Unknown>")
-            )
-            .is_none()
-        );
-        assert!(
-            root_version_edit(
-                before,
-                &after.replace(
-                    "<Catalog>ExistingData</Catalog>",
-                    "<Catalog>OtherData</Catalog>"
-                )
-            )
-            .is_none()
-        );
-    }
-    #[test]
-    fn restructure_root_policy_admits_collections_without_other_properties() {
-        let before = "<MetaDataObject><Configuration uuid=\"root\"><Properties><Name>Coverage</Name><Version>1.1.0.1</Version><Unknown>keep</Unknown></Properties><ChildObjects>\n<Catalog>Existing</Catalog>\n</ChildObjects></Configuration></MetaDataObject>";
-        let after = before.replace("1.1.0.1", "1.1.0.2").replace("<Catalog>Existing</Catalog>", "<Catalog>Existing</Catalog>\n<Catalog>Added</Catalog>\n<InformationRegister>AddedRegister</InformationRegister>\n<HTTPService>AddedService</HTTPService>");
-        assert!(root_version_edit(before, &after).is_none());
-        assert_eq!(
-            root_version_edit_for_policy(before, &after, true),
-            Some(("1.1.0.1".to_owned(), "1.1.0.2".to_owned()))
-        );
-        assert!(
-            root_version_edit_for_policy(
-                before,
-                &after.replace("<Unknown>keep</Unknown>", "<Unknown>changed</Unknown>"),
-                true
-            )
-            .is_none()
-        );
-        assert!(
-            root_version_edit_for_policy(
-                before,
-                &after.replace("uuid=\"root\"", "uuid=\"other\""),
-                true
-            )
-            .is_none()
-        );
-        assert!(
-            root_version_edit_for_policy(
-                before,
-                &after.replace(
-                    "<HTTPService>AddedService</HTTPService>",
-                    "<Unmodeled>New</Unmodeled>"
-                ),
-                true
-            )
-            .is_none()
-        );
-        let children_only = after.replace("1.1.0.2", "1.1.0.1");
-        assert!(!root_children_only_change(before, &children_only));
-        assert!(root_children_change(before, &children_only, true));
-    }
-    #[test]
-    fn formatted_root_version_and_new_common_form_are_semantic_edits() {
-        let before = r#"<MetaDataObject xmlns="urn:metadata" version="2.21"><Configuration uuid="root"><Properties><Name>Coverage</Name><Version>1.2.0.0</Version><UsePurposes/></Properties><ChildObjects><Catalog>Existing</Catalog></ChildObjects></Configuration></MetaDataObject>"#;
-        let after = "\u{feff}<?xml version=\"1.0\"?>\n<MetaDataObject version=\"2.21\" xmlns=\"urn:metadata\">\n  <Configuration uuid=\"root\">\n    <Properties><Name>Coverage</Name><Version>1.2.0.4</Version><UsePurposes></UsePurposes></Properties>\n    <ChildObjects><Catalog>Existing</Catalog><CommonForm>Dialog</CommonForm></ChildObjects>\n  </Configuration>\n</MetaDataObject>";
-        assert_eq!(
-            root_version_edit(before, after),
-            Some(("1.2.0.0".into(), "1.2.0.4".into()))
-        );
-        assert!(root_children_only_change(
-            before,
-            &after.replace("1.2.0.4", "1.2.0.0")
-        ));
-        assert!(!root_children_only_change(
-            before,
-            &after.replace("<Name>Coverage</Name>", "<Name>Other</Name>")
-        ));
-    }
-    #[test]
-    fn root_roundtrip_allows_only_xml_formatting_not_property_values() {
-        let before = b"<Configuration b=\"2\" a=\"1\"><Properties><Comment> keep </Comment><UsePurposes/></Properties></Configuration>";
-        let formatted = b"<Configuration a=\"1\" b=\"2\">\n  <Properties><Comment> keep </Comment><UsePurposes></UsePurposes></Properties>\n</Configuration>";
-        assert!(same_content("Configuration.xml", before, formatted));
-        assert!(!same_content(
-            "Configuration.xml",
-            before,
-            &String::from_utf8_lossy(formatted)
-                .replace(" keep ", "keep")
-                .into_bytes()
-        ));
-        assert!(!same_content("Other.xml", before, formatted));
-    }
-
-    #[test]
-    fn data_processor_nested_dialog_has_no_persistent_schema_transition() {
-        let refused = structural_refusals(
-            &diff(
-                &["DataProcessors/Tools.xml", "Configuration.xml"],
-                &[
-                    "DataProcessors/Tools/Forms/Import.xml",
-                    "DataProcessors/Tools/Forms/Import/Ext/Form.xml",
-                    "DataProcessors/Tools/Forms/Import/Ext/Form/Module.bsl",
-                ],
-                &[],
-            ),
-            true,
-        );
-        assert!(refused.is_empty(), "{refused:?}");
-        assert!(!structural_refusals(&diff(&["Catalogs/Data.xml"], &[], &[]), true).is_empty());
-    }
-    #[test]
-    fn native_dialog_tree_compiles_and_verifies_in_an_isolated_process() {
-        const CHILD: &str = "IBCMD_RS_DIALOG_TEST_PLATFORM";
-        let platform = match std::env::var(CHILD) {
-            Ok(platform) => platform,
-            Err(_) => {
-                for platform in ["8.5.1.1150", "8.3.27.2214"] {
-                    for case in ["Update", "Defaults"] {
-                        let output = std::process::Command::new(std::env::current_exe().unwrap())
-                        .args(["--exact", "mssql_extension_tree_load::tests::native_dialog_tree_compiles_and_verifies_in_an_isolated_process", "--nocapture"])
-                        .env(CHILD, platform).env("IBCMD_RS_DIALOG_TEST_CASE", case).output().unwrap();
-                        assert!(
-                            output.status.success(),
-                            "{platform}: {}\n{}",
-                            String::from_utf8_lossy(&output.stdout),
-                            String::from_utf8_lossy(&output.stderr)
-                        );
-                        assert!(
-                            String::from_utf8_lossy(&output.stdout)
-                                .lines()
-                                .any(|line| line.starts_with(
-                                    "test result: ok. 1 passed; 0 failed; 0 ignored;"
-                                )),
-                            "{platform}/{case}: child did not run the exact native fixture test"
-                        );
-                    }
-                }
-                return;
-            }
-        };
-        let fixture = std::env::var_os("IBCMD_RS_EXTENSION_TEST_CORPUS")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/1c-fixtures")
-            })
-            .join("coverage")
-            .join(&platform)
-            .join("extensions/restructuring");
-        let case = std::env::var("IBCMD_RS_DIALOG_TEST_CASE").unwrap_or_else(|_| "Update".into());
-        let canonical = fixture
-            .join("native")
-            .join(format!("CovRestructureDialog{case}"));
-        let input_scratch = Scratch::new("dialog-test-input");
-        let input = input_scratch.0.clone();
-        let from = if case == "Defaults" {
-            fixture.join("input/dialog-defaults")
-        } else {
-            canonical.clone()
-        };
-        for path in relative_files(&from).unwrap() {
-            let destination = input.join(&path);
-            std::fs::create_dir_all(destination.parent().unwrap()).unwrap();
-            std::fs::copy(from.join(&path), destination).unwrap();
-        }
-        if case == "Update" {
-            let root = std::fs::read_to_string(input.join("Configuration.xml")).unwrap();
-            let formatted = root
-                .trim_start_matches('\u{feff}')
-                .replace("\r\n", "\n")
-                .replace('\t', "  ")
-                .replace("<Comment/>", "<Comment></Comment>")
-                .replace("<Vendor/>", "<Vendor></Vendor>");
-            std::fs::write(input.join("Configuration.xml"), formatted).unwrap();
-        }
-        // The unused palette declaration belongs to the native XML 2.21 envelope.
-        if case == "Defaults" && platform.starts_with("8.5.") {
-            let descriptor = input.join("DataProcessors/Cov_ImportTools/Forms/ImportDialog.xml");
-            let document =
-                ibcmd_xml::XmlReader::from_slice(&std::fs::read(&descriptor).unwrap()).unwrap();
-            let attributes = document.root().attributes().iter().filter(|attribute| {
-                !matches!(attribute.kind(), ibcmd_xml::AttributeKind::Namespace(Some(prefix)) if prefix == "pal")
-            }).cloned().collect::<Vec<_>>();
-            assert_eq!(attributes.len() + 1, document.root().attributes().len());
-            let root = ibcmd_xml::XmlElement::with_parts(
-                document.root().name().clone(),
-                attributes,
-                document.root().children().to_vec(),
-            );
-            let bytes = ibcmd_xml::XmlWriter::to_vec(
-                &document.with_root(root),
-                ibcmd_xml::LexicalPolicy::Preserve,
-            )
-            .unwrap();
-            std::fs::write(descriptor, bytes).unwrap();
-        }
-        let packed = crate::module_blob::decode_base64_mime(
-            &std::fs::read_to_string(fixture.join("variants/CovRestructureDialogBaseline.cfe.b64"))
-                .unwrap(),
-        )
-        .unwrap();
-        let archive = ibcmd_cf::archive::decode_archive_uniform(
-            std::io::Cursor::new(&packed),
-            ResourceLimits::for_input_bytes(packed.len() as u64),
-            ibcmd_core::artifact::StorageProfileId::parse("mssql-extension-8.3.27").unwrap(),
-            ibcmd_core::storage::StorageProvenance::new("generated dialog extension baseline")
-                .unwrap(),
-            ibcmd_cf::payload::PayloadEncoding::RawDeflate,
-        )
-        .unwrap();
-        let version = if platform.starts_with("8.5.") {
-            InfobaseConfigSourceVersion::V2_21
-        } else {
-            InfobaseConfigSourceVersion::V2_20
-        };
-        let base = Scratch::new("dialog-test-base");
-        let report = crate::mssql_dump::extension::export_extension_entries_to_source(
-            "mssql-extension-8.3.27",
-            archive
-                .image()
-                .entries()
-                .iter()
-                .map(|e| {
-                    (
-                        e.logical_key().as_str().to_owned(),
-                        e.packed_payload().to_vec(),
-                    )
-                })
-                .collect(),
-            &base.0,
-            false,
-            version,
-        )
-        .unwrap();
-        // A CFE manifest is validated above, whereas SQL active images retain
-        // only its content rows. Compile exactly that production representation.
-        let active = StorageImage::with_retained_byte_limit(
-            archive
-                .image()
-                .entries()
-                .iter()
-                .filter(|e| e.logical_key().as_str() != "configinfo")
-                .cloned()
-                .collect(),
-            ResourceLimits::for_input_bytes(packed.len() as u64).max_retained_bytes_usize(),
-        )
-        .unwrap();
-        assert_eq!((report.storage.failed, report.storage.opaque), (0, 0));
-        let before = std::fs::read_to_string(base.0.join("Configuration.xml")).unwrap();
-        let after = std::fs::read_to_string(input.join("Configuration.xml")).unwrap();
-        let policy = root_policy(&before, &after, false).unwrap();
-        assert_eq!(
-            policy.version,
-            Some((
-                "1.2.0.4".into(),
-                if case == "Defaults" {
-                    "1.2.0.6".into()
-                } else {
-                    "1.2.0.5".into()
-                }
-            ))
-        );
-        let diff = diff_trees_normalized(&base.0, &input).unwrap();
-        let refused = structural_refusals(&diff, true);
-        assert!(refused.is_empty(), "{platform}: {refused:?}");
-        let edit = compile_tree_edit_from_export(
-            &input,
-            &active,
-            &[],
-            &base.0,
-            keys_by_output(&report),
-            None,
-            |image, expected| {
-                verify_export(image, expected, version, None, None)?;
-                let native_check = Scratch::new("dialog-native-compare");
-                let report = crate::mssql_dump::extension::export_extension_image_to_source(
-                    image,
-                    &native_check.0,
-                    version,
-                    None,
-                )?;
-                assert_eq!((report.storage.failed, report.storage.opaque), (0, 0));
-                let files = |root: &Path| {
-                    relative_files(root)
-                        .unwrap()
-                        .into_iter()
-                        .filter(|p| p != CONFIG_DUMP_INFO)
-                        .map(|p| (p.clone(), std::fs::read(root.join(p)).unwrap()))
-                        .collect::<BTreeMap<_, _>>()
-                };
-                let want = files(&canonical);
-                let got = files(&native_check.0);
-                let differ = want
-                    .keys()
-                    .chain(got.keys())
-                    .filter(|p| want.get(*p) != got.get(*p))
-                    .collect::<BTreeSet<_>>();
-                assert!(
-                    differ.is_empty(),
-                    "{platform}/{case} native source differences: {differ:?}"
-                );
-                Ok(())
-            },
-        )
-        .unwrap()
-        .unwrap();
-        assert!(
-            edit.changed_files
-                .iter()
-                .any(|p| p.contains("/Forms/ImportDialog/Ext/Form.xml"))
-        );
-        assert!(
-            edit.compiled_objects
-                .iter()
-                .any(|p| p.starts_with("DataProcessors/"))
-        );
-    }
-    fn root_review_tree(children: &str, descriptors: &[(&str, &str, &str, &str)]) -> Scratch {
-        let root = Scratch::new("root-review");
-        std::fs::create_dir_all(&root.0).unwrap();
-        std::fs::write(root.0.join("Configuration.xml"), format!("<Configuration><Properties><Version>1.2.0.0</Version></Properties><ChildObjects>{children}</ChildObjects></Configuration>")).unwrap();
-        for (path, kind, name, uuid) in descriptors {
-            let file = root.0.join(path);
-            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-            std::fs::write(file,format!("<MetaDataObject xmlns='http://v8.1c.ru/8.3/MDClasses' version='2.20'><{kind} uuid='{uuid}'><Properties><Name>{name}</Name></Properties></{kind}></MetaDataObject>")).unwrap();
-        }
-        root
-    }
-    #[test]
-    fn root_review_rejects_unbacked_membership_and_identity_deltas() {
-        let a = (
-            "CommonModules/A.xml",
-            "CommonModule",
-            "A",
-            "aaaaaaaa-0000-4000-8000-000000000001",
-        );
-        let b = (
-            "CommonModules/B.xml",
-            "CommonModule",
-            "B",
-            "aaaaaaaa-0000-4000-8000-000000000002",
-        );
-        let old = root_review_tree("<CommonModule>A</CommonModule>", &[a]);
-        let mut accepted = Vec::new();
-        for (label, children, files) in [
-            ("root-only removal", "", vec![a]),
-            (
-                "root-only rename",
-                "<CommonModule>B</CommonModule>",
-                vec![a],
-            ),
-            (
-                "missing addition descriptor",
-                "<CommonModule>A</CommonModule><CommonModule>B</CommonModule>",
-                vec![a],
-            ),
-            (
-                "duplicate membership",
-                "<CommonModule>A</CommonModule><CommonModule>A</CommonModule>",
-                vec![a],
-            ),
-            (
-                "retained UUID replacement",
-                "<CommonModule>A</CommonModule>",
-                vec![(a.0, a.1, a.2, b.3)],
-            ),
-            (
-                "addition name mismatch",
-                "<CommonModule>A</CommonModule><CommonModule>B</CommonModule>",
-                vec![a, (b.0, b.1, "Other", b.3)],
-            ),
-            (
-                "addition aliases retained UUID",
-                "<CommonModule>A</CommonModule><CommonModule>B</CommonModule>",
-                vec![a, (b.0, b.1, b.2, a.3)],
-            ),
-        ] {
-            let next = root_review_tree(children, &files);
-            if require_nonstructural_source_transition(&old.0, &next.0).is_ok() {
-                accepted.push(label);
-            }
-        }
-        assert!(
-            accepted.is_empty(),
-            "unsafe source transitions accepted: {accepted:?}"
-        );
-    }
-    #[test]
-    fn root_review_keeps_coordinated_tableless_edits_and_requested_order() {
-        let a = (
-            "CommonModules/A.xml",
-            "CommonModule",
-            "A",
-            "aaaaaaaa-0000-4000-8000-000000000001",
-        );
-        let b = (
-            "CommonModules/B.xml",
-            "CommonModule",
-            "B",
-            "aaaaaaaa-0000-4000-8000-000000000002",
-        );
-        let old = root_review_tree("<CommonModule>A</CommonModule>", &[a]);
-        for (children, files) in [
-            ("", vec![]),
-            ("<CommonModule>B</CommonModule>", vec![(b.0, b.1, b.2, a.3)]),
-            (
-                "<CommonModule>A</CommonModule><CommonModule>B</CommonModule>",
-                vec![a, b],
-            ),
-        ] {
-            let next = root_review_tree(children, &files);
-            require_nonstructural_source_transition(&old.0, &next.0).unwrap();
-        }
-        let old = root_review_tree(
-            "<CommonModule>A</CommonModule><CommonModule>B</CommonModule>",
-            &[a, b],
-        );
-        let next = root_review_tree(
-            "<CommonModule>B</CommonModule><CommonModule>A</CommonModule>",
-            &[a, b],
-        );
-        require_nonstructural_source_transition(&old.0, &next.0).unwrap();
-    }
-    #[test]
-    fn root_review_keeps_http_and_nested_subsystems_tableless() {
-        let old = root_review_tree("", &[]);
-        let next = root_review_tree(
-            "<HTTPService>H</HTTPService><Subsystem>S</Subsystem>",
-            &[
-                (
-                    "HTTPServices/H.xml",
-                    "HTTPService",
-                    "H",
-                    "aaaaaaaa-0000-4000-8000-000000000001",
-                ),
-                (
-                    "Subsystems/S.xml",
-                    "Subsystem",
-                    "S",
-                    "aaaaaaaa-0000-4000-8000-000000000002",
-                ),
-                (
-                    "Subsystems/S/Subsystems/Child.xml",
-                    "Subsystem",
-                    "Child",
-                    "aaaaaaaa-0000-4000-8000-000000000003",
-                ),
-            ],
-        );
-        let asset = next
-            .0
-            .join("Subsystems/S/Subsystems/Child/Ext/CommandInterface.xml");
-        std::fs::create_dir_all(asset.parent().unwrap()).unwrap();
-        std::fs::write(asset, b"<CommandInterface/>").unwrap();
-        require_nonstructural_source_transition(&old.0, &next.0).unwrap();
-        std::fs::create_dir_all(next.0.join("Subsystems/S/Other")).unwrap();
-        std::fs::write(next.0.join("Subsystems/S/Other/Unknown.xml"), b"unknown").unwrap();
-        assert!(require_nonstructural_source_transition(&old.0, &next.0).is_err());
-    }
-    #[test]
-    fn root_review_selected_imports_require_selected_counterparts() {
-        let a = (
-            "CommonModules/A.xml",
-            "CommonModule",
-            "A",
-            "aaaaaaaa-0000-4000-8000-000000000001",
-        );
-        let b = (
-            "CommonModules/B.xml",
-            "CommonModule",
-            "B",
-            "aaaaaaaa-0000-4000-8000-000000000002",
-        );
-        let old = root_review_tree("<CommonModule>A</CommonModule>", &[a]);
-        let next = root_review_tree(
-            "<CommonModule>A</CommonModule><CommonModule>B</CommonModule>",
-            &[a, b],
-        );
-        for (prefixes, valid) in [
-            (vec![], true),
-            (vec!["Configuration.xml".to_owned()], false),
-            (vec!["CommonModules/B".to_owned()], false),
-            (
-                vec!["Configuration.xml".to_owned(), "CommonModules/B".to_owned()],
-                true,
-            ),
-        ] {
-            let mut diff = diff_trees_normalized(&old.0, &next.0).unwrap();
-            if !prefixes.is_empty() {
-                for files in [&mut diff.changed, &mut diff.added, &mut diff.removed] {
-                    files.retain(|p| under_prefixes(p, &prefixes));
-                }
-            }
-            assert_eq!(
-                compilation_root_edit(&old.0, &next.0, &diff, &prefixes).is_ok(),
-                valid,
-                "{prefixes:?}"
-            );
-        }
-        let next = root_review_tree("<CommonModule>B</CommonModule>", &[a]);
-        for (root, text) in [(&old.0, "before"), (&next.0, "after")] {
-            let file = root.join("CommonModules/A/Ext/Module.bsl");
-            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-            std::fs::write(file, text).unwrap();
-        }
-        let prefixes = vec!["CommonModules/A/Ext/Module.bsl".to_owned()];
-        let mut diff = diff_trees_normalized(&old.0, &next.0).unwrap();
-        for files in [&mut diff.changed, &mut diff.added, &mut diff.removed] {
-            files.retain(|p| under_prefixes(p, &prefixes));
-        }
-        compilation_root_edit(&old.0, &next.0, &diff, &prefixes).unwrap();
-    }
-
-    #[test]
-    fn narrow_form_prefix_pulls_in_owner_descriptor_without_sibling_forms() {
-        let root = Scratch::new("nested-form-prefix");
-        let owner_path = "InformationRegisters/SampleReg.xml";
-        std::fs::create_dir_all(
-            root.0
-                .join("InformationRegisters/SampleReg/Forms/RecordForm"),
-        )
-        .unwrap();
-        std::fs::write(root.0.join(owner_path), "<MetaDataObject/>").unwrap();
-        let full = TreeDiff {
-            changed: vec![
-                owner_path.to_owned(),
-                "InformationRegisters/SampleReg/Forms/OtherForm/Ext/Form.xml".to_owned(),
-            ],
-            added: vec![
-                "InformationRegisters/SampleReg/Forms/RecordForm.xml".to_owned(),
-                "InformationRegisters/SampleReg/Forms/RecordForm/Ext/Form.xml".to_owned(),
-                "InformationRegisters/SampleReg/Forms/RecordForm/Ext/Form/Module.bsl".to_owned(),
-            ],
-            removed: Vec::new(),
-        };
-        let (selected, effective_prefixes) = select_diff_for_prefixes(
-            full,
-            &["InformationRegisters/SampleReg/Forms/RecordForm".to_owned()],
-            &root.0,
-        );
-        assert_eq!(selected.changed, vec![owner_path.to_owned()]);
-        assert_eq!(selected.added.len(), 3);
-        assert!(under_prefixes(owner_path, &effective_prefixes));
-        assert!(!under_prefixes(
-            "InformationRegisters/SampleReg/Forms/OtherForm/Ext/Form.xml",
-            &effective_prefixes
-        ));
     }
 }

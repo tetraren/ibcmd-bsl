@@ -5,10 +5,6 @@
 //! or any other subprocess.
 
 mod edt;
-pub(crate) use edt::{
-    PreparedBaseReferenceImport, PreparedEdtImport, prepare_edt_base_reference_stage,
-    prepare_edt_import_stage_with_base, prepare_edt_main_import_stage,
-};
 
 use std::{
     error::Error,
@@ -22,8 +18,8 @@ use anyhow::{Context, Result, bail};
 use ibcmd_cf::{
     archive::{CfArchive, decode_archive_uniform},
     bootstrap::{
-        BootstrapCfProfile, assemble_bootstrap_artifact, publish_bootstrap_patch_new,
-        validate_bootstrap_artifact, write_bootstrap_artifact,
+        BootstrapCfProfile, assemble_bootstrap_artifact, publish_bootstrap_artifact_new,
+        publish_bootstrap_patch_new, validate_bootstrap_artifact, write_bootstrap_artifact,
     },
     export::StorageExportDisposition,
     payload::PayloadEncoding,
@@ -42,7 +38,7 @@ use ibcmd_core::{
         v2_21_to_v2_20::V2_21ToV2_20,
     },
     profile::{EffectiveProfile, ProfileRegistry},
-    storage::{StorageImage, StorageProvenance},
+    storage::{StorageImage, StoragePatch, StorageProvenance},
     validate::validate_configuration,
 };
 use ibcmd_v8::format::Revision;
@@ -51,8 +47,7 @@ use ibcmd_xml::{
     XmlReader, bundled_metadata_registry,
     metadata::decode_configuration_envelope,
     source_tree::{
-        ReaderLimits, SourceEntry, SourceKind, SourcePath, SourceTree, SourceTreeReader,
-        publish_new, read_source_tree,
+        SourceEntry, SourceKind, SourcePath, SourceTree, publish_new, read_source_tree,
     },
 };
 use serde::Serialize;
@@ -62,6 +57,7 @@ use crate::{
         CfCompression, CfRevision, ConversionFormat, ConversionLossPolicy, ConvertArgs,
         InfobaseConfigSourceVersion,
     },
+    compiler::bootstrap::compile_bootstrap_source_tree,
     mssql_dump::export_storage_image_to_source,
     profile_registry::{BUNDLED_PROFILES, ProfileRegistryLimits, load_profile_registry},
 };
@@ -316,7 +312,7 @@ pub fn convert(args: &ConvertArgs) -> std::result::Result<ConversionReport, Conv
             convert_xml_to_xml(args, &profiles, source_profile, target_profile, report)
         }
         (ConversionFormat::Xml, ConversionFormat::Cf) => {
-            convert_xml_to_cf(args, source_profile, target_profile, report)
+            convert_xml_to_cf(args, &profiles, source_profile, target_profile, report)
         }
         (ConversionFormat::Cf, ConversionFormat::Xml) => {
             convert_cf_to_xml(args, &profiles, source_profile, target_profile, report)
@@ -413,10 +409,17 @@ fn require_profile_coordinate(
             profile.xml_dialect.is_some()
                 && profile.platform_build.is_none()
                 && profile.storage_profile.is_none()
+                && profile
+                    .constants
+                    .get("edt.project-format")
+                    .is_some_and(|entry| entry.value == "mdo")
+                && profile.constants.contains_key("edt.tool-version")
         }
     };
-    if !valid {
-        return Err(failure(
+    if valid {
+        Ok(())
+    } else {
+        Err(failure(
             report,
             PHASE_DECODE,
             "conversion.profile-format-mismatch",
@@ -426,31 +429,8 @@ fn require_profile_coordinate(
                 format.as_str()
             ),
             None,
-        ));
+        ))
     }
-    if format == ConversionFormat::Edt {
-        // Covers external `--profile-dir` profiles too: an evidence-free or
-        // badly declared EDT axis must be refused before any input is read.
-        edt::require_edt_profile_evidence(profile).map_err(|error| {
-            failure(
-                report,
-                PHASE_DECODE,
-                "conversion.edt-profile-evidence-missing",
-                error.to_string(),
-                None,
-            )
-        })?;
-        edt::require_edt_profile_axes(profile).map_err(|diagnostic| {
-            failure(
-                report,
-                PHASE_DECODE,
-                format!("conversion.{}", diagnostic.code),
-                diagnostic.message,
-                None,
-            )
-        })?;
-    }
-    Ok(())
 }
 
 enum DecodedXmlEntry {
@@ -578,85 +558,6 @@ fn validate_decoded_xml(
     Ok(())
 }
 
-/// The XML source tree's reader limits: the portable defaults unless the
-/// `convert` invocation raises the retained-byte or per-asset bound through its
-/// explicit flag or environment variable. Both spellings are validated against
-/// the absolute inventory ceilings, so a raised bound can never widen the
-/// reader past what the tree format itself admits.
-fn source_reader_limits(args: &ConvertArgs) -> std::result::Result<ReaderLimits, String> {
-    fn env_bytes(name: &str) -> std::result::Result<Option<usize>, String> {
-        match std::env::var(name) {
-            Ok(value) => value
-                .trim()
-                .parse::<usize>()
-                .map(Some)
-                .map_err(|_| format!("{name} is not a byte count: `{value}`")),
-            Err(std::env::VarError::NotPresent) => Ok(None),
-            Err(error) => Err(format!("{name} is unreadable: {error}")),
-        }
-    }
-    let max_source = match args.max_source_bytes {
-        Some(bytes) => Some(bytes),
-        None => env_bytes("IBCMD_MAX_SOURCE_BYTES")?,
-    };
-    let max_asset = match args.max_asset_bytes {
-        Some(bytes) => Some(bytes),
-        None => env_bytes("IBCMD_MAX_ASSET_BYTES")?,
-    };
-    let mut limits = ReaderLimits::default();
-    if let Some(bytes) = max_source {
-        limits.total_bytes = bytes;
-    }
-    if let Some(bytes) = max_asset {
-        limits.asset_bytes = bytes;
-    }
-    limits
-        .validate()
-        .map_err(|error| format!("invalid source limits: {error}"))?;
-    Ok(limits)
-}
-
-/// The aggregate budgets the CF assembly and its own validation run under.
-/// The portable defaults (512 MiB) refuse a real configuration whose unpacked
-/// bodies exceed them, so an explicit `--max-cf-payload-bytes` (or
-/// `IBCMD_MAX_CF_PAYLOAD_BYTES`) raises the three aggregate byte budgets. The
-/// shape defences -- depth, entry count, per-payload compression ratio -- keep
-/// their fixed defaults, and the bound is capped: this budget is resident
-/// memory, not a format fact.
-fn cf_resource_limits(args: &ConvertArgs) -> std::result::Result<ResourceLimits, String> {
-    const MAX_CF_PAYLOAD_BYTES: u64 = 32 * 1_073_741_824;
-    let requested = match args.max_cf_payload_bytes {
-        Some(bytes) => Some(bytes),
-        None => match std::env::var("IBCMD_MAX_CF_PAYLOAD_BYTES") {
-            Ok(value) => Some(value.trim().parse::<u64>().map_err(|_| {
-                format!("IBCMD_MAX_CF_PAYLOAD_BYTES is not a byte count: `{value}`")
-            })?),
-            Err(std::env::VarError::NotPresent) => None,
-            Err(error) => {
-                return Err(format!("IBCMD_MAX_CF_PAYLOAD_BYTES is unreadable: {error}"));
-            }
-        },
-    };
-    let Some(bytes) = requested else {
-        return Ok(ResourceLimits::default());
-    };
-    if bytes == 0 || bytes > MAX_CF_PAYLOAD_BYTES {
-        return Err(format!(
-            "invalid CF payload budget {bytes}: expected a nonzero byte count up to {MAX_CF_PAYLOAD_BYTES}"
-        ));
-    }
-    let retained = bytes.saturating_mul(2);
-    ResourceLimits::new(
-        ResourceLimits::default().max_depth(),
-        ResourceLimits::default().max_entries(),
-        bytes,
-        bytes,
-        ResourceLimits::default().max_compression_ratio(),
-    )
-    .and_then(|limits| limits.with_max_retained_bytes(retained))
-    .map_err(|error| format!("invalid CF payload budget: {error}"))
-}
-
 fn convert_xml_to_xml(
     args: &ConvertArgs,
     profiles: &ProfileRegistry,
@@ -664,26 +565,15 @@ fn convert_xml_to_xml(
     target_profile: &EffectiveProfile,
     mut report: ConversionReport,
 ) -> std::result::Result<ConversionReport, ConversionError> {
-    let limits = source_reader_limits(args).map_err(|message| {
+    let tree = read_source_tree(&args.input).map_err(|error| {
         failure(
             &mut report,
             PHASE_DECODE,
             "conversion.xml-decode-failed",
-            message,
+            format!("failed to read XML source tree: {error}"),
             Some(display_path(&args.input)),
         )
     })?;
-    let tree = SourceTreeReader::new(limits)
-        .and_then(|reader| reader.read(&args.input))
-        .map_err(|error| {
-            failure(
-                &mut report,
-                PHASE_DECODE,
-                "conversion.xml-decode-failed",
-                format!("failed to read XML source tree: {error}"),
-                Some(display_path(&args.input)),
-            )
-        })?;
     let dialects = DialectRegistry::from_profiles(profiles).map_err(|error| {
         failure(
             &mut report,
@@ -923,21 +813,36 @@ fn convert_xml_to_xml(
 
 fn convert_xml_to_cf(
     args: &ConvertArgs,
+    profiles: &ProfileRegistry,
     source_profile: &EffectiveProfile,
     target_profile: &EffectiveProfile,
     mut report: ConversionReport,
 ) -> std::result::Result<ConversionReport, ConversionError> {
-    let limits = source_reader_limits(args).map_err(|message| {
-        failure(
-            &mut report,
-            PHASE_DECODE,
-            "conversion.xml-decode-failed",
-            message,
-            Some(display_path(&args.input)),
+    // The base-free compiler reads its own payloads and refuses any row it
+    // cannot compile. Inspect the source in place instead of retaining every
+    // XML, BSL and binary body a second time. The typed reader keeps its
+    // smaller default limits for the canonical/bootstrap route.
+    let base_free = uses_base_free_compiler(target_profile);
+    let native_v85_import = base_free
+        && legacy_xml_selector(source_profile) == Some(InfobaseConfigSourceVersion::V2_20)
+        && target_profile
+            .constants
+            .get(crate::platform::CONSTANT_FORM_LAYOUT)
+            .is_some_and(|layout| layout.value == "8.5.1");
+    use crate::mssql::parent_configuration_spool::DeferredVendorParents;
+    let deferred = if base_free {
+        DeferredVendorParents::discover(&args.input).map_err(|error| {
+            failure(&mut report, PHASE_DECODE, "conversion.vendor-parent-inventory-failed",
+                    format!("{error:#}"), Some(display_path(&args.input)))
+        })?
+    } else {
+        DeferredVendorParents::default()
+    };
+    let parent_ids = deferred.ids();
+    let (source_inventory, tree) = if base_free {
+        let inventory = crate::mssql::base_free_cf::scan_file_backed_xml_source(
+            &args.input, &deferred,
         )
-    })?;
-    let tree = SourceTreeReader::new(limits)
-        .and_then(|reader| reader.read(&args.input))
         .map_err(|error| {
             failure(
                 &mut report,
@@ -947,71 +852,177 @@ fn convert_xml_to_cf(
                 Some(display_path(&args.input)),
             )
         })?;
+        (Some(inventory), None)
+    } else {
+        let tree = read_source_tree(&args.input).map_err(|error| {
+            failure(
+                &mut report,
+                PHASE_DECODE,
+                "conversion.xml-decode-failed",
+                error.to_string(),
+                Some(display_path(&args.input)),
+            )
+        })?;
+        (None, Some(tree))
+    };
+    if let Some(tree) = &tree {
+        let dialects = DialectRegistry::from_profiles(profiles).map_err(|error| {
+            failure(
+                &mut report,
+                PHASE_DECODE,
+                "conversion.xml-dialect-registry-failed",
+                error.to_string(),
+                None,
+            )
+        })?;
+        let codecs = bundled_metadata_registry();
+        let decoded = decode_xml_tree(tree, source_profile, &dialects, &codecs).map_err(
+            |(path, message)| {
+                failure(
+                    &mut report,
+                    PHASE_DECODE,
+                    "conversion.xml-decode-failed",
+                    message,
+                    Some(path),
+                )
+            },
+        )?;
+        report.mark(PHASE_DECODE, ConversionPhaseStatus::Completed);
+        validate_decoded_xml(&decoded, false).map_err(|(path, message)| {
+            failure(
+                &mut report,
+                PHASE_VALIDATE,
+                "conversion.xml-validation-failed",
+                message,
+                path,
+            )
+        })?;
+    }
     report.mark(PHASE_DECODE, ConversionPhaseStatus::Completed);
     report.mark(PHASE_VALIDATE, ConversionPhaseStatus::Completed);
     report.plan = Some(direct_plan(
         source_profile,
         target_profile,
-        "adapter:xml-to-cf-base-free",
+        if native_v85_import {
+            "adapter:xml-2.20-to-cf-native-8.5.1"
+        } else if base_free {
+            "adapter:xml-to-cf-base-free"
+        } else {
+            "adapter:xml-to-cf"
+        },
     ));
     report.mark(PHASE_PLAN, ConversionPhaseStatus::Completed);
     report.mark(PHASE_MIGRATE, ConversionPhaseStatus::Completed);
 
-    let selector = legacy_xml_selector(source_profile).ok_or_else(|| {
-        failure(
-            &mut report,
-            PHASE_PREFLIGHT,
-            "conversion.xml-source-adapter-missing",
-            format!(
-                "the base-free compiler has no reader for profile `{}`",
-                source_profile.id
-            ),
-            None,
-        )
-    })?;
-    let storage_profile = target_profile
-        .storage_profile
+    let dialect = source_profile
+        .xml_dialect
         .as_ref()
-        .expect("CF endpoint was validated")
+        .expect("XML endpoint was validated")
         .value
         .clone();
-    let (patch, _) =
-        crate::mssql::base_free_cf::base_free_patch(&args.input, selector).map_err(|error| {
+    let (patch, source_entries, revision, storage_profile, limits) = if base_free {
+        // A platform profile without the bootstrap compiler's layouts (8.5)
+        // is written by the base-free stage an empty infobase is loaded from,
+        // as `cf bootstrap --base-free` does: every row of the tree, compiled
+        // without a base. Always Format15, as there (`cf bootstrap
+        // --base-free`, `docs/evidence/cf-config-save.md`).
+        let selector = legacy_xml_selector(source_profile).ok_or_else(|| {
             failure(
                 &mut report,
                 PHASE_PREFLIGHT,
-                "conversion.cf-base-free-compile-failed",
-                format!("{error:#}"),
+                "conversion.xml-source-adapter-missing",
+                format!(
+                    "the base-free compiler has no reader for profile `{}`",
+                    source_profile.id
+                ),
                 None,
             )
         })?;
-    let source_entries = tree.entries().len();
-    let revision = if target_profile
-        .constants
-        .contains_key("bootstrap.root.layout")
-    {
-        cli_revision(args.target_revision)
+        let storage_profile = target_profile
+            .storage_profile
+            .as_ref()
+            .expect("CF endpoint was validated")
+            .value
+            .clone();
+        let native_plan = native_v85_import
+            .then(|| -> Result<_> {
+                let build = target_profile.platform_build.as_ref().context("missing target build")?;
+                let platform = crate::platform::parse(&build.value.to_string())?;
+                crate::format_resolver::FormatResolver::build_native_v85_import(&args.input, platform)
+            })
+            .transpose()
+            .map_err(|error| {
+                failure(
+                    &mut report,
+                    PHASE_PREFLIGHT,
+                    "conversion.cf-native-import-profile-failed",
+                    format!("{error:#}"),
+                    Some(display_path(&args.input)),
+                )
+            })?;
+        let (patch, retained) = crate::mssql::base_free_cf::base_free_patch_with_deferred_parents(
+            &args.input, selector, native_plan.as_ref(), &parent_ids,
+        ).map_err(|error| {
+                failure(
+                    &mut report,
+                    PHASE_PREFLIGHT,
+                    "conversion.cf-base-free-compile-failed",
+                    format!("{error:#}"),
+                    None,
+                )
+            })?;
+        let source_entries = source_inventory.expect("base-free disk inventory").0.files;
+        (
+            patch,
+            source_entries,
+            Revision::Format15,
+            storage_profile,
+            ResourceLimits::for_input_bytes(u64::try_from(retained).unwrap_or(u64::MAX)),
+        )
     } else {
-        Revision::Format15
+        let tree = tree.as_ref().expect("typed bootstrap source tree");
+        let compilation =
+            compile_bootstrap_source_tree(tree, dialect, target_profile).map_err(|error| {
+                failure(
+                    &mut report,
+                    PHASE_PREFLIGHT,
+                    "conversion.cf-bootstrap-compile-failed",
+                    error.to_string(),
+                    None,
+                )
+            })?;
+        let source_entries = compilation.source_files();
+        let storage_profile = compilation.storage_profile().clone();
+        (
+            compilation.into_patch(),
+            source_entries,
+            cli_revision(args.target_revision),
+            storage_profile,
+            ResourceLimits::default(),
+        )
     };
-    let target_entries = patch.len();
+    let target_entries = patch.len() + parent_ids.len();
     let mut cf_profile =
         BootstrapCfProfile::new(revision, args.target_storage_version, storage_profile)
             .with_reserved(args.target_reserved);
     if let Some(page_size) = args.target_page_size {
         cf_profile = cf_profile.with_page_size(page_size);
     }
-    let cf_limits = cf_resource_limits(args).map_err(|message| {
-        failure(
-            &mut report,
-            PHASE_PREFLIGHT,
-            "conversion.cf-preflight-failed",
-            message,
-            None,
-        )
-    })?;
-    let artifact = assemble_bootstrap_artifact(patch.clone(), cf_profile.clone(), cf_limits)
-        .map_err(|error| {
+    if base_free {
+        if !deferred.is_empty() {
+            return encode_base_free_with_file_parents(
+                args, report, patch, cf_profile, limits, source_entries, target_entries, &deferred,
+                source_inventory.expect("base-free disk inventory").1,
+            );
+        }
+        return encode_base_free_xml_to_cf(
+            args, report, patch, cf_profile, limits, source_entries, target_entries,
+        );
+    }
+
+    let artifact =
+        assemble_bootstrap_artifact(patch.clone(), cf_profile.clone(), limits)
+            .map_err(|error| {
             failure(
                 &mut report,
                 PHASE_PREFLIGHT,
@@ -1030,16 +1041,17 @@ fn convert_xml_to_cf(
             None,
         )
     })?;
-    let validation = validate_bootstrap_artifact(Cursor::new(&bytes), &artifact, cf_limits)
-        .map_err(|error| {
-            failure(
-                &mut report,
-                PHASE_PREFLIGHT,
-                "conversion.cf-preflight-validation-failed",
-                error.to_string(),
-                None,
-            )
-        })?;
+    let validation =
+        validate_bootstrap_artifact(Cursor::new(&bytes), &artifact, limits)
+            .map_err(|error| {
+                failure(
+                    &mut report,
+                    PHASE_PREFLIGHT,
+                    "conversion.cf-preflight-validation-failed",
+                    error.to_string(),
+                    None,
+                )
+            })?;
     if write.entries_written != validation.entries_validated {
         return Err(failure(
             &mut report,
@@ -1070,16 +1082,17 @@ fn convert_xml_to_cf(
     if args.dry_run {
         report.mark(PHASE_ENCODE, ConversionPhaseStatus::SkippedDryRun);
     } else {
-        let publication = publish_bootstrap_patch_new(patch, cf_profile, &args.output, cf_limits)
-            .map_err(|error| {
-            failure(
-                &mut report,
-                PHASE_ENCODE,
-                "conversion.cf-publication-failed",
-                error.to_string(),
-                Some(display_path(&args.output)),
-            )
-        })?;
+        let publication =
+            publish_bootstrap_patch_new(patch, cf_profile, &args.output, limits)
+                .map_err(|error| {
+                    failure(
+                        &mut report,
+                        PHASE_ENCODE,
+                        "conversion.cf-publication-failed",
+                        error.to_string(),
+                        Some(display_path(&args.output)),
+                    )
+                })?;
         report.publication = Some(ConversionPublicationReport {
             artifact: "cf",
             entries: publication.validation.entries_validated,
@@ -1089,6 +1102,151 @@ fn convert_xml_to_cf(
         report.output_published = true;
         report.mark(PHASE_ENCODE, ConversionPhaseStatus::Completed);
     }
+    report.ok = true;
+    Ok(report)
+}
+
+fn encode_base_free_with_file_parents(
+    args: &ConvertArgs,
+    mut report: ConversionReport,
+    patch: StoragePatch,
+    profile: BootstrapCfProfile,
+    limits: ResourceLimits,
+    source_entries: usize,
+    target_entries: usize,
+    parents: &crate::mssql::parent_configuration_spool::DeferredVendorParents,
+    ordinary_source_bytes: u64,
+) -> std::result::Result<ConversionReport, ConversionError> {
+    ensure_destination_absent(&args.output).map_err(|message| {
+        failure(&mut report, PHASE_PREFLIGHT, "conversion.destination-exists", message,
+                Some(display_path(&args.output)))
+    })?;
+    let temporary = if args.dry_run {
+        Some(TemporaryDirectory::new("cf-parent-preflight").map_err(|error| {
+            failure(&mut report, PHASE_PREFLIGHT, "conversion.cf-preflight-io-failed",
+                    error.to_string(), None)
+        })?)
+    } else {
+        None
+    };
+    let dry_path = temporary.as_ref().map(|dir| dir.path().join("artifact.cf"));
+    let target = dry_path.as_deref().unwrap_or(args.output.as_path());
+    let mut spools = parents.spool_at(target).map_err(|error| {
+        failure(&mut report, PHASE_PREFLIGHT, "conversion.vendor-parent-spool-failed",
+                format!("{error:#}"), None)
+    })?;
+    let phase = if args.dry_run { PHASE_PREFLIGHT } else { PHASE_ENCODE };
+    let artifact = ibcmd_cf::bootstrap::publish_bootstrap_with_file_parents_from_compiled_xml_new(
+        patch, profile, target, limits, ordinary_source_bytes, spools.take_rows(),
+    ).map_err(|error| {
+        failure(&mut report, phase, "conversion.cf-parent-publication-failed",
+                error.to_string(), None)
+    })?;
+    report.preflight = Some(ConversionPreflightReport {
+        source_entries,
+        target_entries,
+        target_bytes: artifact.published_bytes,
+        opaque_entries: 0,
+        structural_entries: 0,
+    });
+    report.mark(PHASE_PREFLIGHT, ConversionPhaseStatus::Completed);
+    if args.dry_run {
+        report.mark(PHASE_ENCODE, ConversionPhaseStatus::SkippedDryRun);
+    } else {
+        report.publication = Some(ConversionPublicationReport {
+            artifact: "cf",
+            entries: artifact.validation.entries_validated,
+            bytes: artifact.published_bytes,
+            cf_revision: Some(revision_name(Revision::Format15)),
+        });
+        report.output_published = true;
+        report.mark(PHASE_ENCODE, ConversionPhaseStatus::Completed);
+    }
+    report.ok = true;
+    Ok(report)
+}
+
+// The disk-based source adapter must not allocate a complete second CF
+// in memory just to preflight or to fill in the conversion report. A real
+// write is reopened before atomic publication; dry run uses a private spool.
+fn encode_base_free_xml_to_cf(
+    args: &ConvertArgs,
+    mut report: ConversionReport,
+    patch: StoragePatch,
+    profile: BootstrapCfProfile,
+    limits: ResourceLimits,
+    source_entries: usize,
+    target_entries: usize,
+) -> std::result::Result<ConversionReport, ConversionError> {
+    let artifact = assemble_bootstrap_artifact(patch, profile, limits).map_err(|error| {
+        failure(
+            &mut report, PHASE_PREFLIGHT, "conversion.cf-preflight-failed",
+            error.to_string(), None,
+        )
+    })?;
+    ensure_destination_absent(&args.output).map_err(|message| {
+        failure(
+            &mut report, PHASE_PREFLIGHT, "conversion.destination-exists",
+            message, Some(display_path(&args.output)),
+        )
+    })?;
+
+    let (bytes, validated) = if args.dry_run {
+        let io_failure = |report: &mut ConversionReport, error: std::io::Error| {
+            failure(report, PHASE_PREFLIGHT, "conversion.cf-preflight-io-failed", error.to_string(), None)
+        };
+        let spool = TemporaryDirectory::new("cf-preflight").map_err(|error| io_failure(&mut report, error))?;
+        let path = spool.path().join("artifact.cf");
+        let mut file = File::create_new(&path).map_err(|error| io_failure(&mut report, error))?;
+        let write = write_bootstrap_artifact(&mut file, &artifact).map_err(|error| {
+            failure(
+                &mut report, PHASE_PREFLIGHT, "conversion.cf-preflight-write-failed",
+                error.to_string(), None,
+            )
+        })?;
+        drop(file);
+        let reopened = File::open(&path).map_err(|error| io_failure(&mut report, error))?;
+        let validation = validate_bootstrap_artifact(reopened, &artifact, limits).map_err(|error| {
+            failure(
+                &mut report, PHASE_PREFLIGHT, "conversion.cf-preflight-validation-failed",
+                error.to_string(), None,
+            )
+        })?;
+        if write.entries_written != validation.entries_validated {
+            return Err(failure(
+                &mut report, PHASE_PREFLIGHT, "conversion.cf-preflight-count-mismatch",
+                "CF preflight write and validation entry counts differ".to_owned(), None,
+            ));
+        }
+        report.mark(PHASE_ENCODE, ConversionPhaseStatus::SkippedDryRun);
+        (write.bytes_written, validation.entries_validated)
+    } else {
+        report.mark(PHASE_PREFLIGHT, ConversionPhaseStatus::Completed);
+        let publication = publish_bootstrap_artifact_new(&artifact, &args.output, limits).map_err(|error| {
+            failure(
+                &mut report, PHASE_ENCODE, "conversion.cf-publication-failed",
+                error.to_string(), Some(display_path(&args.output)),
+            )
+        })?;
+        report.output_published = true;
+        report.mark(PHASE_ENCODE, ConversionPhaseStatus::Completed);
+        report.publication = Some(ConversionPublicationReport {
+            artifact: "cf",
+            entries: publication.validation.entries_validated,
+            bytes: publication.published_bytes,
+            cf_revision: Some(revision_name(Revision::Format15)),
+        });
+        (publication.published_bytes, publication.validation.entries_validated)
+    };
+    debug_assert_eq!(validated, target_entries);
+    report.preflight = Some(ConversionPreflightReport {
+        source_entries,
+        target_entries,
+        target_bytes: bytes,
+        opaque_entries: 0,
+        structural_entries: 0,
+    });
+    report.mark(PHASE_PREFLIGHT, ConversionPhaseStatus::Completed);
     report.ok = true;
     Ok(report)
 }
@@ -1515,11 +1673,19 @@ fn metadata_family(document: &XmlDocument) -> std::result::Result<FamilyId, Stri
     FamilyId::parse(family.name().local()).map_err(|error| error.to_string())
 }
 
+/// Whether XML for `target` is compiled by the base-free stage: the bootstrap
+/// compiler needs its layout constants (`profiles/platform/8.3.27.1989.json`),
+/// which no 8.5 profile carries; the base-free stage wrote the rows
+/// 8.5.1.1150 loaded (`openspec/changes/complete-native-source-load-parity/
+/// evidence/empty-database-load-20260928.md`).
+fn uses_base_free_compiler(target: &EffectiveProfile) -> bool {
+    !target.constants.contains_key("bootstrap.root.layout")
+}
+
 fn legacy_xml_selector(profile: &EffectiveProfile) -> Option<InfobaseConfigSourceVersion> {
     match profile.xml_dialect.as_ref()?.value.to_string().as_str() {
         "2.20" => Some(InfobaseConfigSourceVersion::V2_20),
         "2.21" => Some(InfobaseConfigSourceVersion::V2_21),
-        "2.22" => Some(InfobaseConfigSourceVersion::V2_22),
         _ => None,
     }
 }
@@ -1667,12 +1833,12 @@ fn display_path(path: &Path) -> String {
     path.display().to_string()
 }
 
-pub(crate) struct TemporaryDirectory {
+struct TemporaryDirectory {
     path: PathBuf,
 }
 
 impl TemporaryDirectory {
-    pub(crate) fn new(label: &str) -> std::io::Result<Self> {
+    fn new(label: &str) -> std::io::Result<Self> {
         let root = std::env::temp_dir();
         for attempt in 0_u32..1_024 {
             let path = root.join(format!(
@@ -1691,7 +1857,7 @@ impl TemporaryDirectory {
         ))
     }
 
-    pub(crate) fn path(&self) -> &Path {
+    fn path(&self) -> &Path {
         &self.path
     }
 }

@@ -60,11 +60,7 @@ impl TempDirectory {
 
 impl Drop for TempDirectory {
     fn drop(&mut self) {
-        if std::env::var_os("IBCMD_TEST_KEEP_FIXTURES").as_deref()
-            != Some(std::ffi::OsStr::new("1"))
-        {
-            let _ = fs::remove_dir_all(&self.0);
-        }
+        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
@@ -244,7 +240,7 @@ fn xml_cf_xml_and_same_profile_cf_repack_cover_both_revisions_offline() {
         assert_eq!(relative_files(&restored), restored_files);
         assert_eq!(
             fs::read(restored.join("CommonModules/Portable/Ext/Module.bsl")).unwrap(),
-            b"\xef\xbb\xbfProcedure Smoke() Export\r\nEndProcedure\r\n"
+            fs::read(source.join("CommonModules/Portable/Ext/Module.bsl")).unwrap()
         );
     }
 }

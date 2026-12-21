@@ -14,21 +14,26 @@ use ibcmd_rs::restructure::caches::slots::{
 const OWN_UUID: &str = "11111111-1111-4111-8111-111111111111";
 
 struct Compiled {
-    /// This fixture's own XML inputs, removed with it.
-    _root: crate::common::Scratch,
+    root: PathBuf,
     row: Brace,
     bytes: Vec<u8>,
     source: Vec<(PathBuf, Arc<Vec<u8>>)>,
+}
+impl Drop for Compiled {
+    fn drop(&mut self) {
+        // This exclusively created directory contains only this fixture's own XML inputs.
+        fs::remove_dir_all(&self.root).unwrap();
+    }
 }
 
 // Independently authored source XML. No native/GPL fixture bytes or descriptor template.
 // Required scalar spellings come from the existing compiler property tables.
 fn compiled(kind: &str, mode: &str, dialect: &str) -> Compiled {
-    let root = crate::common::Scratch::adopt(std::env::temp_dir().join(format!(
+    let root = std::env::temp_dir().join(format!(
         "ibcmd-slot-inspection-{}-{}",
         std::process::id(),
         uuid::Uuid::new_v4()
-    )));
+    ));
     fs::create_dir(&root).unwrap();
     let envelope = |body: &str| {
         format!(
@@ -38,83 +43,74 @@ fn compiled(kind: &str, mode: &str, dialect: &str) -> Compiled {
     let configuration = envelope(&format!(
         r#"<Configuration uuid="22222222-2222-4222-8222-222222222222"><Properties><Name>TestConfiguration</Name><CompatibilityMode>{mode}</CompatibilityMode></Properties><ChildObjects/></Configuration>"#
     ));
-    let mut properties = vec![
-        ("UseStandardCommands", "false"),
-        ("IncludeHelpInContents", "false"),
-    ];
-    let input = format!("<xr:Field>{kind}.Sample.StandardAttribute.Ref</xr:Field>");
+    let mut properties = BTreeMap::new();
+    for name in [
+        "FoldersOnTop",
+        "CheckUnique",
+        "Autonumbering",
+        "UseStandardCommands",
+        "IncludeHelpInContents",
+        "Hierarchical",
+        "LimitLevelCount",
+        "QuickChoice",
+        "UpdateDataHistoryImmediatelyAfterWrite",
+        "ExecuteAfterWriteDataHistoryVersionProcessing",
+        "PostInPrivilegedMode",
+        "UnpostInPrivilegedMode",
+        "DistributedInfoBase",
+        "IncludeConfigurationExtensions",
+    ] {
+        properties.insert(name, "false".to_owned());
+    }
+    for name in [
+        "LevelCount",
+        "CodeLength",
+        "DescriptionLength",
+        "NumberLength",
+    ] {
+        properties.insert(name, "0".to_owned());
+    }
+    for (name, value) in [
+        ("EditType", "InList"),
+        ("CodeSeries", "WholeCatalog"),
+        ("CodeType", "String"),
+        ("DefaultPresentation", "AsDescription"),
+        ("HierarchyType", "HierarchyFoldersAndItems"),
+        ("SubordinationUse", "ToItems"),
+        ("ChoiceMode", "FromForm"),
+        ("DataLockControlMode", "Managed"),
+        ("FullTextSearch", "DontUse"),
+        ("CodeAllowedLength", "Variable"),
+        ("CreateOnInput", "DontUse"),
+        ("PredefinedDataUpdate", "Auto"),
+        ("ChoiceHistoryOnInput", "Auto"),
+        ("DataHistory", "DontUse"),
+        ("SearchStringModeOnInputByString", "Begin"),
+        ("FullTextSearchOnInputByString", "DontUse"),
+        ("ChoiceDataGetModeOnInputByString", "Directly"),
+        ("NumberType", "String"),
+        ("NumberPeriodicity", "Nonperiodical"),
+        ("Posting", "Deny"),
+        ("RegisterRecordsDeletion", "AutoDelete"),
+        ("RealTimePosting", "Deny"),
+        ("SequenceFilling", "AutoFill"),
+        ("RegisterRecordsWritingOnPost", "WriteSelected"),
+        ("NumberAllowedLength", "Variable"),
+    ] {
+        properties.insert(name, value.to_owned());
+    }
+    if kind == "ChartOfCharacteristicTypes" {
+        properties.insert("CodeSeries", "WholeCharacteristicKind".to_owned());
+        properties.insert("Type", "<v8:Type>xs:string</v8:Type>".to_owned());
+    }
+    if kind == "Catalog" {
+        properties.insert("Owners", "<Item>Catalog.Sample</Item>".to_owned());
+    }
     if kind != "Report" {
-        properties.extend([
-            ("InputByString", input.as_str()),
-            ("SearchStringModeOnInputByString", "Begin"),
-            ("FullTextSearchOnInputByString", "DontUse"),
-            ("ChoiceDataGetModeOnInputByString", "Directly"),
-            ("CreateOnInput", "DontUse"),
-            ("ChoiceHistoryOnInput", "Auto"),
-            ("DataLockControlMode", "Managed"),
-            ("FullTextSearch", "DontUse"),
-            ("DataHistory", "DontUse"),
-            ("UpdateDataHistoryImmediatelyAfterWrite", "false"),
-            ("ExecuteAfterWriteDataHistoryVersionProcessing", "false"),
-        ]);
-    }
-    if matches!(
-        kind,
-        "Catalog" | "ChartOfCharacteristicTypes" | "ExchangePlan"
-    ) {
-        properties.extend([
-            ("CodeLength", "0"),
-            ("DescriptionLength", "0"),
-            ("CodeAllowedLength", "Variable"),
-            ("DefaultPresentation", "AsDescription"),
-            ("EditType", "InList"),
-            ("QuickChoice", "false"),
-            ("ChoiceMode", "FromForm"),
-        ]);
-    }
-    if matches!(kind, "Catalog" | "ChartOfCharacteristicTypes" | "Document") {
-        properties.extend([("CheckUnique", "false"), ("Autonumbering", "false")]);
-    }
-    if matches!(kind, "Catalog" | "ChartOfCharacteristicTypes") {
-        properties.extend([
-            ("FoldersOnTop", "false"),
-            ("Hierarchical", "false"),
-            ("PredefinedDataUpdate", "Auto"),
-        ]);
-    }
-    match kind {
-        "Catalog" => properties.extend([
-            ("CodeSeries", "WholeCatalog"),
-            ("CodeType", "String"),
-            ("HierarchyType", "HierarchyFoldersAndItems"),
-            ("LimitLevelCount", "false"),
-            ("LevelCount", "0"),
-            ("SubordinationUse", "ToItems"),
-            ("Owners", "<xr:Item>Catalog.Sample</xr:Item>"),
-        ]),
-        "ChartOfCharacteristicTypes" => properties.extend([
-            ("CodeSeries", "WholeCharacteristicKind"),
-            ("Type", "<v8:Type>xs:string</v8:Type>"),
-        ]),
-        "Document" => properties.extend([
-            ("NumberType", "String"),
-            ("NumberLength", "0"),
-            ("NumberAllowedLength", "Variable"),
-            ("NumberPeriodicity", "Nonperiodical"),
-            ("Posting", "Deny"),
-            ("RegisterRecordsDeletion", "AutoDelete"),
-            ("RealTimePosting", "Deny"),
-            ("SequenceFilling", "AutoFill"),
-            ("RegisterRecordsWritingOnPost", "WriteSelected"),
-            ("PostInPrivilegedMode", "false"),
-            ("UnpostInPrivilegedMode", "false"),
-        ]),
-        "ExchangePlan" => properties.extend([
-            ("DistributedInfoBase", "false"),
-            ("IncludeConfigurationExtensions", "false"),
-        ]),
-        "Report" => {}
-        _ => panic!("unsupported slot fixture {kind}"),
+        properties.insert(
+            "InputByString",
+            format!("<Field>{kind}.Sample.StandardAttribute.Ref</Field>"),
+        );
     }
     let properties = properties
         .into_iter()
@@ -161,7 +157,7 @@ fn compiled(kind: &str, mode: &str, dialect: &str) -> Compiled {
     let bytes = compile_descriptor(kind, &path, &source[1].1, &context).unwrap();
     let row = parse_row(&bytes).unwrap();
     Compiled {
-        _root: root,
+        root,
         row,
         bytes,
         source,

@@ -536,16 +536,6 @@ platform's apply of the same stage, 15 of 16 `.si` texts equal, the platform's e
 Time of the real run: 375 s for the first (debug build, other tracks running; 187 s of them SQL, 124 s the recovery artifact), 232 s
 for the second; the native apply of the same stage 137 s and 227 s.
 
-On SQL Server under 8.3.27.2342, a stage can also remove a retained catalog's
-`ObjectModule` or a whole `CommonModule`. The former deletes the `.0` row
-identified by the active catalog membership and the staged version map.
-The latter removes the descriptor and body, the configuration membership,
-and the references in subsystem content. The main search index loses the
-module record, and the subsystem content index (`c40aafd6-….si`) loses the
-module UUID in each affected list. A changed subscription or scheduled job
-requires its own analysis. The SQL comparisons use separate clones for each
-import and a restored copy of the same stage to isolate the apply step.
-
 **Lists refused whole** (`tools\refusal_cases.ps1`, `--dry-run` on the clone that holds the stage of the first twin; the control, the
 platform's list of 11 names, is planned; each of the others is `needs_native_apply` and names its reason):
 
@@ -940,7 +930,7 @@ restructurings and have none):
 `--allow-restructure s1` (`ConfigApplyOptions::allow_restructure`) picks the restructure track's S1 gate in `structural_gate()`
 (`restructure::s1::S1Gate`, wired on `feat/0.4` by track ddl; the gate also judges the stage's `deleted` row of removed attributes:
 `StructuralGate::judges_deleted_row`, `StructurePhase::consumed_staged_rows`). **The script tests of the seam** (all in
-`cargo test -p ibcmd-config-apply mssql_config_apply`):
+`cargo test --lib mssql_config_apply`):
 
 | What #397 asks | Test |
 |---|---|

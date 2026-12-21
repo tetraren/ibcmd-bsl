@@ -45,14 +45,6 @@ pub(crate) static HTML_FIELD_EXT: &[FieldProj] = &[
         Codec::Color,
         Policy::Symmetric,
     ),
-    fp(
-        ff::F_EXT_BORDER,
-        "border",
-        "Border",
-        Region::Ext,
-        Codec::Border,
-        Policy::Symmetric,
-    ),
 ];
 
 /// extInfo ProgressBarField (`form:ProgressBarFieldExtInfo`). Геометрия (без verticalStretch)
@@ -98,16 +90,6 @@ pub(crate) static PROGRESS_FIELD_EXT: &[FieldProj] = &[
         "Orientation",
         Region::Ext,
         Codec::EnumTok,
-        Policy::Symmetric,
-    ),
-    // borderColor — Symmetric Color (EDT-witness НачальнаяНастройкаПрограммы:
-    // …maxValue→borderColor; Designer `<Width>1</Width><BorderColor>style:…`).
-    fp(
-        ff::F_EXT_BORDER_COLOR,
-        "borderColor",
-        "BorderColor",
-        Region::Ext,
-        Codec::Color,
         Policy::Symmetric,
     ),
 ];
@@ -171,14 +153,6 @@ pub(crate) static TEXT_FIELD_EXT: &[FieldProj] = &[
         ff::F_EXT_BACK_COLOR,
         "backColor",
         "BackColor",
-        Region::Ext,
-        Codec::Color,
-        Policy::Symmetric,
-    ),
-    fp(
-        ff::F_EXT_BORDER_COLOR,
-        "borderColor",
-        "BorderColor",
         Region::Ext,
         Codec::Color,
         Policy::Symmetric,
@@ -420,16 +394,6 @@ pub(crate) static SPREADSHEET_FIELD_EXT: &[FieldProj] = &[
             DesOmit::Eq(ff::SCROLL_BAR_DESIGNER_DEFAULT),
         ),
     ),
-    // blackAndWhiteView — Bool Symmetric (оба эмитят true, оба опускают false; native 8.3.27.2214
-    // confirmed: HorizontalScrollBar→BlackAndWhiteView→Protection).
-    fp(
-        ff::F_EXT_BLACK_AND_WHITE_VIEW,
-        "blackAndWhiteView",
-        "BlackAndWhiteView",
-        Region::Ext,
-        Codec::Bool,
-        Policy::Symmetric,
-    ),
     // protection — Bool Symmetric (оба эмитят true, оба опускают false; witness СнимкиОтчетов ×2:
     // EDT horizontalScrollBar→protection→selectionShowMode; метамодель SpreadSheetDocFieldExtInfo).
     fp(
@@ -545,9 +509,6 @@ pub(crate) static CALENDAR_FIELD_EXT: &[FieldProj] = &[
     geo_auto_max_width(Policy::OppositeBool),
     geo_height(keep("9", None, "9", DesOmit::Eq("9"))),
     geo_auto_max_height(Policy::OppositeBool),
-    // maxHeight — Symmetric Int (EDT-witness Календарь: height→maxHeight→horizontalStretch;
-    // Designer Height→AutoMaxHeight=false→MaxHeight=17).
-    geo_max_height(Policy::Symmetric),
     geo_h_stretch(Policy::OppositeBool),
     geo_v_stretch(Policy::OppositeBool),
     // selectionMode ПЕРЕД showCurrentDate; showCurrentDate ПЕРЕД calendarNavigation (сверено корпусом).
@@ -765,7 +726,6 @@ pub(crate) static TRACK_BAR_FIELD_EXT: &[FieldProj] = &[
 pub(crate) static CHART_FIELD_EXT: &[FieldProj] = &[
     geo_width(keep("50", None, "50", DesOmit::Eq("50"))),
     geo_auto_max_width(Policy::OppositeBool),
-    geo_max_width(Policy::Symmetric),
     geo_height(keep("10", None, "10", DesOmit::Eq("10"))),
     geo_auto_max_height(Policy::OppositeBool),
     // maxHeight — Symmetric Int (ERP 1⟷1; cf-ячейка НЕ витнесснута — типизированный отказ
@@ -773,47 +733,6 @@ pub(crate) static CHART_FIELD_EXT: &[FieldProj] = &[
     geo_max_height(Policy::Symmetric),
     geo_h_stretch(Policy::OppositeBool),
     geo_v_stretch(Policy::OppositeBool),
-];
-
-/// extInfo PlannerField (`form:PlannerFieldExtInfo`): геометрия ChartField + `enableStartDrag`
-/// (Symmetric Bool) + гиперссылки элементов шкалы времени/измерения (Symmetric Bool).
-/// EDT-порядок сверен по ZUP-витнессам: Календарь (…verticalStretch→enableStartDrag) и
-/// ДиаграммаОтпусков (…verticalStretch→timeScaleItemHyperlink→dimensionItemHyperlink).
-/// Designer-витнессы: Height→EnableStartDrag→ContextMenu и
-/// Height→TimeScaleItemHyperlink→DimensionItemHyperlink→ContextMenu.
-pub(crate) static PLANNER_FIELD_EXT: &[FieldProj] = &[
-    geo_width(keep("50", None, "50", DesOmit::Eq("50"))),
-    geo_auto_max_width(Policy::OppositeBool),
-    geo_max_width(Policy::Symmetric),
-    geo_height(keep("10", None, "10", DesOmit::Eq("10"))),
-    geo_auto_max_height(Policy::OppositeBool),
-    geo_max_height(Policy::Symmetric),
-    geo_h_stretch(Policy::OppositeBool),
-    geo_v_stretch(Policy::OppositeBool),
-    fp(
-        ff::F_EXT_ENABLE_START_DRAG,
-        "enableStartDrag",
-        "EnableStartDrag",
-        Region::Ext,
-        Codec::Bool,
-        Policy::Symmetric,
-    ),
-    fp(
-        ff::F_EXT_TIME_SCALE_ITEM_HYPERLINK,
-        "timeScaleItemHyperlink",
-        "TimeScaleItemHyperlink",
-        Region::Ext,
-        Codec::Bool,
-        Policy::Symmetric,
-    ),
-    fp(
-        ff::F_EXT_DIMENSION_ITEM_HYPERLINK,
-        "dimensionItemHyperlink",
-        "DimensionItemHyperlink",
-        Region::Ext,
-        Codec::Bool,
-        Policy::Symmetric,
-    ),
 ];
 
 /// extInfo GanttChartField (`form:GanttChartFieldExtInfo`): та же геометрия, что у ChartField
@@ -887,14 +806,6 @@ pub(crate) static FLOWCHART_FIELD_EXT: &[FieldProj] = &[
         Region::Ext,
         Codec::Bool,
         Policy::OppositeBool,
-    ),
-    fp(
-        ff::F_EXT_BORDER_COLOR,
-        "borderColor",
-        "BorderColor",
-        Region::Ext,
-        Codec::Color,
-        Policy::Symmetric,
     ),
 ];
 

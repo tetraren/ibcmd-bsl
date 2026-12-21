@@ -40,19 +40,15 @@ use super::empty_stage::{
 use super::patch_refusal::ObjectFailure;
 use super::stage_guard::{in_scope, normalize_prefix};
 use super::{PreparedMetadataBodyStage, PreparedMetadataObjectStage, query_json, quote_ident};
-use crate::apply_check::{ObjectChange, ObjectOp, Verdict, check_tree_against_db};
+use crate::apply_check::{ObjectOp, check_tree_against_db};
 use crate::cli::MssqlStageSourceObjectsArgs;
 use crate::metadata_model::brace::{Brace, parse_row, serialize_row};
-use crate::metadata_model::root::export::replace_child_roster;
+use crate::metadata_model::compile_descriptor;
 use crate::module_blob::{
-    MetadataSource, deflate_raw, hex_sha256, inflate_raw, parse_simple_metadata_xml_properties,
+    deflate_raw, hex_sha256, inflate_raw, parse_simple_metadata_xml_properties,
 };
 use crate::source_listing;
 use crate::sql::SqlExec;
-
-// The `deleted` row lives below both the stage and the export, which compares
-// a file infobase's stored one with it.
-pub(crate) use ibcmd_module_blob::deleted_row;
 
 /// The row that lists what an import removes (`docs/import/patch-mode.md`,
 /// section 7).
@@ -81,28 +77,13 @@ pub(super) struct Plan {
     /// Objects the target holds whose descriptor differs from the tree's:
     /// the object's id and its tree file.
     pub changed: Vec<(String, String)>,
-    /// The Configuration descriptor, if only its top-level child roster changes.
-    roster_change: Option<String>,
     /// Ids of objects the target holds and the tree lacks.
     pub removed: Vec<String>,
-    /// Individual module rows of objects that stay in a full import.
-    pub removed_modules: HashSet<String>,
-    pub removed_template_body: Option<RetainedTemplateBodyRemoval>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct RetainedTemplateBodyRemoval {
-    pub owner: uuid::Uuid,
-    pub descriptor: uuid::Uuid,
 }
 
 impl Plan {
     pub fn is_empty(&self) -> bool {
-        self.added.is_empty()
-            && self.changed.is_empty()
-            && self.removed.is_empty()
-            && self.removed_modules.is_empty()
-            && self.removed_template_body.is_none()
+        self.added.is_empty() && self.changed.is_empty() && self.removed.is_empty()
     }
 
     /// Whether the patch loop must leave this tree file to the build: the
@@ -135,9 +116,6 @@ pub(super) fn plan(args: &MssqlStageSourceObjectsArgs, sql: &SqlExec) -> Result<
             ObjectOp::Changed if in_scope(&scope, &object.file_name) => {
                 plan.changed
                     .push((object.id.clone(), object.file_name.clone()));
-                if object.kind == "Configuration" && only_child_roster_changed(&verdict, object) {
-                    plan.roster_change = Some(object.id.clone());
-                }
             }
             ObjectOp::Removed if !partial => plan.removed.push(object.id.clone()),
             _ => {}
@@ -147,20 +125,6 @@ pub(super) fn plan(args: &MssqlStageSourceObjectsArgs, sql: &SqlExec) -> Result<
     plan.changed.sort();
     plan.removed.sort();
     Ok(plan)
-}
-
-fn only_child_roster_changed(verdict: &Verdict, object: &ObjectChange) -> bool {
-    let child_reasons = verdict.reasons.iter().filter(|reason| {
-        reason.file_name == object.file_name
-            && reason
-                .path
-                .first()
-                .is_some_and(|segment| segment.name == "ChildObjects")
-    });
-    let child_notes = verdict.notes.iter().filter(|note| {
-        note.file_name == object.file_name && note.property.starts_with("ChildObjects/")
-    });
-    object.changes != 0 && child_reasons.count() + child_notes.count() == object.changes
 }
 
 /// A descriptor row compiled from the tree in place of the patched one.
@@ -228,7 +192,7 @@ pub(super) fn build(
     let descriptor_paths = descriptor_xmls_of(root, &walked.files);
     let files = read_descriptor_xmls(&descriptor_paths)?;
     let version = tree.version;
-    let context = EmptyStageContext::for_patch(root, version, &files, walked.listing)?;
+    let context = EmptyStageContext::for_objects(root, version, &files, walked.listing)?;
     drop(files);
 
     // Descriptors of objects the target holds: the compiler's row is used when
@@ -241,51 +205,27 @@ pub(super) fn build(
         .collect::<Vec<_>>();
     let compiled = map_heaviest_first(root, &paths, |path| compile_descriptor_row(&context, path))?;
     for ((id, relative), compiled) in plan.changed.iter().zip(compiled) {
-        let patch_roster = plan.roster_change.as_ref() == Some(id);
         // A descriptor the compiler cannot write stays as it is: the guard
-        // compares the state with the tree. A roster patch must be explicit.
-        let (compiled_id, kind, mut plain) = match compiled {
-            Ok(descriptor) => descriptor,
-            Err(error) if patch_roster => {
-                return Err(error).with_context(|| {
-                    format!("cannot compile the Configuration child roster at {relative}")
-                });
-            }
-            Err(_) => continue,
+        // compares the state with the tree either way.
+        let Ok((compiled_id, kind, mut plain)) = compiled else {
+            continue;
         };
         if compiled_id != *id {
-            if patch_roster {
-                bail!("the compiled Configuration child roster at {relative} has a different ID");
-            }
             continue;
         }
         let staged = patched(id);
-        if patch_roster && staged.is_none() {
-            bail!("no prepared Configuration descriptor for the child roster at {relative}");
-        }
         let current = match &staged {
             Some(blob) => Some(blob.clone()),
             None => super::fetch_config_blob(sql, tree.database, id).ok(),
         };
-        let current_plain = match current.map(|blob| inflate_raw(&blob)) {
-            Some(Ok(plain)) => plain,
-            Some(Err(error)) if patch_roster => {
-                return Err(error).with_context(|| {
-                    format!("cannot read stored Configuration for child roster at {relative}")
-                });
-            }
-            _ => continue,
+        let Some(current_plain) = current.and_then(|blob| inflate_raw(&blob).ok()) else {
+            continue;
         };
         if kind == "Constant" {
             // The always-used flag is stored, not exported: keep the target's.
             if let Ok(grafted) = graft_constant_flag(&plain, &current_plain) {
                 plain = grafted;
             }
-        }
-        if patch_roster {
-            plain = replace_child_roster(&current_plain, &plain).with_context(|| {
-                format!("cannot update stored Configuration child roster at {relative}")
-            })?;
         }
         if plain == current_plain {
             continue;
@@ -359,7 +299,7 @@ fn compile_descriptor_row(
     let _listing = source_listing::install(context.listing.clone());
     let xml = context.descriptors.source.read_source(path)?;
     let properties = parse_simple_metadata_xml_properties(&xml)?;
-    let plain = catch(|| context.compile_descriptor(&properties.kind, path, &xml))?;
+    let plain = catch(|| compile_descriptor(&properties.kind, path, &xml, &context.descriptors))?;
     Ok((properties.uuid, properties.kind, plain))
 }
 
@@ -541,6 +481,20 @@ pub(super) fn dynamic_update_rows(sql: &SqlExec, database: &str) -> Result<Vec<S
     Ok(names)
 }
 
+/// The `deleted` row of the platform's import: a BOM, the number of names,
+/// then each name in quotes followed by `0` (the flag of a Config row), raw
+/// deflate.
+pub(super) fn deleted_row(names: &[String]) -> Result<Vec<u8>> {
+    let mut text = format!("\u{feff}{}", names.len());
+    for name in names {
+        if name.contains('"') {
+            bail!("a row name with a quote cannot be listed in the deleted row: {name}");
+        }
+        text.push_str(&format!(",\"{name}\",0"));
+    }
+    deflate_raw(text.as_bytes())
+}
+
 /// The `versions` row without the entries of `names`, its count lowered.
 pub(super) fn drop_versions_entries(versions_blob: &[u8], names: &[String]) -> Result<Vec<u8>> {
     if names.is_empty() {
@@ -589,50 +543,18 @@ pub(super) struct Removal {
     pub deleted: Vec<String>,
 }
 
-pub(super) fn removal(versions: &[String], plan: &Plan, dynamic: Vec<String>) -> Result<Removal> {
-    let mut object_rows = rows_of_objects(versions, &plan.removed);
-    object_rows.extend(
-        versions
-            .iter()
-            .filter(|name| plan.removed_modules.contains(&name.to_ascii_lowercase()))
-            .cloned(),
-    );
-    if let Some(template) = &plan.removed_template_body {
-        let suffix = crate::metadata_model::bodies_rows::body_row_suffix("Template")
-            .context("missing stored Template body name")?;
-        let owner = template.owner.to_string();
-        let descriptor = template.descriptor.to_string();
-        let body = format!("{descriptor}.{suffix}");
-        anyhow::ensure!(
-            dynamic.is_empty()
-                && object_rows.is_empty()
-                && plan.removed.is_empty()
-                && plan.removed_modules.is_empty()
-                && plan.added.is_empty()
-                && plan.changed.is_empty()
-                && [&owner, &descriptor, &body].iter().all(|name| versions
-                    .iter()
-                    .filter(|stored| stored.eq_ignore_ascii_case(name))
-                    .count()
-                    == 1),
-            "retained Catalog template body omission requires an isolated exact versions inventory"
-        );
-        let name = versions
-            .iter()
-            .find(|stored| stored.eq_ignore_ascii_case(&body))
-            .context("template body missing from retained versions")?;
-        object_rows.push(name.clone());
-    }
+pub(super) fn removal(versions: &[String], plan: &Plan, dynamic: Vec<String>) -> Removal {
+    let object_rows = rows_of_objects(versions, &plan.removed);
     let mut deleted = object_rows.clone();
     for name in dynamic {
         if !deleted.contains(&name) {
             deleted.push(name);
         }
     }
-    Ok(Removal {
+    Removal {
         object_rows,
         deleted,
-    })
+    }
 }
 
 /// A short report of what the stage built and removed, for the import's JSON.
@@ -732,12 +654,11 @@ mod tests {
 
     #[test]
     fn removal_lists_the_objects_rows_then_the_pending_updates() {
-        let versions = ["root", "obj", "obj.0", "keep", "keep.0", "keep.3"]
+        let versions = ["root", "obj", "obj.0", "keep"]
             .map(str::to_string)
             .to_vec();
         let plan = Plan {
             removed: vec!["obj".to_string()],
-            removed_modules: HashSet::from(["keep.0".into()]),
             ..Plan::default()
         };
         let removal = removal(
@@ -747,38 +668,12 @@ mod tests {
                 "DynamicallyUpdated".to_string(),
                 "keep_dynupdate_x".to_string(),
             ],
-        )
-        .unwrap();
-        assert_eq!(removal.object_rows, ["obj", "obj.0", "keep.0"]);
+        );
+        assert_eq!(removal.object_rows, ["obj", "obj.0"]);
         assert_eq!(
             removal.deleted,
-            [
-                "obj",
-                "obj.0",
-                "keep.0",
-                "DynamicallyUpdated",
-                "keep_dynupdate_x"
-            ]
+            ["obj", "obj.0", "DynamicallyUpdated", "keep_dynupdate_x"]
         );
-    }
-
-    #[test]
-    fn text_template_omission_requires_all_three_exact_retained_versions() {
-        let owner = uuid::Uuid::from_u128(1);
-        let descriptor = uuid::Uuid::from_u128(2);
-        let body = format!("{descriptor}.0");
-        let valid = vec![owner.to_string(), descriptor.to_string(), body.clone()];
-        let plan = Plan {
-            removed_template_body: Some(RetainedTemplateBodyRemoval { owner, descriptor }),
-            ..Plan::default()
-        };
-        let output = removal(&valid, &plan, Vec::new()).unwrap();
-        assert_eq!(output.object_rows, [body.clone()]);
-        assert_eq!(output.deleted, [body.clone()]);
-        assert!(removal(&valid[1..], &plan, Vec::new()).is_err());
-        let duplicate = valid.iter().cloned().chain([body]).collect::<Vec<_>>();
-        assert!(removal(&duplicate, &plan, Vec::new()).is_err());
-        assert!(removal(&valid, &plan, vec!["DynamicallyUpdated".into()]).is_err());
     }
 
     #[test]
@@ -909,33 +804,6 @@ mod tests {
         assert!(!is_buildable(&anyhow!(
             "failed to resolve ExchangePlanContent Catalog.Old"
         )));
-    }
-
-    #[test]
-    fn a_rejected_roster_patch_does_not_replace_the_configuration() -> Result<()> {
-        let root = fixture();
-        let id = "1994fb56-f288-4fd9-9e7b-a58bc0c84bb2".to_owned();
-        let plan = Plan {
-            changed: vec![(id.clone(), "Configuration.xml".to_owned())],
-            roster_change: Some(id),
-            ..Plan::default()
-        };
-        let existing = deflate_raw(b"{0}")?;
-        let tree = Tree {
-            root: &root,
-            version: Some("2.20"),
-            database: "unused",
-        };
-        let sql = SqlExec::detached("the roster patch must use the prepared row");
-        let Err(error) = build(&tree, &sql, &plan, &[], &|_| Some(existing.clone())) else {
-            anyhow::bail!("a rejected roster patch was accepted")
-        };
-        assert!(format!("{error:#}").contains("cannot update stored Configuration child roster"));
-        let Err(error) = build(&tree, &sql, &plan, &[], &|_| None) else {
-            anyhow::bail!("a roster patch with no prepared descriptor was accepted")
-        };
-        assert!(format!("{error:#}").contains("no prepared Configuration descriptor"));
-        Ok(())
     }
 
     #[test]

@@ -34,6 +34,7 @@ use ibcmd_v8::{
     reader::{ContainerIndex, EntryIndex, StreamingReader},
 };
 use serde::Serialize;
+use crate::format_resolver::{FormatPlan, FormatResolver};
 
 use crate::{
     cli::{
@@ -43,13 +44,12 @@ use crate::{
     commands::platform::PlatformFlag,
     compiler::{
         CompileAxes, CompileRequest, PrepackedSource, SourcePayload,
+        bootstrap::{BootstrapCompileError, compile_bootstrap_source_tree},
         overlay::compile_overlay_with_retained_budget,
     },
-    metadata_model::descriptor_patch::{
-        compile_common_module_descriptor_blob, compile_or_patch_descriptor_blob,
-    },
     module_blob::{
-        pack_command_interface_blob_from_xml, pack_form_body_blob_from_form_xml,
+        pack_command_interface_blob_from_xml, pack_common_module_metadata_blob_from_xml,
+        pack_form_body_blob_from_form_xml, pack_simple_metadata_blob_from_xml,
         patch_versions_blob_bytes_allowing_additions,
     },
     mssql_dump::StorageImageSourceExportReport,
@@ -91,7 +91,7 @@ fn limits_for_len(input_bytes: usize) -> Result<ResourceLimits, String> {
     ))
 }
 
-pub(crate) fn memory_budget_override() -> Result<u64, String> {
+fn memory_budget_override() -> Result<u64, String> {
     match std::env::var(MEMORY_BUDGET_ENV) {
         Err(std::env::VarError::NotPresent) => Ok(0),
         Err(std::env::VarError::NotUnicode(_)) => Err(format!(
@@ -132,6 +132,8 @@ pub struct CfReport {
 
 #[derive(Debug, Serialize)]
 pub struct CfExportReport {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub format: Option<FormatPlan>,
     pub schema_version: u32,
     pub command: &'static str,
     pub ok: bool,
@@ -196,6 +198,8 @@ pub struct CfOverlayPublicationReport {
 
 #[derive(Debug, Serialize)]
 pub struct CfBootstrapReport {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub format: Option<FormatPlan>,
     pub schema_version: u32,
     pub command: &'static str,
     pub ok: bool,
@@ -214,15 +218,13 @@ pub struct CfBootstrapReport {
     /// export-side manifests, not source documents.  `source_files` equals
     /// `metadata_files + asset_files + non_source_files` on success.
     pub non_source_files: usize,
-    /// Form layouts derived from the exact main-configuration reference.
-    /// These paths are additional files on export, not part of source_files.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub materialized_form_assets: Vec<String>,
     pub storage_entries: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub partial: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub merge_settings: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub publication: Option<CfBootstrapPublicationReport>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub warnings: Vec<CfDiagnostic>,
     pub errors: Vec<CfDiagnostic>,
 }
 
@@ -236,12 +238,22 @@ pub struct CfBootstrapPublicationReport {
 #[derive(Debug, Serialize)]
 #[serde(untagged)]
 pub enum CfCommandReport {
+    Resolve(CfResolveReport),
     Archive(CfReport),
     Bootstrap(CfBootstrapReport),
     Extract(CfExtractReport),
     Export(CfExportReport),
     Overlay(CfOverlayReport),
     Load(CfLoadReport),
+}
+
+#[derive(Debug, Serialize)]
+pub struct CfResolveReport {
+    pub schema_version: u32,
+    pub command: &'static str,
+    pub ok: bool,
+    pub format: Option<FormatPlan>,
+    pub errors: Vec<CfDiagnostic>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -273,6 +285,7 @@ impl CfCommandReport {
     #[must_use]
     pub const fn ok(&self) -> bool {
         match self {
+            Self::Resolve(report) => report.ok,
             Self::Archive(report) => report.ok,
             Self::Bootstrap(report) => report.ok,
             Self::Extract(report) => report.ok,
@@ -285,6 +298,7 @@ impl CfCommandReport {
     #[must_use]
     pub fn errors(&self) -> &[CfDiagnostic] {
         match self {
+            Self::Resolve(report) => &report.errors,
             Self::Archive(report) => &report.errors,
             Self::Bootstrap(report) => &report.errors,
             Self::Extract(report) => &report.errors,
@@ -394,10 +408,30 @@ struct RunOptions {
 /// Executes one offline CF command and returns a stable JSON-serializable report.
 pub fn run(args: CfArgs) -> Result<CfCommandReport, CfCommandError> {
     match args.command {
+        CfCommands::Resolve(args) => {
+            let plan = if args.input.is_dir() {
+                FormatResolver::build(&args.input, args.platform)
+            } else {
+                input_limits(&args.input).map_err(anyhow::Error::msg)
+                    .and_then(|limits| FormatResolver::probe(&args.input, limits, args.platform))
+            };
+            let report = CfCommandReport::Resolve(CfResolveReport {
+                schema_version: REPORT_SCHEMA_VERSION,
+                command: "resolve",
+                ok: plan.is_ok(),
+                errors: plan.as_ref().err().map(|e| diagnostic("format_resolution_failed", format!("{e:#}")))
+                    .into_iter().collect(),
+                format: plan.ok(),
+            });
+            if report.ok() { Ok(report) } else { Err(CfCommandError { report: Box::new(report) }) }
+        }
         CfCommands::Inspect(args) => execute(inspect_options(args)).map(CfCommandReport::Archive),
         CfCommands::Verify(args) => execute(verify_options(args)).map(CfCommandReport::Archive),
         CfCommands::Extract(args) => extract(args),
         CfCommands::Export(mut args) => {
+            if let Some(requested) = args.requested_version {
+                args.source_version = requested;
+            }
             args.apply_platform_flag();
             export(args)
         }
@@ -405,23 +439,18 @@ pub fn run(args: CfArgs) -> Result<CfCommandReport, CfCommandError> {
             args.apply_platform_flag();
             overlay(args)
         }
-        CfCommands::Bootstrap(args) => run_bootstrap(args, None),
+        CfCommands::Bootstrap(mut args) => {
+            if let Some(requested) = args.requested_version {
+                args.source_version = requested;
+            }
+            args.apply_platform_flag();
+            bootstrap(args)
+        }
         CfCommands::Load(mut args) => {
             args.apply_platform_flag();
             load(args)
         }
     }
-}
-
-pub(crate) fn run_bootstrap(
-    mut args: CfBootstrapArgs,
-    edt: Option<&crate::conversion::PreparedEdtImport>,
-) -> Result<CfCommandReport, CfCommandError> {
-    args.apply_platform_flag();
-    if let Some(edt) = edt {
-        args.source_dir = edt.stage_root().to_owned();
-    }
-    bootstrap(args, edt)
 }
 
 fn load(args: CfLoadArgs) -> Result<CfCommandReport, CfCommandError> {
@@ -451,12 +480,11 @@ fn load(args: CfLoadArgs) -> Result<CfCommandReport, CfCommandError> {
             report: Box::new(CfCommandReport::Load(report)),
         });
     }
-    match crate::load::load_onto_base_with_main_source(
+    match crate::load::load_onto_base(
         &args.source_dir,
         &args.base,
         &args.output,
         args.source_version,
-        args.base_source.as_deref(),
     ) {
         Ok(loaded) => {
             report.ok = true;
@@ -682,69 +710,61 @@ fn extract_failure(
     }
 }
 
-fn bootstrap(
-    mut args: CfBootstrapArgs,
-    edt: Option<&crate::conversion::PreparedEdtImport>,
-) -> Result<CfCommandReport, CfCommandError> {
+fn bootstrap(mut args: CfBootstrapArgs) -> Result<CfCommandReport, CfCommandError> {
+    if !args.partial {
+        if !args.files.is_empty() || args.list_file.is_some() {
+            return Err(bootstrap_failure(
+                &args,
+                "partial_args_invalid",
+                "`--files` and `--list-file` require `--partial`".to_owned(),
+            ));
+        }
+        if args.merge_settings.is_some() {
+            return Err(bootstrap_failure(
+                &args,
+                "partial_args_invalid",
+                "`--merge-settings` requires `--partial`".to_owned(),
+            ));
+        }
+    }
+    let partial_files = if args.partial {
+        let mut combined = args.files.clone();
+        if let Some(list_path) = args.list_file.as_deref() {
+            let from_list =
+                crate::mssql::partial_cf::load_list_file(list_path).map_err(|source| {
+                    bootstrap_failure(&args, "partial_list_file_failed", format!("{source:#}"))
+                })?;
+            combined.extend(from_list);
+        }
+        if combined.iter().all(|item| item.trim().is_empty()) {
+            return Err(bootstrap_failure(
+                &args,
+                "partial_files_missing",
+                "`--partial` requires at least one file via `--files` or `--list-file`".to_owned(),
+            ));
+        }
+        Some(combined)
+    } else {
+        None
+    };
+
     // An omitted target may follow the source platform. An explicitly named
     // target, including the ordinary default's id, must never be substituted.
     let target_unspecified = args.target_profile.is_empty();
     if target_unspecified {
         args.target_profile = DEFAULT_BOOTSTRAP_TARGET_PROFILE.to_owned();
     }
-    let package = crate::compiler::artifact::discover_source_package_with_xml_limit(
-        &args.source_dir,
-        ibcmd_xml::source_tree::MAX_SOURCE_FILE_BYTES as u64,
-    )
-    .map_err(|source| {
-        bootstrap_failure(&args, "bootstrap_package_invalid", format!("{source:#}"))
-    })?;
-    if args.source_limits != Default::default()
-        && (args.base_free
-            || edt.is_some()
-            || package.intent != crate::compiler::artifact::PackageIntent::Configuration)
-    {
-        return Err(bootstrap_failure(
-            &args,
-            "source_tree_invalid",
-            "source limits require ordinary configuration XML bootstrap without --base-free"
-                .to_owned(),
-        ));
-    }
-    if package.intent != crate::compiler::artifact::PackageIntent::Extension {
-        for (provided, option) in [
-            (args.base_source.is_some(), "--base-source"),
-            (args.extension_source.is_some(), "--extension-source"),
-            (args.source_cfe.is_some(), "--source-cfe"),
-        ] {
-            if provided {
-                return Err(bootstrap_failure(
-                    &args,
-                    "bootstrap_package_invalid",
-                    format!("{option} requires an extension source package"),
-                ));
-            }
-        }
-    }
-    if args.base_free
-        && matches!(
-            package.intent,
-            crate::compiler::artifact::PackageIntent::ExternalDataProcessor
-                | crate::compiler::artifact::PackageIntent::ExternalReport
-        )
-    {
-        crate::compiler::artifact::validate_output_intent(package.intent, &args.output).map_err(
-            |source| bootstrap_failure(&args, "bootstrap_package_invalid", format!("{source:#}")),
-        )?;
-        return bootstrap_external(args, target_unspecified);
-    }
+    let package =
+        crate::compiler::artifact::discover_source_package(&args.source_dir).map_err(|source| {
+            bootstrap_failure(&args, "bootstrap_package_invalid", format!("{source:#}"))
+        })?;
     let extension = package.intent == crate::compiler::artifact::PackageIntent::Extension;
     if !extension && package.intent != crate::compiler::artifact::PackageIntent::Configuration {
         return Err(bootstrap_failure(
             &args,
             "bootstrap_package_not_supported",
             format!(
-                "{:?} source `{}` requires `cf bootstrap --base-free --platform <version>` with an .epf/.erf output",
+                "{:?} source `{}` requires its own base-free package builder; EPF/ERF builders are not implemented yet; refusing ordinary CF publication",
                 package.intent,
                 package.root_xml.display(),
             ),
@@ -775,13 +795,71 @@ fn bootstrap(
             format!("failed to load target profiles: {source:#}"),
         )
     })?;
-    let xml_222 = args.source_version == crate::legacy_version::InfobaseConfigSourceVersion::V2_22;
+    let mut format = None;
+    if args.base_free || args.partial || extension {
+        let error = |e: anyhow::Error| bootstrap_failure(&args, "format_resolution_failed", format!("{e:#}"));
+        let dialect = FormatResolver::xml_version(&args.source_dir).map_err(error)?;
+        if args.requested_version.is_some_and(|v| v != dialect)
+            || args.platform.is_some_and(|p| p.xml_version() != dialect) {
+            return Err(bootstrap_failure(&args, "format_conflict",
+                format!("Configuration.xml is {}; changing dialect requires migration", dialect.as_str())));
+        }
+        let explicit = if !target_unspecified {
+            let id = ProfileId::parse(&args.target_profile)
+                .map_err(|e| bootstrap_failure(&args, "invalid_target_profile", e.to_string()))?;
+            let profile = profiles.get(&id).ok_or_else(|| {
+                bootstrap_failure(
+                    &args,
+                    "target_profile_not_found",
+                    format!("target profile `{id}` was not found"),
+                )
+            })?;
+            if extension {
+                let target_xml = profile
+                    .constants
+                    .get(crate::platform::CONSTANT_XML_FORMAT)
+                    .ok_or_else(|| {
+                        bootstrap_failure(
+                            &args,
+                            "invalid_target_profile",
+                            format!("target profile `{id}` names no platform XML format"),
+                        )
+                    })?;
+                if target_xml.value != dialect.as_str() {
+                    return Err(bootstrap_failure(
+                        &args,
+                        "extension_target_dialect_mismatch",
+                        format!(
+                            "CFE source XML {} differs from target profile `{id}` XML {}; cross-profile CFE compilation is not supported",
+                            dialect.as_str(),
+                            target_xml.value,
+                        ),
+                    ));
+                }
+            }
+            let build = profile.platform_build.as_ref().ok_or_else(|| {
+                bootstrap_failure(&args, "target_profile_not_found", args.target_profile.clone())
+            })?;
+            let target = crate::platform::parse(&build.value.to_string()).map_err(error)?;
+            if args.platform.is_some_and(|p| p.release() != target.release() || (p.is_exact_build() && p != target)) {
+                return Err(bootstrap_failure(&args, "format_conflict", "explicit platform and target profile disagree".into()));
+            }
+            Some(target)
+        } else {
+            args.platform
+        };
+        let plan = FormatResolver::build(&args.source_dir, explicit).map_err(error)?;
+        let platform = plan.platform;
+        format = Some(plan);
+        args.platform = Some(platform);
+        args.source_version = dialect;
+    }
     let source_platform = args.platform.or_else(|| {
-        (extension || xml_222)
+        extension
             .then(|| crate::platform::for_xml_version(args.source_version).ok())
             .flatten()
     });
-    if (args.base_free || extension || xml_222)
+    if (args.base_free || args.partial || extension)
         && target_unspecified
         && let Some(platform) = source_platform
         && let Some(profile) = platform_target_profile(&profiles, platform)
@@ -837,94 +915,93 @@ fn bootstrap(
                     format!("target profile `{profile_id}` names no storage profile"),
                 )
             })?;
-        return bootstrap_extension(args, storage_profile, edt);
+        let plan = format.ok_or_else(|| {
+            bootstrap_failure(
+                &args,
+                "format_resolution_failed",
+                "extension bootstrap requires a resolved format plan".to_owned(),
+            )
+        })?;
+        return bootstrap_extension(args, storage_profile, partial_files.as_deref(), plan);
     }
-    let Some(storage_profile) = target
-        .storage_profile
-        .as_ref()
-        .map(|coordinate| coordinate.value.clone())
-    else {
-        return Err(bootstrap_failure(
-            &args,
-            "invalid_target_profile",
-            format!("target profile `{profile_id}` names no storage profile"),
-        ));
-    };
+    if let Some(partial_files) = partial_files.as_deref() {
+        let Some(storage_profile) = target
+            .storage_profile
+            .as_ref()
+            .map(|coordinate| coordinate.value.clone())
+        else {
+            return Err(bootstrap_failure(
+                &args,
+                "invalid_target_profile",
+                format!("target profile `{profile_id}` names no storage profile"),
+            ));
+        };
+        return bootstrap_partial_cf(args, storage_profile, partial_files, format);
+    }
     if args.base_free {
-        return bootstrap_base_free(args, storage_profile);
+        let Some(storage_profile) = target
+            .storage_profile
+            .as_ref()
+            .map(|coordinate| coordinate.value.clone())
+        else {
+            return Err(bootstrap_failure(
+                &args,
+                "invalid_target_profile",
+                format!("target profile `{profile_id}` names no storage profile"),
+            ));
+        };
+        return bootstrap_base_free(args, storage_profile, format);
     }
-    let limits = args.source_limits.reader_limits();
-    let (tree, templates) =
-        ibcmd_xml::source_tree::read_bootstrap_inventory(&args.source_dir, limits).map_err(
-            |source| {
-                use ibcmd_xml::source_tree::SourceTreeError;
-                let detail = match &source {
-                    SourceTreeError::AssetTooLarge { path, .. } => {
-                        format!(
-                            "{source} (limit {} bytes)",
-                            limits.bootstrap_file_limit(path)
-                        )
-                    }
-                    SourceTreeError::TooManyFiles => format!("{source} (limit {})", limits.files),
-                    SourceTreeError::TooManyDirectories => {
-                        format!("{source} (limit {})", limits.directories)
-                    }
-                    SourceTreeError::InvalidLimits => format!("{source}: {limits:?}"),
-                    _ => source.to_string(),
-                };
-                bootstrap_failure(
-                    &args,
-                    "source_tree_invalid",
-                    format!(
-                        "failed to read source tree `{}`: {detail}",
-                        args.source_dir.display()
-                    ),
-                )
-            },
-        )?;
-    let mut counts = inspect_bootstrap_source_tree(&tree)
-        .map_err(|error| bootstrap_source_validation_failure(&args, &error))?;
-    drop(tree);
-    counts.asset_files += templates.len();
-    counts.source_files += templates.len();
-    let (patch, _, bodies) = crate::mssql::base_free_cf::bootstrap_patch(
-        &args.source_dir,
-        args.source_version,
-        templates,
-    )
-    .map_err(|source| {
-        bootstrap_failure(&args, "bootstrap_compile_failed", format!("{source:#}"))
+    let tree = ibcmd_xml::source_tree::read_source_tree(&args.source_dir).map_err(|source| {
+        bootstrap_failure(
+            &args,
+            "source_tree_invalid",
+            format!(
+                "failed to read source tree `{}`: {source}",
+                args.source_dir.display()
+            ),
+        )
     })?;
-    let storage_entries = patch.len() + bodies.len();
-    let minimum_budget_bytes = memory_budget_override()
+    let source_bytes = tree
+        .entries()
+        .iter()
+        .map(|entry| entry.bytes().len())
+        .sum::<usize>();
+    let limits = limits_for_len(source_bytes)
         .map_err(|message| bootstrap_failure(&args, "source_tree_invalid", message))?;
-    let revision = bootstrap_revision(&args);
-    let mut cf_profile = BootstrapCfProfile::new(revision, args.storage_version, storage_profile)
-        .with_reserved(args.reserved);
+    let axes = args.source_version.version_axes();
+    let compilation = compile_bootstrap_source_tree(&tree, axes.xml_dialect().clone(), target)
+        .map_err(|source| bootstrap_compile_failure(&args, &source))?;
+    let source_files = compilation.source_files();
+    let metadata_files = compilation.metadata_files();
+    let asset_files = compilation.asset_files();
+    let non_source_files = compilation.non_source_files();
+    let storage_entries = compilation.patch().len();
+    let revision = match args.revision {
+        CfRevision::Format15 => Revision::Format15,
+        CfRevision::Format16 => Revision::Format16,
+    };
+    let mut cf_profile = BootstrapCfProfile::new(
+        revision,
+        args.storage_version,
+        compilation.storage_profile().clone(),
+    )
+    .with_reserved(args.reserved);
     if let Some(page_size) = args.page_size {
         cf_profile = cf_profile.with_page_size(page_size);
     }
-    let publication = ibcmd_cf::bootstrap::publish_bootstrap_with_streams(
-        patch,
-        cf_profile,
-        &args.output,
-        minimum_budget_bytes,
-        bodies,
-        |body, writer| {
-            ibcmd_compiler::compiler::families::template_payload::write_binary_plain(
-                body.file, body.size, writer,
-            )
-        },
-    )
-    .map_err(|source| {
-        bootstrap_failure(
-            &args,
-            "bootstrap_publish_failed",
-            format!("failed to publish bootstrap CF: {source}"),
-        )
-    })?;
+    let publication =
+        publish_bootstrap_patch_new(compilation.into_patch(), cf_profile, &args.output, limits)
+            .map_err(|source| {
+                bootstrap_failure(
+                    &args,
+                    "bootstrap_publish_failed",
+                    format!("failed to publish bootstrap CF: {source}"),
+                )
+            })?;
 
     Ok(CfCommandReport::Bootstrap(CfBootstrapReport {
+        format: None,
         schema_version: REPORT_SCHEMA_VERSION,
         command: "bootstrap",
         ok: true,
@@ -936,18 +1013,18 @@ fn bootstrap(
         storage_version: args.storage_version,
         page_size: args.page_size,
         reserved: args.reserved,
-        source_files: counts.source_files,
-        metadata_files: counts.metadata_files,
-        asset_files: counts.asset_files,
-        non_source_files: counts.non_source_files,
-        materialized_form_assets: Vec::new(),
+        source_files,
+        metadata_files,
+        asset_files,
+        non_source_files,
         storage_entries,
+        partial: None,
+        merge_settings: None,
         publication: Some(CfBootstrapPublicationReport {
             bytes_written: publication.write.bytes_written,
             entries_written: publication.write.entries_written,
             entries_validated: publication.validation.entries_validated,
         }),
-        warnings: Vec::new(),
         errors: Vec::new(),
     }))
 }
@@ -990,46 +1067,28 @@ fn platform_target_profile(
 fn bootstrap_extension(
     args: CfBootstrapArgs,
     storage_profile: StorageProfileId,
-    edt: Option<&crate::conversion::PreparedEdtImport>,
+    partial_files: Option<&[String]>,
+    format: FormatPlan,
 ) -> Result<CfCommandReport, CfCommandError> {
-    for (source, option) in [
-        (args.base_source.as_deref(), "--base-source"),
-        (args.extension_source.as_deref(), "--extension-source"),
-        (args.source_cfe.as_deref(), "--source-cfe"),
-    ] {
-        if let Some(source) = source {
-            crate::extension::base_context::require_separate_destination(source, &args.output)
-                .map_err(|error| {
-                    bootstrap_failure(
-                        &args,
-                        "extension_compile_failed",
-                        format!("invalid {option}: {error:#}"),
-                    )
-                })?;
+    let (compilation, partial_selection) = match partial_files {
+        Some(files) => {
+            let (compilation, selection) =
+                crate::extension::build::patch_partial_with_plan(&args.source_dir, &format, files)
+                    .map_err(|source| {
+                        bootstrap_failure(&args, "extension_compile_failed", format!("{source:#}"))
+                    })?;
+            (compilation, Some(selection))
         }
-    }
-    let compilation = crate::extension::build::patch_with_context(
-        &args.source_dir,
-        args.source_version,
-        args.base_source.as_deref(),
-        args.extension_source.as_deref(),
-        args.source_cfe.as_deref(),
-        edt.map(crate::conversion::PreparedEdtImport::empty_subsystem_command_interfaces),
-    )
-    .map_err(|source| {
-        let Some(failures) = source.downcast_ref::<crate::extension::build::BuildFailures>() else {
-            return bootstrap_failure(&args, "extension_compile_failed", format!("{source:#}"));
-        };
-        let mut errors = vec![diagnostic("extension_compile_failed", failures.summary())];
-        errors.extend(failures.issues.iter().map(|issue| CfDiagnostic {
-            code: issue.code,
-            message: issue.message.clone(),
-            element: Some(issue.element.clone()),
-            expected: None,
-            actual: None,
-        }));
-        bootstrap_failure_many(&args, errors)
-    })?;
+        None => {
+            let compilation =
+                crate::extension::build::patch_with_plan(&args.source_dir, &format).map_err(
+                    |source| {
+                        bootstrap_failure(&args, "extension_compile_failed", format!("{source:#}"))
+                    },
+                )?;
+            (compilation, None)
+        }
+    };
     let storage_entries = compilation.patch.len();
     let limits = limits_for_len(compilation.retained)
         .map_err(|message| bootstrap_failure(&args, "source_tree_invalid", message))?;
@@ -1044,7 +1103,18 @@ fn bootstrap_extension(
         .map_err(|source| {
             bootstrap_failure(&args, "extension_publish_failed", format!("{source:#}"))
         })?;
+    let merge_settings_written = if let (Some(ms_path), Some(selection)) =
+        (args.merge_settings.as_deref(), partial_selection.as_ref())
+    {
+        crate::mssql::partial_cf::write_merge_settings(ms_path, selection).map_err(|source| {
+            bootstrap_failure(&args, "merge_settings_write_failed", format!("{source:#}"))
+        })?;
+        Some(display_path(ms_path))
+    } else {
+        None
+    };
     Ok(CfCommandReport::Bootstrap(CfBootstrapReport {
+        format: Some(format),
         schema_version: REPORT_SCHEMA_VERSION,
         command: "bootstrap",
         ok: true,
@@ -1060,24 +1130,86 @@ fn bootstrap_extension(
         metadata_files: compilation.metadata_files,
         asset_files: compilation.asset_files,
         non_source_files: compilation.non_source_files,
-        materialized_form_assets: compilation.materialized_form_assets,
         storage_entries,
+        partial: partial_files.map(|_| true),
+        merge_settings: merge_settings_written,
         publication: Some(CfBootstrapPublicationReport {
             bytes_written: publication.write.bytes_written,
             entries_written: publication.write.entries_written,
             entries_validated: publication.validation.entries_validated,
         }),
-        warnings: compilation
-            .warnings
-            .into_iter()
-            .map(|issue| CfDiagnostic {
-                code: issue.code,
-                message: issue.message,
-                element: Some(issue.element),
-                expected: None,
-                actual: None,
-            })
-            .collect(),
+        errors: Vec::new(),
+    }))
+}
+
+/// `cf bootstrap --partial`: compile only the selected objects against the
+/// full tree's `ConfigIndex`, emitting a minimal Format15 CF container and
+/// optional `MergeSettings.xml`.
+fn bootstrap_partial_cf(
+    args: CfBootstrapArgs,
+    storage_profile: StorageProfileId,
+    partial_files: &[String],
+    format: Option<FormatPlan>,
+) -> Result<CfCommandReport, CfCommandError> {
+    let (patch, retained, selection) = crate::mssql::partial_cf::partial_base_free_patch_for(
+        &args.source_dir,
+        args.source_version,
+        partial_files,
+        format.as_ref(),
+    )
+    .map_err(|source| {
+        bootstrap_failure(&args, "partial_compile_failed", format!("{source:#}"))
+    })?;
+    let storage_entries = patch.len();
+    let limits = limits_for_len(retained)
+        .map_err(|message| bootstrap_failure(&args, "source_tree_invalid", message))?;
+    let revision = Revision::Format15;
+    let mut cf_profile = BootstrapCfProfile::new(revision, args.storage_version, storage_profile)
+        .with_reserved(args.reserved);
+    if let Some(page_size) = args.page_size {
+        cf_profile = cf_profile.with_page_size(page_size);
+    }
+    let publication =
+        publish_bootstrap_patch_new(patch, cf_profile, &args.output, limits).map_err(|source| {
+            bootstrap_failure(
+                &args,
+                "bootstrap_publish_failed",
+                format!("failed to publish partial CF: {source}"),
+            )
+        })?;
+    let merge_settings_written = if let Some(ms_path) = args.merge_settings.as_deref() {
+        crate::mssql::partial_cf::write_merge_settings(ms_path, &selection).map_err(|source| {
+            bootstrap_failure(&args, "merge_settings_write_failed", format!("{source:#}"))
+        })?;
+        Some(display_path(ms_path))
+    } else {
+        None
+    };
+    Ok(CfCommandReport::Bootstrap(CfBootstrapReport {
+        format,
+        schema_version: REPORT_SCHEMA_VERSION,
+        command: "bootstrap",
+        ok: true,
+        source_dir: display_path(&args.source_dir),
+        output: display_path(&args.output),
+        source_version: args.source_version.as_str(),
+        target_profile: args.target_profile,
+        revision: revision_name(revision),
+        storage_version: args.storage_version,
+        page_size: args.page_size,
+        reserved: args.reserved,
+        source_files: selection.selected_files.len(),
+        metadata_files: selection.selected_descriptors.len() + 1,
+        asset_files: 0,
+        non_source_files: 0,
+        storage_entries,
+        partial: Some(true),
+        merge_settings: merge_settings_written,
+        publication: Some(CfBootstrapPublicationReport {
+            bytes_written: publication.write.bytes_written,
+            entries_written: publication.write.entries_written,
+            entries_validated: publication.validation.entries_validated,
+        }),
         errors: Vec::new(),
     }))
 }
@@ -1087,16 +1219,19 @@ fn bootstrap_extension(
 fn bootstrap_base_free(
     args: CfBootstrapArgs,
     storage_profile: StorageProfileId,
+    format: Option<FormatPlan>,
 ) -> Result<CfCommandReport, CfCommandError> {
-    let (patch, retained, _) = crate::mssql::base_free_cf::bootstrap_patch(
-        &args.source_dir,
-        args.source_version,
-        Vec::new(),
-    )
-    .map_err(|source| {
-        bootstrap_failure(&args, "base_free_compile_failed", format!("{source:#}"))
-    })?;
-    let storage_entries = patch.len();
+    let deferred = crate::mssql::parent_configuration_spool::DeferredVendorParents::discover(&args.source_dir)
+        .map_err(|error| bootstrap_failure(&args, "vendor_parent_inventory_failed", format!("{error:#}")))?;
+    let parent_ids = deferred.ids();
+    let (patch, retained) =
+        crate::mssql::base_free_cf::base_free_patch_with_deferred_parents(
+            &args.source_dir, args.source_version, format.as_ref(), &parent_ids,
+        )
+            .map_err(|source| {
+                bootstrap_failure(&args, "base_free_compile_failed", format!("{source:#}"))
+            })?;
+    let storage_entries = patch.len() + parent_ids.len();
     let limits = limits_for_len(retained)
         .map_err(|message| bootstrap_failure(&args, "source_tree_invalid", message))?;
     // Always the unpaged format15: 8.3.27.2214 refuses the bootstrap
@@ -1108,15 +1243,30 @@ fn bootstrap_base_free(
     if let Some(page_size) = args.page_size {
         cf_profile = cf_profile.with_page_size(page_size);
     }
-    let publication = publish_bootstrap_patch_new(patch, cf_profile, &args.output, limits)
-        .map_err(|source| {
-            bootstrap_failure(
-                &args,
-                "bootstrap_publish_failed",
-                format!("failed to publish bootstrap CF: {source}"),
-            )
-        })?;
+    let publication = if deferred.is_empty() {
+        publish_bootstrap_patch_new(patch, cf_profile, &args.output, limits)
+    } else {
+        if std::fs::symlink_metadata(&args.output).is_ok() {
+            return Err(bootstrap_failure(&args, "bootstrap_publish_failed", "CF destination already exists".to_owned()));
+        }
+        let (_, ordinary_source_bytes) =
+            crate::mssql::base_free_cf::scan_file_backed_xml_source(&args.source_dir, &deferred)
+                .map_err(|error| bootstrap_failure(&args, "source_tree_invalid", format!("{error:#}")))?;
+        let mut spools = deferred.spool_at(&args.output)
+            .map_err(|error| bootstrap_failure(&args, "vendor_parent_spool_failed", format!("{error:#}")))?;
+        ibcmd_cf::bootstrap::publish_bootstrap_with_file_parents_from_compiled_xml_new(
+            patch, cf_profile, &args.output, limits, ordinary_source_bytes, spools.take_rows(),
+        )
+    }
+    .map_err(|source| {
+        bootstrap_failure(
+            &args,
+            "bootstrap_publish_failed",
+            format!("failed to publish bootstrap CF: {source}"),
+        )
+    })?;
     Ok(CfCommandReport::Bootstrap(CfBootstrapReport {
+        format,
         schema_version: REPORT_SCHEMA_VERSION,
         command: "bootstrap",
         ok: true,
@@ -1132,113 +1282,14 @@ fn bootstrap_base_free(
         metadata_files: 0,
         asset_files: 0,
         non_source_files: 0,
-        materialized_form_assets: Vec::new(),
         storage_entries,
+        partial: None,
+        merge_settings: None,
         publication: Some(CfBootstrapPublicationReport {
             bytes_written: publication.write.bytes_written,
             entries_written: publication.write.entries_written,
             entries_validated: publication.validation.entries_validated,
         }),
-        warnings: Vec::new(),
-        errors: Vec::new(),
-    }))
-}
-
-/// The platforms whose packages seed an external build (`load::seed`).
-const EXTERNAL_TARGET_PROFILE: &str = "platform-8.3.27.2214";
-const EXTERNAL_85_TARGET_PROFILE: &str = "platform-8.5.1.1150";
-
-/// `.epf`/`.erf` from the external tree alone (issue #438): the compiled
-/// load onto a seed package given the tree's identities
-/// (`crate::load::build_external`), verified by exporting it back.
-fn bootstrap_external(
-    mut args: CfBootstrapArgs,
-    target_unspecified: bool,
-) -> Result<CfCommandReport, CfCommandError> {
-    use crate::legacy_version::InfobaseConfigSourceVersion;
-    let modern = args.source_version == InfobaseConfigSourceVersion::V2_21;
-    let target = if modern {
-        EXTERNAL_85_TARGET_PROFILE
-    } else {
-        EXTERNAL_TARGET_PROFILE
-    };
-    let unmeasured = [
-        (
-            modern
-                && args
-                    .platform
-                    .and_then(|spec| spec.platform().profile())
-                    .is_some_and(|profile| profile.id.as_str() != target),
-            "--platform",
-        ),
-        (
-            !target_unspecified && args.target_profile != target,
-            "--target-profile",
-        ),
-        (args.profile_dir.is_some(), "--profile-dir"),
-        (args.revision == Some(CfRevision::Format15), "--revision"),
-        (args.storage_version != 5, "--storage-version"),
-        (args.page_size.is_some(), "--page-size"),
-        (args.reserved != 0, "--reserved"),
-    ]
-    .into_iter()
-    .filter_map(|(given, option)| given.then_some(option))
-    .collect::<Vec<_>>();
-    if !unmeasured.is_empty() {
-        return Err(bootstrap_failure(
-            &args,
-            "bootstrap_option_not_supported",
-            format!(
-                "unsupported external bootstrap options for {} on {target}: {}",
-                args.source_version.as_str(),
-                unmeasured.join(", ")
-            ),
-        ));
-    }
-    args.target_profile = target.to_owned();
-    if args.output.exists() {
-        return Err(bootstrap_failure(
-            &args,
-            "output_exists",
-            format!("`{}` already exists", args.output.display()),
-        ));
-    }
-    let loaded = crate::load::build_external(&args.source_dir, &args.output, args.source_version)
-        .map_err(|error| bootstrap_failure(&args, "base_free_compile_failed", error.to_string()))?
-        .ok_or_else(|| {
-            bootstrap_failure(
-                &args,
-                "bootstrap_package_invalid",
-                "the source holds no external data processor or report root".to_owned(),
-            )
-        })?;
-    let bytes_written = fs::metadata(&args.output)
-        .map(|meta| meta.len())
-        .unwrap_or(0);
-    Ok(CfCommandReport::Bootstrap(CfBootstrapReport {
-        schema_version: REPORT_SCHEMA_VERSION,
-        command: "bootstrap",
-        ok: true,
-        source_dir: display_path(&args.source_dir),
-        output: display_path(&args.output),
-        source_version: args.source_version.as_str(),
-        target_profile: args.target_profile,
-        revision: "external",
-        storage_version: args.storage_version,
-        page_size: args.page_size,
-        reserved: args.reserved,
-        source_files: loaded.applied.len(),
-        metadata_files: 0,
-        asset_files: 0,
-        non_source_files: 0,
-        materialized_form_assets: Vec::new(),
-        storage_entries: loaded.compiled_objects.len(),
-        publication: Some(CfBootstrapPublicationReport {
-            bytes_written,
-            entries_written: 0,
-            entries_validated: 0,
-        }),
-        warnings: Vec::new(),
         errors: Vec::new(),
     }))
 }
@@ -1251,135 +1302,15 @@ fn bootstrap_failure(
     bootstrap_failure_many(args, vec![diagnostic(code, message)])
 }
 
-struct BootstrapTreeCounts {
-    source_files: usize,
-    metadata_files: usize,
-    asset_files: usize,
-    non_source_files: usize,
-}
-
-struct BootstrapTreeValidationError {
-    code: &'static str,
-    path: String,
-    message: String,
-}
-
-fn inspect_bootstrap_source_tree(
-    tree: &ibcmd_xml::source_tree::SourceTree,
-) -> Result<BootstrapTreeCounts, BootstrapTreeValidationError> {
-    use crate::compiler::families::assets::SourceAssetRegistry;
-    use ibcmd_xml::{AttributeKind, XmlNode, XmlReader};
-
-    const MANIFEST_PATH: &str = "ConfigDumpInfo.xml";
-    const MANIFEST_ROOT: &str = "ConfigDumpInfo";
-    const MANIFEST_NS: &str = "http://v8.1c.ru/8.3/xcf/dumpinfo";
-
-    let mut owners: Vec<(String, String)> = Vec::new();
-    let mut consumed = std::collections::BTreeSet::<usize>::new();
-    let mut metadata_files = 0usize;
-    let mut non_source_files = 0usize;
-
-    for (index, entry) in tree.entries().iter().enumerate() {
-        let path = entry.path().as_str();
-        if !path.to_ascii_lowercase().ends_with(".xml") {
-            continue;
-        }
-        let Ok(doc) = XmlReader::from_slice(entry.bytes()) else {
-            continue;
-        };
-        let root = doc.root();
-        let prefix = root.name().prefix();
-        let ns = root.attributes().iter().find_map(|attr| match attr.kind() {
-            AttributeKind::Namespace(declared) if declared.as_deref() == prefix => {
-                Some(attr.value())
-            }
-            _ => None,
-        });
-        let is_manifest_root = root.name().local() == MANIFEST_ROOT && ns == Some(MANIFEST_NS);
-        if path == MANIFEST_PATH && !is_manifest_root {
-            return Err(BootstrapTreeValidationError {
-                code: "non_source_document_mismatch",
-                path: path.to_owned(),
-                message: format!(
-                    "`{MANIFEST_PATH}` is reserved for the export inventory manifest, but this document's root element is `{}`",
-                    root.name().raw()
-                ),
-            });
-        }
-        if path != MANIFEST_PATH && is_manifest_root {
-            return Err(BootstrapTreeValidationError {
-                code: "non_source_document_mismatch",
-                path: path.to_owned(),
-                message: format!(
-                    "export inventory manifest root `{{{MANIFEST_NS}}}{MANIFEST_ROOT}` is only valid at `{MANIFEST_PATH}`"
-                ),
-            });
-        }
-        if is_manifest_root {
-            non_source_files += 1;
-            consumed.insert(index);
-            continue;
-        }
-        if root.name().local() == "MetaDataObject" {
-            let family = root.children().iter().find_map(|node| match node {
-                XmlNode::Element(el) => Some(el.name().local().to_owned()),
-                _ => None,
-            });
-            if let Some(family) = family {
-                let owner_dir = if family == "Configuration" {
-                    String::new()
-                } else {
-                    path.strip_suffix(".xml").unwrap_or(path).to_owned()
-                };
-                owners.push((family, owner_dir));
-                metadata_files += 1;
-                consumed.insert(index);
-            }
-        }
-    }
-
-    let registry = SourceAssetRegistry;
-    let mut asset_files = 0usize;
-    for (index, entry) in tree.entries().iter().enumerate() {
-        if consumed.contains(&index) {
-            continue;
-        }
-        let path = entry.path().as_str();
-        let matched = owners.iter().any(|(family, owner_dir)| {
-            if owner_dir.is_empty() {
-                // Configuration routes include Ext/ and have no owner directory.
-                // The child asset fallback must not admit arbitrary root files.
-                return registry.route_by_relative_path(family, path).is_some();
-            }
-            path.strip_prefix(owner_dir.as_str())
-                .and_then(|rest| rest.strip_prefix('/'))
-                .is_some_and(|rel| {
-                    registry.route_by_relative_path(family, rel).is_some()
-                        || rel.starts_with("Ext/")
-                })
-        });
-        if matched {
-            asset_files += 1;
-        } else {
-            return Err(BootstrapTreeValidationError {
-                code: "unconsumed_source",
-                path: path.to_owned(),
-                message: format!("unconsumed source file `{path}`"),
-            });
-        }
-    }
-
-    Ok(BootstrapTreeCounts {
-        source_files: tree.entries().len(),
-        metadata_files,
-        asset_files,
-        non_source_files,
-    })
-}
-
-fn bootstrap_source_validation_failure(
+/// Renders a [`BootstrapCompileError`] as two report entries: the stable
+/// `bootstrap_compile_failed` umbrella every consumer already keys on, followed
+/// by the typed record naming the structural rule that rejected the tree, the
+/// exact source file, and — where the rule compares two sets — what was
+/// required against what was found.  Without the second entry the report only
+/// says that compilation failed, not what or where.
+fn bootstrap_compile_failure(
     args: &CfBootstrapArgs,
-    error: &BootstrapTreeValidationError,
+    error: &BootstrapCompileError,
 ) -> CfCommandError {
     bootstrap_failure_many(
         args,
@@ -1387,42 +1318,34 @@ fn bootstrap_source_validation_failure(
             diagnostic(
                 "bootstrap_compile_failed",
                 format!(
-                    "source tree cannot be bootstrapped: {}. \
+                    "source tree cannot be bootstrapped: {error}. \
+                     This command used the limited legacy bootstrap compiler. \
                      For native XML trees, try \
                      ibcmd-rs cf bootstrap --base-free --platform <version> <source-dir> <output.cf>. \
                      The --base-free option requires a build from sources newer than v0.4.0; \
                      published v0.4.0 lacks this option. \
-                     The following diagnostics retain the exact rejected file and rule.",
-                    error.message
+                     The following diagnostics retain the exact rejected file and rule."
                 ),
             ),
             CfDiagnostic {
-                code: error.code,
-                message: error.message.clone(),
-                element: Some(error.path.clone()),
-                expected: None,
-                actual: None,
+                code: error.code(),
+                message: error.to_string(),
+                element: error.source_path().map(str::to_owned),
+                expected: error.expected(),
+                actual: error.actual(),
             },
         ],
     )
 }
 
-// Native 8.5.4.2072 rejects the paged format16 writer's output on load.
-// Keep an explicit container choice independent of the XML selector.
-fn bootstrap_revision(args: &CfBootstrapArgs) -> Revision {
-    use crate::legacy_version::InfobaseConfigSourceVersion;
-    match args.revision {
-        Some(CfRevision::Format15) => Revision::Format15,
-        Some(CfRevision::Format16) => Revision::Format16,
-        None if args.source_version == InfobaseConfigSourceVersion::V2_22 => Revision::Format15,
-        None => Revision::Format16,
-    }
-}
-
 fn bootstrap_failure_many(args: &CfBootstrapArgs, errors: Vec<CfDiagnostic>) -> CfCommandError {
-    let revision = bootstrap_revision(args);
+    let revision = match args.revision {
+        CfRevision::Format15 => Revision::Format15,
+        CfRevision::Format16 => Revision::Format16,
+    };
     CfCommandError {
         report: Box::new(CfCommandReport::Bootstrap(CfBootstrapReport {
+            format: None,
             schema_version: REPORT_SCHEMA_VERSION,
             command: "bootstrap",
             ok: false,
@@ -1438,16 +1361,16 @@ fn bootstrap_failure_many(args: &CfBootstrapArgs, errors: Vec<CfDiagnostic>) -> 
             metadata_files: 0,
             asset_files: 0,
             non_source_files: 0,
-            materialized_form_assets: Vec::new(),
             storage_entries: 0,
+            partial: args.partial.then_some(true),
+            merge_settings: None,
             publication: None,
-            warnings: Vec::new(),
             errors,
         })),
     }
 }
 
-fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
+fn export(mut args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
     let profile = profile_report_values(&args.profile, args.compression);
     let source_profile = StorageProfileId::parse(&args.profile).map_err(|source| {
         export_failure(
@@ -1475,12 +1398,24 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
             crate::update::interrupted(&args.output_dir),
         ));
     }
+    let archive = decode_packed_archive(source, limits, source_profile).map_err(|source| {
+        export_failure(&args, profile.clone(), "invalid_archive", format!("failed to read packed CF archive: {source}"))
+    })?;
+    let explicit = args.requested_version.map(crate::platform::for_xml_version).transpose()
+        .map_err(|e| export_failure(&args, profile.clone(), "format_conflict", e.to_string()))?.or(args.platform);
+    let format = FormatResolver::export(&archive, limits, explicit)
+        .map_err(|e| export_failure(&args, profile.clone(), "format_resolution_failed", format!("{e:#}")))?;
+    if let Some(plan) = &format {
+        args.source_version = plan.platform.xml_version();
+        crate::platform::note_export_platform(plan.platform);
+    }
     if args.update
         && !args.fail_on_opaque
         && let Some(summary) =
             crate::update::already_current(&args.output_dir, &args.input, args.source_version)
     {
         return Ok(CfCommandReport::Export(CfExportReport {
+            format,
             schema_version: REPORT_SCHEMA_VERSION,
             command: "export",
             ok: true,
@@ -1493,14 +1428,6 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
             errors: Vec::new(),
         }));
     }
-    let archive = decode_packed_archive(source, limits, source_profile).map_err(|source| {
-        export_failure(
-            &args,
-            profile.clone(),
-            "invalid_archive",
-            format!("failed to read packed CF archive: {source}"),
-        )
-    })?;
     let overwrite = args.overwrite || args.update;
     let write_index = args.index || args.update;
     let mut update = None;
@@ -1553,6 +1480,7 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
                     )
                 })?;
                 return Ok(CfCommandReport::Export(CfExportReport {
+                    format,
                     schema_version: REPORT_SCHEMA_VERSION,
                     command: "export",
                     ok: true,
@@ -1592,71 +1520,87 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
     };
     // An external data processor/report (.epf/.erf) is the same container
     // family; the adapter answers `None` for configurations and extensions.
-    if args.base_source.is_some() && !crate::extension::is_extension(&archive) {
-        return Err(export_failure(
-            &args,
-            profile.clone(),
-            "export_failed",
-            "--base-source requires an extension (.cfe)".to_owned(),
-        ));
-    }
-    if let Some(base_source) = &args.base_source {
-        crate::extension::base_context::require_separate_destination(base_source, &target)
-            .map_err(|source| {
-                export_failure(
-                    &args,
-                    profile.clone(),
-                    "export_failed",
-                    format!("{source:#}"),
-                )
-            })?;
-    }
-    let external = crate::external::export::export_if_external(
-        &archive,
-        &target,
-        overwrite,
-        args.source_version,
-    )
-    .map_err(|source| {
-        export_failure(
-            &args,
-            profile.clone(),
-            "export_failed",
-            format!("failed to export external object: {source:#}"),
-        )
-    })?;
-    let is_external = external.is_some();
-    let export = match external {
-        Some(report) => report,
-        None => crate::extension::export_packed_cf_archive_with_base(
-            archive,
+    let external = if args.stream_stdout {
+        None
+    } else {
+        crate::external::export::export_if_external(
+            &archive,
             &target,
             overwrite,
             args.source_version,
-            args.base_source.as_deref(),
         )
         .map_err(|source| {
             export_failure(
                 &args,
                 profile.clone(),
                 "export_failed",
-                format!("failed to export CF storage image: {source:#}"),
+                format!("failed to export external object: {source:#}"),
             )
-        })?,
+        })?
+    };
+    let export = match external {
+        Some(report) => report,
+        None => {
+            let run_export = || {
+                crate::mssql_dump::with_source_file_selection(args.only_files.clone(), || {
+                    crate::extension::export_packed_cf_archive_to_source(
+                        archive,
+                        &target,
+                        overwrite,
+                        args.source_version,
+                    )
+                })
+            };
+            let result = if args.stream_stdout {
+                crate::mssql_dump::model_export::set_quiet_summaries(true);
+                let sink = std::sync::Arc::new(StdoutFrameSink::new(target.clone()));
+                let res = crate::mssql_dump::with_output_file_sink(
+                    std::sync::Arc::clone(&sink) as std::sync::Arc<dyn crate::mssql_dump::FileSink>,
+                    run_export,
+                );
+                let _ = sink.flush();
+                res
+            } else {
+                run_export()
+            };
+            result.map_err(|source| {
+                export_failure(
+                    &args,
+                    profile.clone(),
+                    "export_failed",
+                    format!("failed to export CF storage image: {source:#}"),
+                )
+            })?
+        }
     };
 
     let mut export = export;
-    let missing_root = !is_external
-        && !export.storage.entries.iter().any(|entry| {
-            entry.disposition == ibcmd_cf::export::StorageExportDisposition::Supported
-                && entry
-                    .outputs
-                    .iter()
-                    .any(|output| output == "Configuration.xml")
-        });
-    if (args.fail_on_opaque && (export.storage.opaque > 0 || export.storage.failed > 0))
-        || missing_root
+    if format.is_some() && export.storage.failed == 0
+        && (args.only_files.is_empty() || args.only_files.iter().any(|name| name == Path::new("Configuration.xml")))
+        && !export.storage.entries.iter().any(|entry| entry.outputs.iter().any(|p| p == "Configuration.xml"))
     {
+        if let Some(aside) = &aside {
+            let _ = std::fs::remove_dir_all(aside);
+        }
+        export.output_dir = args.output_dir.clone();
+        return Err(CfCommandError {
+            report: Box::new(CfCommandReport::Export(CfExportReport {
+                format,
+                schema_version: REPORT_SCHEMA_VERSION,
+                command: "export",
+                ok: false,
+                input: display_path(&args.input),
+                output_dir: display_path(&args.output_dir),
+                source_version: args.source_version.as_str(),
+                profile,
+                export: Some(export),
+                update,
+                errors: vec![diagnostic("configuration_not_exported",
+                    "resolved CF did not produce Configuration.xml".into())],
+            })),
+        });
+    }
+    if args.fail_on_opaque && (export.storage.opaque > 0 || export.storage.failed > 0) {
         // Full update exports are still isolated here: neither the original
         // tree nor its index has changed. Keep every per-entry reason in the
         // report even when the rejected temporary export is removed.
@@ -1665,34 +1609,7 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
         }
         export.output_dir = args.output_dir.clone();
         let mut errors = Vec::new();
-        if missing_root {
-            let reason = export
-                .storage
-                .entries
-                .iter()
-                .find(|entry| {
-                    entry.disposition != ibcmd_cf::export::StorageExportDisposition::Supported
-                        && (entry
-                            .outputs
-                            .iter()
-                            .any(|output| output == "Configuration.xml")
-                            || entry.message.is_some())
-                })
-                .and_then(|entry| {
-                    entry
-                        .message
-                        .as_deref()
-                        .map(|msg| format!(" ({}: {msg})", entry.logical_name))
-                })
-                .unwrap_or_default();
-            errors.push(diagnostic(
-                "missing_root_descriptor",
-                format!(
-                    "CF export did not produce Configuration.xml{reason}; see export.storage.entries for names and reasons"
-                ),
-            ));
-        }
-        if args.fail_on_opaque && export.storage.opaque > 0 {
+        if export.storage.opaque > 0 {
             errors.push(diagnostic(
                 "opaque_export_refused",
                 format!(
@@ -1712,6 +1629,7 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
         }
         return Err(CfCommandError {
             report: Box::new(CfCommandReport::Export(CfExportReport {
+                format,
                 schema_version: REPORT_SCHEMA_VERSION,
                 command: "export",
                 ok: false,
@@ -1759,7 +1677,17 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
         ));
     }
     let failed = export.storage.failed;
+    if failed == 0 && args.write_format && let Some(plan) = &format {
+        let path = args.output_dir.join(crate::format_resolver::MANIFEST);
+        let write = || -> anyhow::Result<()> {
+            let mut file = OpenOptions::new().write(true).create_new(true).open(&path)?;
+            file.write_all(&serde_json::to_vec_pretty(&plan.manifest)?)?;
+            Ok(())
+        };
+        write().map_err(|e| export_failure(&args, profile.clone(), "format_manifest_failed", format!("{e:#}")))?;
+    }
     let mut report = CfExportReport {
+        format,
         schema_version: REPORT_SCHEMA_VERSION,
         command: "export",
         ok: failed == 0,
@@ -1781,6 +1709,56 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
         });
     }
     Ok(CfCommandReport::Export(report))
+}
+
+/// Binary stdout framing sink for `cf export --stream-stdout`:
+/// File frame:   `[1u8][u32 LE path_len][utf8 path with '/'][u64 LE data_len][data bytes]`
+/// Report frame: `[2u8][u32 LE json_len][json bytes]` (emitted by main after export completes).
+struct StdoutFrameSink {
+    base_dir: PathBuf,
+    writer: std::sync::Mutex<std::io::BufWriter<std::io::Stdout>>,
+}
+
+impl StdoutFrameSink {
+    fn new(base_dir: PathBuf) -> Self {
+        Self {
+            base_dir,
+            writer: std::sync::Mutex::new(std::io::BufWriter::with_capacity(
+                1 << 20,
+                std::io::stdout(),
+            )),
+        }
+    }
+
+    fn flush(&self) -> anyhow::Result<()> {
+        let mut w = self
+            .writer
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        w.flush()?;
+        Ok(())
+    }
+}
+
+impl crate::mssql_dump::FileSink for StdoutFrameSink {
+    fn accept(&self, path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+        let rel = path.strip_prefix(&self.base_dir).unwrap_or(path);
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        let rel_bytes = rel_str.as_bytes();
+        let path_len = u32::try_from(rel_bytes.len())
+            .map_err(|_| anyhow::anyhow!("relative path too long: {}", rel_str))?;
+        let data_len = bytes.len() as u64;
+        let mut w = self
+            .writer
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        w.write_all(&[1u8])?;
+        w.write_all(&path_len.to_le_bytes())?;
+        w.write_all(rel_bytes)?;
+        w.write_all(&data_len.to_le_bytes())?;
+        w.write_all(bytes)?;
+        Ok(())
+    }
 }
 
 /// A full update's tree replaced by the export made aside; refused, the tree
@@ -1809,6 +1787,7 @@ fn export_failure(
 ) -> CfCommandError {
     CfCommandError {
         report: Box::new(CfCommandReport::Export(CfExportReport {
+            format: None,
             schema_version: REPORT_SCHEMA_VERSION,
             command: "export",
             ok: false,
@@ -1858,7 +1837,6 @@ struct OverlaySource {
 
 struct CliOverlayCodec<'a> {
     sources: BTreeMap<&'a str, &'a OverlaySource>,
-    is_extension: bool,
 }
 
 impl OverlayCodec for CliOverlayCodec<'_> {
@@ -1875,22 +1853,12 @@ impl OverlayCodec for CliOverlayCodec<'_> {
             .copied()
             .ok_or_else(|| format!("no source was retained for `{key}`"))?;
         let packed = match source.family {
-            OverlaySourceFamily::Module => Err(anyhow::anyhow!(
-                "{} source unexpectedly requested a base entry",
-                source.family.label()
-            )),
-            OverlaySourceFamily::RawAsset | OverlaySourceFamily::CompiledAsset => {
-                Err(anyhow::anyhow!(
-                    "{} source unexpectedly requested a base entry",
-                    source.family.label()
-                ))
-            }
             OverlaySourceFamily::MetadataXml => {
-                compile_or_patch_descriptor_blob(base.packed_payload(), &source.bytes, None)
+                pack_simple_metadata_blob_from_xml(base.packed_payload(), &source.bytes)
                     .map(|packed| packed.blob)
             }
             OverlaySourceFamily::CommonModuleXml => {
-                compile_common_module_descriptor_blob(base.packed_payload(), &source.bytes)
+                pack_common_module_metadata_blob_from_xml(base.packed_payload(), &source.bytes)
                     .map(|packed| packed.blob)
             }
             OverlaySourceFamily::CommandInterface => {
@@ -1901,6 +1869,12 @@ impl OverlayCodec for CliOverlayCodec<'_> {
                 pack_form_body_blob_from_form_xml(base.packed_payload(), &source.bytes, None)
                     .map(|packed| packed.blob)
             }
+            OverlaySourceFamily::Module
+            | OverlaySourceFamily::RawAsset
+            | OverlaySourceFamily::CompiledAsset => Err(anyhow::anyhow!(
+                "{} source unexpectedly requested a base entry",
+                source.family.label()
+            )),
         };
         packed.map_err(|error| format!("{error:#}"))
     }
@@ -1912,23 +1886,6 @@ impl OverlayCodec for CliOverlayCodec<'_> {
     ) -> Result<Vec<u8>, String> {
         patch_versions_blob_bytes_allowing_additions(base.packed_payload(), changed_keys, true)
             .map(|patched| patched.blob)
-            .map_err(|error| format!("{error:#}"))
-    }
-
-    fn requires_versions(&self) -> bool {
-        !self.is_extension
-    }
-
-    fn updates_configinfo(&self) -> bool {
-        self.is_extension
-    }
-
-    fn update_configinfo(
-        &mut self,
-        base: &StorageEntry,
-        changed_entries: &[(String, Vec<u8>)],
-    ) -> Result<Vec<u8>, String> {
-        crate::load::update_configinfo_entry(base, changed_entries)
             .map_err(|error| format!("{error:#}"))
     }
 }
@@ -2063,20 +2020,11 @@ fn overlay(args: CfOverlayArgs) -> Result<CfCommandReport, CfCommandError> {
             format!("failed to decode base CF archive: {source}"),
         )
     })?;
-    let has_entry = |name: &str| {
-        archive
-            .image()
-            .entries()
-            .iter()
-            .any(|entry| entry.logical_key().as_str() == name)
-    };
-    let is_extension = !has_entry("versions") && has_entry("configinfo") && !has_entry("root");
     let mut codec = CliOverlayCodec {
         sources: sources
             .iter()
             .map(|source| (source.key.as_str(), source))
             .collect(),
-        is_extension,
     };
     let published = publish_overlay_new(&archive, &patch, &mut codec, &args.output, limits)
         .map_err(|source| overlay_publish_failure(&args, profile.clone(), &source))?;
@@ -2824,7 +2772,8 @@ mod tests {
     fn archive_report(report: CfCommandReport) -> CfReport {
         match report {
             CfCommandReport::Archive(report) => report,
-            CfCommandReport::Bootstrap(_)
+            CfCommandReport::Resolve(_)
+            | CfCommandReport::Bootstrap(_)
             | CfCommandReport::Extract(_)
             | CfCommandReport::Export(_)
             | CfCommandReport::Overlay(_)
@@ -2837,7 +2786,8 @@ mod tests {
     fn archive_error(report: &CfCommandReport) -> &CfReport {
         match report {
             CfCommandReport::Archive(report) => report,
-            CfCommandReport::Bootstrap(_)
+            CfCommandReport::Resolve(_)
+            | CfCommandReport::Bootstrap(_)
             | CfCommandReport::Extract(_)
             | CfCommandReport::Export(_)
             | CfCommandReport::Overlay(_)
@@ -3028,21 +2978,22 @@ mod tests {
         let source = temp.source_tree();
         let output = temp.0.join("configuration.cf");
         let args = || CfBootstrapArgs {
-            source_limits: Default::default(),
+            requested_version: None,
             source_dir: source.clone(),
             output: output.clone(),
             platform: None,
             source_version: crate::legacy_version::InfobaseConfigSourceVersion::V2_20,
-            base_source: None,
-            extension_source: None,
-            source_cfe: None,
             target_profile: "platform-8.3.27.1989".to_owned(),
             profile_dir: None,
-            revision: None,
+            revision: CfRevision::Format16,
             storage_version: 5,
             page_size: None,
             reserved: 0,
             base_free: false,
+            partial: false,
+            files: Vec::new(),
+            list_file: None,
+            merge_settings: None,
         };
         let report = bootstrap_report(
             run(CfArgs {

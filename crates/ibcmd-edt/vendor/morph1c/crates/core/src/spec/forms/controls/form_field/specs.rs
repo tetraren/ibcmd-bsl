@@ -226,7 +226,6 @@ fn build_html_ext_fields() -> Vec<FieldSpec> {
         bl(F_EXT_VERTICAL_STRETCH, "verticalStretch"),
         en(F_EXT_OUTPUT, "output"),
         rf(F_EXT_BORDER_COLOR, "borderColor"),
-        rf(F_EXT_BORDER, "border"),
     ]
 }
 
@@ -237,10 +236,8 @@ fn build_chart_ext_fields() -> Vec<FieldSpec> {
     vec![
         nt(F_EXT_WIDTH, "width"),
         bl(F_EXT_AUTO_MAX_WIDTH, "autoMaxWidth"),
-        nt(F_EXT_MAX_WIDTH, "maxWidth"),
         nt(F_EXT_HEIGHT, "height"),
         bl(F_EXT_AUTO_MAX_HEIGHT, "autoMaxHeight"),
-        nt(F_EXT_MAX_HEIGHT, "maxHeight"),
         bl(F_EXT_HORIZONTAL_STRETCH, "horizontalStretch"),
         bl(F_EXT_VERTICAL_STRETCH, "verticalStretch"),
     ]
@@ -256,10 +253,8 @@ fn build_gantt_chart_ext_fields() -> Vec<FieldSpec> {
     vec![
         nt(F_EXT_WIDTH, "width"),
         bl(F_EXT_AUTO_MAX_WIDTH, "autoMaxWidth"),
-        nt(F_EXT_MAX_WIDTH, "maxWidth"),
         nt(F_EXT_HEIGHT, "height"),
         bl(F_EXT_AUTO_MAX_HEIGHT, "autoMaxHeight"),
-        nt(F_EXT_MAX_HEIGHT, "maxHeight"),
         bl(F_EXT_HORIZONTAL_STRETCH, "horizontalStretch"),
         bl(F_EXT_VERTICAL_STRETCH, "verticalStretch"),
     ]
@@ -296,27 +291,6 @@ fn build_flowchart_ext_fields() -> Vec<FieldSpec> {
         bl(F_EXT_HORIZONTAL_STRETCH, "horizontalStretch"),
         bl(F_EXT_VERTICAL_STRETCH, "verticalStretch"),
         bl(F_EXT_EDIT, "edit"),
-        rf(F_EXT_BORDER_COLOR, "borderColor"),
-    ]
-}
-
-/// extInfo PlannerField (`form:PlannerFieldExtInfo`): геометрия ChartField + `enableStartDrag`
-/// (Bool, Symmetric; EDT-witness Календарь: …verticalStretch→enableStartDrag) + гиперссылки
-/// элементов шкалы времени/измерения (Bool, Symmetric; EDT-witness ДиаграммаОтпусков:
-/// …verticalStretch→timeScaleItemHyperlink→dimensionItemHyperlink). Порядок = EDT-эмиссия.
-fn build_planner_ext_fields() -> Vec<FieldSpec> {
-    vec![
-        nt(F_EXT_WIDTH, "width"),
-        bl(F_EXT_AUTO_MAX_WIDTH, "autoMaxWidth"),
-        nt(F_EXT_MAX_WIDTH, "maxWidth"),
-        nt(F_EXT_HEIGHT, "height"),
-        bl(F_EXT_AUTO_MAX_HEIGHT, "autoMaxHeight"),
-        nt(F_EXT_MAX_HEIGHT, "maxHeight"),
-        bl(F_EXT_HORIZONTAL_STRETCH, "horizontalStretch"),
-        bl(F_EXT_VERTICAL_STRETCH, "verticalStretch"),
-        bl(F_EXT_ENABLE_START_DRAG, "enableStartDrag"),
-        bl(F_EXT_TIME_SCALE_ITEM_HYPERLINK, "timeScaleItemHyperlink"),
-        bl(F_EXT_DIMENSION_ITEM_HYPERLINK, "dimensionItemHyperlink"),
     ]
 }
 
@@ -335,9 +309,6 @@ fn build_progress_ext_fields() -> Vec<FieldSpec> {
         en(F_EXT_PROGRESS_REPRESENTATION, "representation"),
         bl(F_EXT_SHOW_PERCENT, "showPercent"),
         en(F_EXT_ORIENTATION, "orientation"),
-        // borderColor — тип-специфичный хвост (EDT-witness НачальнаяНастройкаПрограммы:
-        // …maxValue→borderColor; Designer Width→BorderColor).
-        rf(F_EXT_BORDER_COLOR, "borderColor"),
     ]
 }
 
@@ -398,8 +369,6 @@ fn build_text_ext_fields() -> Vec<FieldSpec> {
         bl(F_EXT_AUTO_MAX_HEIGHT, "autoMaxHeight"),
         bl(F_EXT_HORIZONTAL_STRETCH, "horizontalStretch"),
         bl(F_EXT_VERTICAL_STRETCH, "verticalStretch"),
-        rf(F_EXT_BACK_COLOR, "backColor"),
-        rf(F_EXT_BORDER_COLOR, "borderColor"),
         en(F_EXT_OUTPUT, "output"),
     ]
 }
@@ -445,7 +414,6 @@ fn build_spreadsheet_ext_fields() -> Vec<FieldSpec> {
         en(F_EXT_POINTER_TYPE, "pointerType"),
         en(F_EXT_VERTICAL_SCROLL_BAR, "verticalScrollBar"),
         en(F_EXT_HORIZONTAL_SCROLL_BAR, "horizontalScrollBar"),
-        bl(F_EXT_BLACK_AND_WHITE_VIEW, "blackAndWhiteView"),
         bl(F_EXT_PROTECTION, "protection"),
         en(F_EXT_SELECTION_SHOW_MODE, "selectionShowMode"),
         en(
@@ -470,9 +438,6 @@ fn build_calendar_ext_fields() -> Vec<FieldSpec> {
         bl(F_EXT_AUTO_MAX_WIDTH, "autoMaxWidth"),
         nt(F_EXT_HEIGHT, "height"),
         bl(F_EXT_AUTO_MAX_HEIGHT, "autoMaxHeight"),
-        // maxHeight — после autoMaxHeight (метамодель #7; EDT-witness Календарь:
-        // height→maxHeight→horizontalStretch).
-        nt(F_EXT_MAX_HEIGHT, "maxHeight"),
         bl(F_EXT_HORIZONTAL_STRETCH, "horizontalStretch"),
         bl(F_EXT_VERTICAL_STRETCH, "verticalStretch"),
         en(F_EXT_CALENDAR_SELECTION_MODE, "selectionMode"),
@@ -622,11 +587,6 @@ fn pdf_document_ext_spec() -> &'static EntitySpec {
     static SPEC: OnceLock<EntitySpec> = OnceLock::new();
     SPEC.get_or_init(|| leak_spec("PDFDocumentFieldExtInfo", build_pdf_document_ext_fields()))
 }
-fn planner_ext_spec() -> &'static EntitySpec {
-    use std::sync::OnceLock;
-    static SPEC: OnceLock<EntitySpec> = OnceLock::new();
-    SPEC.get_or_init(|| leak_spec("PlannerFieldExtInfo", build_planner_ext_fields()))
-}
 
 /// Канонический [`ControlSpec`] вида `ChartField` (лист): общее тело FormField + геометрия
 /// `form:ChartFieldExtInfo`.
@@ -666,19 +626,6 @@ pub fn pdf_document_field() -> &'static ControlSpec {
         kind: "PDFDocumentField",
         properties: form_field_common(),
         ext_info: pdf_document_ext_spec(),
-        container: false,
-    })
-}
-
-/// Канонический [`ControlSpec`] вида `PlannerField` (лист; поле планировщика):
-/// общее тело FormField + геометрия `form:PlannerFieldExtInfo`.
-pub fn planner_field() -> &'static ControlSpec {
-    use std::sync::OnceLock;
-    static SPEC: OnceLock<ControlSpec> = OnceLock::new();
-    SPEC.get_or_init(|| ControlSpec {
-        kind: "PlannerField",
-        properties: form_field_common(),
-        ext_info: planner_ext_spec(),
         container: false,
     })
 }

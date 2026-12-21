@@ -5,14 +5,10 @@ use std::path::Path;
 use std::process::Command;
 
 use anyhow::{Context, Result, anyhow};
-use ibcmd_schema::extension_registry::ExtensionRegistryLayout as L;
 use serde::Serialize;
 
 use crate::cli::MssqlExtensionListArgs;
 use crate::sql::{SqlBackend, SqlExec, SqlOptions, SqlRow};
-
-pub(crate) mod inventory;
-pub(crate) mod update;
 
 const EXTENSION_INFO_MAGIC_8_3_27: [u8; 4] = [0x43, 0xc2, 0x9a, 0x14];
 const SHA1_BYTES: usize = 20;
@@ -182,26 +178,6 @@ impl std::error::Error for ExtensionRegistryDecodeError {}
 pub fn decode_extension_zipped_info(
     bytes: &[u8],
 ) -> std::result::Result<DecodedExtensionZippedInfo, ExtensionRegistryDecodeError> {
-    decode_extension_envelope(bytes, RegistryEnvelope::Sql)
-}
-
-/// The separately measured file registry profile of 8.3.27.2214. The SQL
-/// profile is deliberately unchanged; unknown envelope tags still fail.
-pub(crate) fn decode_file_extension_zipped_info(
-    bytes: &[u8],
-) -> std::result::Result<DecodedExtensionZippedInfo, ExtensionRegistryDecodeError> {
-    decode_extension_envelope(bytes, RegistryEnvelope::File)
-}
-
-enum RegistryEnvelope {
-    Sql,
-    File,
-}
-
-fn decode_extension_envelope(
-    bytes: &[u8],
-    profile: RegistryEnvelope,
-) -> std::result::Result<DecodedExtensionZippedInfo, ExtensionRegistryDecodeError> {
     const BODY_HEADER_BYTES: usize = 15;
     const TRAILER_BYTES: usize = 3;
     let minimum = ENVELOPE_PREFIX_BYTES + BODY_HEADER_BYTES + TRAILER_BYTES;
@@ -217,11 +193,7 @@ fn decode_extension_envelope(
     }
 
     let body = &bytes[ENVELOPE_PREFIX_BYTES..];
-    let valid_header = match profile {
-        RegistryEnvelope::Sql => L::accepts_sql_header(&body[..L::CURRENT_HEADER.len()]),
-        RegistryEnvelope::File => body[..L::CURRENT_HEADER.len()] == L::CURRENT_HEADER,
-    };
-    if !valid_header {
+    if body[..3] != [0xa1, 0x9a, 0x08] {
         return Err(ExtensionRegistryDecodeError::UnsupportedEnvelopeHeader);
     }
     let safe_mode = decode_bool("safe-mode", body[11])?;
@@ -260,58 +232,6 @@ fn decode_extension_envelope(
         safe_mode,
         unsafe_action_protection,
     })
-}
-
-/// Rewrite only the separately encoded registry Version field. The complete
-/// envelope is decoded on both sides; names, security flags and trailer survive.
-pub(crate) fn replace_extension_registry_version(bytes: &[u8], version: &str) -> Result<Vec<u8>> {
-    decode_extension_zipped_info(bytes)?;
-    if version.len() > u8::MAX as usize {
-        anyhow::bail!("extension registry Version exceeds its native encoding");
-    }
-    let range = registry_version_range(bytes);
-    let start = range.start;
-    let end = range.end;
-    let mut output = bytes[..start].to_vec();
-    if version.is_empty() {
-        output.push(L::EMPTY_STRING_MARKER);
-    } else {
-        output.extend([L::UTF8_MARKER, version.len() as u8]);
-        output.extend_from_slice(version.as_bytes());
-    }
-    output.extend_from_slice(&bytes[end..]);
-    let decoded = decode_extension_zipped_info(&output)?;
-    if decoded.version != version {
-        anyhow::bail!("registry Version rewrite failed its decoder");
-    }
-    Ok(output)
-}
-
-/// Restore the original encoded Version field, retaining the current root,
-/// rowversion and flags. UTF-8 and empty fields keep their native bytes.
-pub(crate) fn restore_extension_registry_version(bytes: &[u8], prior: &[u8]) -> Result<Vec<u8>> {
-    decode_extension_zipped_info(bytes)?;
-    let expected = decode_extension_zipped_info(prior)?;
-    let range = registry_version_range(bytes);
-    let previous = registry_version_range(prior);
-    let mut output = bytes[..range.start].to_vec();
-    output.extend_from_slice(&prior[previous]);
-    output.extend_from_slice(&bytes[range.end..]);
-    if decode_extension_zipped_info(&output)?.version != expected.version {
-        anyhow::bail!("registry Version restore failed its decoder");
-    }
-    Ok(output)
-}
-
-// Only called after the full envelope decoder establishes these bounds.
-fn registry_version_range(bytes: &[u8]) -> std::ops::Range<usize> {
-    let units = usize::from(bytes[ENVELOPE_PREFIX_BYTES + L::METADATA_UNITS]);
-    let width = if bytes[ENVELOPE_PREFIX_BYTES + L::METADATA_ENCODING] == L::UTF16_MARKER {
-        2
-    } else {
-        1
-    };
-    (ENVELOPE_PREFIX_BYTES + L::BODY_HEADER_BYTES + units * width)..(bytes.len() - L::TRAILER_BYTES)
 }
 
 fn decode_bool(
@@ -568,25 +488,20 @@ fn extension_registry_preflight_query(database: &str) -> String {
 }
 
 fn extension_registry_rows_query(database: &str) -> String {
-    let database = quote_identifier(database);
     format!(
-        "SET NOCOUNT ON; DECLARE @year_offset int, @offset_count bigint; \
-         SELECT @offset_count=COUNT_BIG(*), @year_offset=MIN(CONVERT(int, Offset)) \
-         FROM {database}.dbo._YearOffset; \
-         IF @offset_count <> 1 OR @year_offset IS NULL \
-             THROW 50000, 'Invalid infobase year offset', 1; \
-         SELECT TOP ({}) LOWER(CONVERT(varchar(32), _IDRRef, 2)), \
+        "SET NOCOUNT ON; SELECT TOP ({}) LOWER(CONVERT(varchar(32), _IDRRef, 2)), \
          LOWER(CONVERT(varchar(16), CONVERT(varbinary(8), _Version), 2)), \
          CONVERT(varchar(2048), CONVERT(varbinary(1024), _ExtName), 2), \
          DATALENGTH(_ExtName), \
          CONVERT(bigint, _ExtensionOrder), CONVERT(bigint, _ExtensionUsePurpose), \
          CONVERT(bigint, _ExtensionScope), \
          CASE WHEN _UsedInDistributedInfoBase=0x00 THEN 0 ELSE 1 END, \
-         CONVERT(varchar(33), DATEADD(year, -@year_offset, _UpdateTime), 126), \
+         CONVERT(varchar(33), DATEADD(year, -2000, _UpdateTime), 126), \
          CONVERT(varchar(8000), _ExtensionZippedInfo, 2), \
          DATALENGTH(_ExtensionZippedInfo) \
-         FROM {database}.dbo._ExtensionsInfo ORDER BY _ExtensionOrder, _ExtName;",
-        MAX_EXTENSION_ROWS + 1
+         FROM {}.dbo._ExtensionsInfo ORDER BY _ExtensionOrder, _ExtName;",
+        MAX_EXTENSION_ROWS + 1,
+        quote_identifier(database)
     )
 }
 
@@ -931,59 +846,6 @@ mod tests {
     const AI_AGENT_EMPTY_VERSION_HEX: &str = "43C29A144A5D722F8572778E07ECD4315F5A4612EF27BC54A19A0800000000000127F28181973F7B002200230022002C00380037003000320034003700330038002D0066006300320061002D0034003400330036002D0061006400610031002D006400660037003900640033003900350063003400320034002C000A007B0031002C0022007200750022002C002200100418041004330435043D04420422007D000A007D0081828220";
 
     #[test]
-    fn review_579_recovery_preserves_supported_versions_and_rejects_unknown_encoding() {
-        let original = decode_hex(
-            include_str!(
-                "../tests/fixtures/native-evidence/extension-apply-851150/registry-before.hex"
-            )
-            .trim(),
-        )
-        .unwrap();
-        let range = registry_version_range(&original);
-        let long = "Версия".repeat(25);
-        let units = long.encode_utf16().collect::<Vec<_>>();
-        assert!(long.len() > u8::MAX as usize);
-        let mut utf16 = vec![L::UTF16_MARKER, units.len() as u8];
-        for unit in units {
-            utf16.extend(unit.to_le_bytes());
-        }
-        let mut unsupported = original[..range.start].to_vec();
-        unsupported.extend(utf16);
-        unsupported.extend_from_slice(&original[range.end..]);
-        assert!(restore_extension_registry_version(&original, &unsupported).is_err());
-        let mut longest_utf8 = vec![L::UTF8_MARKER, u8::MAX];
-        longest_utf8.extend(std::iter::repeat_n(b'9', u8::MAX as usize));
-        for encoded in [
-            vec![L::EMPTY_STRING_MARKER],
-            original[range.clone()].to_vec(),
-            longest_utf8,
-        ] {
-            let mut prior = original[..range.start].to_vec();
-            prior.extend_from_slice(&encoded);
-            prior.extend_from_slice(&original[range.end..]);
-            let mut current = replace_extension_registry_version(&prior, "2.0.0.0").unwrap();
-            current[4..24].fill(0x55);
-            let current_range = registry_version_range(&current);
-            let expected = [
-                current[..current_range.start].to_vec(),
-                encoded,
-                current[current_range.end..].to_vec(),
-            ]
-            .concat();
-            let restored = restore_extension_registry_version(&current, &prior).unwrap();
-            assert_eq!(restored, expected);
-            assert_eq!(
-                decode_extension_zipped_info(&restored).unwrap().version,
-                decode_extension_zipped_info(&prior).unwrap().version
-            );
-            assert!(
-                restore_extension_registry_version(&current, &prior[..prior.len() - 1]).is_err()
-            );
-            assert!(restore_extension_registry_version(&[], &prior).is_err());
-        }
-    }
-
-    #[test]
     fn decodes_observed_8_3_27_utf8_registry_fixture() {
         let decoded = decode_extension_zipped_info(&decode_hex(SERVICE_DESK_HEX).unwrap()).unwrap();
         assert_eq!(
@@ -1082,15 +944,6 @@ mod tests {
         assert!(rows.matches("DATALENGTH(").count() >= 2);
         assert!(!rows.contains("varchar(max)"));
         assert!(!rows.contains("FOR JSON"));
-    }
-
-    #[test]
-    fn registry_query_resolves_the_database_year_offset() {
-        let rows = extension_registry_rows_query("db]name");
-        assert!(rows.contains("[db]]name].dbo._YearOffset"));
-        assert!(rows.contains("COUNT_BIG(*)"));
-        assert!(rows.contains("DATEADD(year, -@year_offset, _UpdateTime)"));
-        assert!(!rows.contains("DATEADD(year, -2000, _UpdateTime)"));
     }
 
     #[test]

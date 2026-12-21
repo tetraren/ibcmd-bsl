@@ -1,13 +1,7 @@
 //! Shared native Configuration XML child order. Binary section/class order is
 //! independent. The existing vocabulary retains its relative order; empty
 //! ExternalDataSource is witnessed immediately before IntegrationService on
-//! native 8.3.27.2214 and 8.5.1.1529. Interface follows CommonPicture; native 8.5.1 puts Bot before PaletteColor.
-
-/// Root-owned form family; its members have no subordinate form owner.
-pub const COMMON_FORM_KIND: &str = "CommonForm";
-
-/// DefaultLanguage reference within the Configuration properties tuple.
-pub const DEFAULT_LANGUAGE_SLOT: usize = 10;
+//! native 8.3.27.2214 and 8.5.1.1529. Interface remains unmeasured.
 
 const CHILD_XML_ORDER: &[&str] = &[
     "Language",
@@ -15,7 +9,7 @@ const CHILD_XML_ORDER: &[&str] = &[
     "StyleItem",
     "Style",
     "CommonPicture",
-    crate::interface::InterfaceLayout::KIND,
+    "Interface",
     "SessionParameter",
     "Role",
     "CommonTemplate",
@@ -34,12 +28,12 @@ const CHILD_XML_ORDER: &[&str] = &[
     "FunctionalOption",
     "FunctionalOptionsParameter",
     "DefinedType",
-    "Bot",
     "PaletteColor",
+    "Bot",
     "CommonCommand",
     "CommandGroup",
     "Constant",
-    COMMON_FORM_KIND,
+    "CommonForm",
     "Catalog",
     "Document",
     "DocumentNumerator",
@@ -82,7 +76,6 @@ pub fn child_xml_kind(kind: &str) -> Option<(usize, &'static str)> {
 pub enum V76InterfaceCompatibility {
     Taxi,
     Version8_5EnableTaxi,
-    TaxiEnableVersion8_5,
     TaxiEnableVersion8_2,
 }
 
@@ -90,7 +83,6 @@ impl V76InterfaceCompatibility {
     pub fn from_stored_codes(first: u8, second: u8) -> Option<Self> {
         match (first, second) {
             (3, 3) => Some(Self::Taxi),
-            (3, 4) => Some(Self::TaxiEnableVersion8_5),
             (3, 6) => Some(Self::Version8_5EnableTaxi),
             (2, 2) => Some(Self::TaxiEnableVersion8_2),
             _ => None,
@@ -100,7 +92,6 @@ impl V76InterfaceCompatibility {
     pub fn from_xml_name(name: &str) -> Option<Self> {
         match name {
             "Taxi" => Some(Self::Taxi),
-            "TaxiEnableVersion8_5" => Some(Self::TaxiEnableVersion8_5),
             "Version8_5EnableTaxi" => Some(Self::Version8_5EnableTaxi),
             "TaxiEnableVersion8_2" => Some(Self::TaxiEnableVersion8_2),
             _ => None,
@@ -110,7 +101,6 @@ impl V76InterfaceCompatibility {
     pub fn xml_name(self) -> &'static str {
         match self {
             Self::Taxi => "Taxi",
-            Self::TaxiEnableVersion8_5 => "TaxiEnableVersion8_5",
             Self::Version8_5EnableTaxi => "Version8_5EnableTaxi",
             Self::TaxiEnableVersion8_2 => "TaxiEnableVersion8_2",
         }
@@ -119,57 +109,15 @@ impl V76InterfaceCompatibility {
     /// The 8.5 interface lexeme was added in XML 2.21. Common Taxi modes
     /// retain the existing earlier-edition vocabulary.
     pub fn supports_xml_dialect(self, dialect: &str) -> bool {
-        matches!(self, Self::Taxi | Self::TaxiEnableVersion8_2)
-            || matches!(dialect, "2.21" | "2.22")
+        self != Self::Version8_5EnableTaxi || dialect == "2.21"
     }
 
     pub fn stored_codes(self) -> (u8, u8) {
         match self {
             Self::Taxi => (3, 3),
-            Self::TaxiEnableVersion8_5 => (3, 4),
             Self::Version8_5EnableTaxi => (3, 6),
             Self::TaxiEnableVersion8_2 => (2, 2),
         }
-    }
-}
-
-/// Measured extension root envelope and properties layouts. These coordinates
-/// belong to the native schema, independently of XML 2.20/2.21 selection.
-pub struct ExtensionRootVersionLayout;
-
-impl ExtensionRootVersionLayout {
-    pub const ROOT_FIELDS: usize = 11;
-    pub const ROOT_TAG: usize = 0;
-    pub const ROOT_IDENTITY: usize = 1;
-    pub const ROOT_SECTIONS: usize = 2;
-    pub const ROOT_PROPERTIES_SECTION: usize = 3;
-    pub const SECTION_FIELDS: usize = 2;
-    pub const SECTION_CLASS: usize = 0;
-    pub const SECTION_PAYLOAD: usize = 1;
-    pub const PAYLOAD_TAG: usize = 0;
-    pub const PAYLOAD_PROPERTIES: usize = 1;
-    pub const PAYLOAD_MEMBERS: usize = 2;
-    pub const PROPERTIES_TAG: usize = 0;
-    pub const HEADER: usize = 1;
-    pub const HEADER_SYNONYM: usize = 3;
-    pub const HEADER_COMMENT: usize = 4;
-    pub const DETAILED_INFORMATION: usize = 4;
-    pub const BRIEF_INFORMATION: usize = 5;
-    pub const VERSION: usize = 15;
-    pub const DEFAULT_ROLES: usize = 39;
-
-    /// V79 adds one collection to V76 and four fields to its properties.
-    /// The discriminator is not a member count.
-    pub fn accepts(
-        payload_fields: usize,
-        members: &str,
-        properties_fields: usize,
-        tag: &str,
-    ) -> bool {
-        matches!(
-            (payload_fields, members, properties_fields, tag),
-            (28, "25", 61, "68") | (29, "26", 77, "76") | (30, "27", 81, "79")
-        )
     }
 }
 
@@ -182,31 +130,30 @@ mod tests {
         for (a, b, name) in [
             (3, 3, "Taxi"),
             (3, 6, "Version8_5EnableTaxi"),
-            (3, 4, "TaxiEnableVersion8_5"),
             (2, 2, "TaxiEnableVersion8_2"),
         ] {
             let mode = V76InterfaceCompatibility::from_stored_codes(a, b).unwrap();
             assert_eq!(mode.xml_name(), name);
             assert_eq!(mode.stored_codes(), (a, b));
             assert!(mode.supports_xml_dialect("2.21"));
-            assert_eq!(mode.supports_xml_dialect("2.20"), b <= 3);
-            assert_eq!(mode.supports_xml_dialect("2.17"), b <= 3);
+            assert_eq!(mode.supports_xml_dialect("2.20"), b != 6);
+            assert_eq!(mode.supports_xml_dialect("2.17"), b != 6);
             assert_eq!(V76InterfaceCompatibility::from_xml_name(name), Some(mode));
         }
         for a in 0..=9 {
             for b in 0..=9 {
-                if !matches!((a, b), (3, 3) | (3, 4) | (3, 6) | (2, 2)) {
+                if !matches!((a, b), (3, 3) | (3, 6) | (2, 2)) {
                     assert_eq!(V76InterfaceCompatibility::from_stored_codes(a, b), None);
                 }
             }
         }
-        for name in ["Version8_2", "Version8_5", "Taxi ", "taxi", ""] {
+        for name in ["Version8_2", "TaxiEnableVersion8_5", "Taxi ", "taxi", ""] {
             assert_eq!(V76InterfaceCompatibility::from_xml_name(name), None);
         }
     }
 
     #[test]
-    fn measured_root_order_preserves_the_remaining_vocabulary() {
+    fn prior_vocabulary_order_is_preserved_with_one_measured_insertion() {
         // Literal predecessor XML vocabulary is a regression oracle only.
         let prior = [
             "Language",
@@ -263,14 +210,9 @@ mod tests {
             current
                 .iter()
                 .copied()
-                .filter(|kind| *kind != crate::external_data_source::KIND
-                    && *kind != crate::interface::InterfaceLayout::KIND
-                    && *kind != "PaletteColor")
+                .filter(|kind| *kind != crate::external_data_source::KIND && *kind != "Interface")
                 .collect::<Vec<_>>(),
             prior
-                .into_iter()
-                .filter(|kind| *kind != "PaletteColor")
-                .collect::<Vec<_>>()
         );
         assert_eq!(
             current
@@ -285,11 +227,9 @@ mod tests {
         let (ws, _) = child_xml_kind(crate::websocket_client::WebSocketClientLayout::KIND).unwrap();
         assert_eq!(current[ws - 1], "WSReference");
         assert_eq!(current[ws + 1], "EventSubscription");
-        let (interface, _) = child_xml_kind("Interface").unwrap();
-        assert_eq!(current[interface - 1], "CommonPicture");
-        assert_eq!(current[interface + 1], "SessionParameter");
-        let (bot, _) = child_xml_kind("Bot").unwrap();
-        assert_eq!(current[bot + 1], "PaletteColor");
+        let (iface, _) = child_xml_kind("Interface").unwrap();
+        assert_eq!(current[iface - 1], "CommonPicture");
+        assert_eq!(current[iface + 1], "SessionParameter");
         assert_eq!(child_xml_kind("Unproved435"), None);
         assert_eq!(child_xml_kind("externaldatasource"), None);
     }

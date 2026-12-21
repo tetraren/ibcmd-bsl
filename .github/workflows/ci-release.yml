@@ -1,0 +1,50 @@
+name: CI and Release
+
+on:
+  push:
+    branches: [main]
+    tags: ['[0-9]+.[0-9]+.[0-9]+']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run schema tests
+        run: cargo test -p ibcmd-schema
+      - name: Run partial CF bootstrap tests
+        run: |
+          cargo test --lib mssql::partial_cf
+          cargo test --test cf_bootstrap_partial
+
+  build-windows:
+    needs: test
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build ibcmd-rs.exe
+        shell: pwsh
+        run: |
+          cargo build --release --bin ibcmd-rs
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target\release\ibcmd-rs.exe dist\ibcmd-rs.exe -Force
+          $sha = (Get-FileHash -Algorithm SHA256 dist\ibcmd-rs.exe).Hash.ToLowerInvariant()
+          "$sha *ibcmd-rs.exe" | Set-Content -Encoding ASCII dist\ibcmd-rs.exe.sha256
+      - name: Publish Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/ibcmd-rs.exe
+            dist/ibcmd-rs.exe.sha256
+          generate_release_notes: true

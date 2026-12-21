@@ -196,40 +196,12 @@ fn resolve_config_style_refs(el: &mut OutElement, style_item_uuid: StyleItemUuid
 pub fn read_conditional_appearance_dcssca(
     bytes: &[u8],
 ) -> Result<(Vec<DcsItem>, bool), FormError> {
-    let document = read_conditional_appearance_dcssca_with_framing(bytes)?;
-    if document.source_edt_lf {
-        return Err(FormError::Envelope(
-            "dcssca: LF source requires the explicit framing-aware API".into(),
-        ));
-    }
-    Ok((document.items, document.envelope_without_lf_pal))
-}
-
-/// Complete typed sidecar plus closed source-only framing. This is not raw XML.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ConditionalAppearanceDcssca {
-    pub items: Vec<DcsItem>,
-    pub envelope_without_lf_pal: bool,
-    pub source_edt_lf: bool,
-}
-
-/// Explicit current LF/legacy CRLF reader. All node and namespace checks remain strict.
-pub fn read_conditional_appearance_dcssca_with_framing(
-    bytes: &[u8],
-) -> Result<ConditionalAppearanceDcssca, FormError> {
-    let edt_lf = bytes
-        .strip_prefix(DCSS_DECL.as_bytes())
-        .is_some_and(|rest| rest.starts_with(b"\n"));
-    let descriptor = if edt_lf {
-        crate::read::with_verbatim_in_text_eol(|| parse(bytes))
-    } else {
-        parse(bytes)
-    }?;
+    let descriptor = parse(bytes)?;
     let env = descriptor.bytes_env;
     if env.bom {
         return Err(FormError::Envelope("dcssca: unexpected BOM".into()));
     }
-    if env.eol != EolStyle::Crlf && !edt_lf {
+    if env.eol != EolStyle::Crlf {
         return Err(FormError::Envelope(format!(
             "dcssca: must be CRLF, found {:?}",
             env.eol
@@ -298,13 +270,6 @@ pub fn read_conditional_appearance_dcssca_with_framing(
     {
         out.push(read_dcs_item(it)?);
     }
-    // An empty current-EDT carrier keeps the pretty-printing text between the
-    // root tags (`<ConditionalAppearance …>\r\n</ConditionalAppearance>`); the
-    // tokenizer keeps it because the container has no children. It is formatting,
-    // not authored content.
-    if root.children.is_empty() && root.text.trim().is_empty() {
-        root.claim_text();
-    }
     let leftover = root.unclaimed_count();
     if leftover != 0 {
         return Err(FormError::Frame(format!(
@@ -313,11 +278,7 @@ pub fn read_conditional_appearance_dcssca_with_framing(
         )));
     }
     super::super::read::mark_edt_dcs_items(&mut out);
-    Ok(ConditionalAppearanceDcssca {
-        items: out,
-        envelope_without_lf_pal,
-        source_edt_lf: edt_lf,
-    })
+    Ok((out, envelope_without_lf_pal))
 }
 
 /// Записать форм-уровневые `<item>`-ы УО в байты `ConditionalAppearance.dcssca` (byte-exact к
@@ -326,13 +287,6 @@ pub fn read_conditional_appearance_dcssca_with_framing(
 /// ПУСТОЕ УО сайдкара НЕ ИМЕЕТ (платформа файл не создаёт); вызывающая сторона
 /// (`pipeline::form_write`) обязана проверить непустоту ДО вызова.
 pub fn write_conditional_appearance_dcssca(items: &[DcsItem], without_lf_pal: bool) -> Vec<u8> {
-    write_conditional_appearance_dcssca_with_framing(items, without_lf_pal, false)
-}
-
-/// Explicit framing counterpart; legacy callers retain the CRLF wrapper above.
-pub fn write_conditional_appearance_dcssca_with_framing(
-    items: &[DcsItem], without_lf_pal: bool, source_edt_lf: bool,
-) -> Vec<u8> {
     let mut root = OutElement::branch("", "ConditionalAppearance");
     for (name, uri) in DCSSCA_ROOT_NS {
         // presence-точный re-emit флавора конверта (см. ридер): ERP-flavor — без lf/pal.
@@ -347,39 +301,5 @@ pub fn write_conditional_appearance_dcssca_with_framing(
         root.push(el);
     }
     super::super::write::bind_dcs_type_qname_depth(&mut root, false);
-    let mut envelope = dcss_envelope();
-    if source_edt_lf {
-        envelope.eol = "\n";
-    }
-    render(&envelope, &root)
-}
-
-/// Emit a PRESENT-but-empty `.dcssca` carrier. Presence itself is data: the Designer dump
-/// keeps an empty `<ConditionalAppearance>` block for it, and the EDT sidecar exists on
-/// disk. Byte-exact to the EDT carrier spelling (declaration, full ns block, then the
-/// closing tag on its own line).
-pub fn write_empty_conditional_appearance_dcssca_with_framing(
-    without_lf_pal: bool,
-    source_edt_lf: bool,
-) -> Vec<u8> {
-    let eol = if source_edt_lf { "\n" } else { "\r\n" };
-    let mut out = String::new();
-    out.push_str(DCSS_DECL);
-    out.push_str(eol);
-    out.push_str("<ConditionalAppearance");
-    for (name, uri) in DCSSCA_ROOT_NS {
-        if without_lf_pal && DCSSCA_OPTIONAL_NS.contains(name) {
-            continue;
-        }
-        out.push(' ');
-        out.push_str(name);
-        out.push_str("=\"");
-        out.push_str(uri);
-        out.push('"');
-    }
-    out.push('>');
-    out.push_str(eol);
-    out.push_str("</ConditionalAppearance>");
-    out.push_str(eol);
-    out.into_bytes()
+    render(&dcss_envelope(), &root)
 }

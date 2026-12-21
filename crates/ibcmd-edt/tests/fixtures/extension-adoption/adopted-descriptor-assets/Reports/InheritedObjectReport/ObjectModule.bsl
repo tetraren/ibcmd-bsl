@@ -1,2 +1,0 @@
-﻿Procedure ProbeObjectModule() Export
-EndProcedure

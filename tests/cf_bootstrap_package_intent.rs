@@ -145,96 +145,27 @@ fn incomplete_extension_and_external_families_are_never_published_as_cf() {
             let source = scratch.source("Configuration.xml", &metadata(kind, properties));
             for requested_suffix in [suffix, "cf"] {
                 let output = scratch.0.join(format!("blocked.{requested_suffix}"));
-                // An extension goes to the extension compiler, which refuses
-                // this root for its missing compatibility mode. `--base-free`
-                // builds an external object (#438) into the container
-                // 8.3.27.2214 writes, so it refuses another storage version.
-                // A `.cf` output for either is refused before.
-                let external = kind != "Configuration";
-                let (code, address) = match (external, base_free, requested_suffix) {
-                    (_, _, "cf") if !external || base_free => {
-                        ("bootstrap_package_invalid", address)
-                    }
-                    (false, _, _) => ("extension_compile_failed", "CompatibilityMode"),
-                    (true, true, _) => ("bootstrap_option_not_supported", "--storage-version"),
-                    _ => ("bootstrap_package_not_supported", address),
-                };
                 refusal(
                     bootstrap(&source, &output, base_free, storage),
                     &output,
-                    code,
-                    address,
+                    if kind == "Configuration" {
+                        if requested_suffix == "cf" {
+                            "bootstrap_package_invalid"
+                        } else {
+                            "format_resolution_failed"
+                        }
+                    } else {
+                        "bootstrap_package_not_supported"
+                    },
+                    if kind == "Configuration" && requested_suffix != "cf" {
+                        "CompatibilityMode"
+                    } else {
+                        address
+                    },
                 );
             }
         }
     }
-}
-
-#[test]
-fn cfe_bootstrap_reports_all_missing_adopted_register_witnesses() {
-    let scratch = Scratch::new();
-    let configuration = configuration()
-        .replace(
-            "<CompatibilityMode>Version8_3_24</CompatibilityMode>",
-            concat!(
-                "<ObjectBelonging>Adopted</ObjectBelonging>",
-                "<ConfigurationExtensionPurpose>Customization</ConfigurationExtensionPurpose>",
-                "<ConfigurationExtensionCompatibilityMode>Version8_3_27</ConfigurationExtensionCompatibilityMode>",
-            ),
-        )
-        .replace(
-            "<ChildObjects/>",
-            concat!(
-                "<ChildObjects><InformationRegister>HistoryA</InformationRegister>",
-                "<InformationRegister>HistoryB</InformationRegister></ChildObjects>",
-            ),
-        );
-    let source = scratch.source("Configuration.xml", &configuration);
-    let registers = source.join("InformationRegisters");
-    fs::create_dir(&registers).unwrap();
-    let sparse = include_str!(
-        "../crates/ibcmd-edt/tests/fixtures/extension-adoption/sparse-register/designer-sparse.xml"
-    );
-    for (name, prefix) in [("HistoryA", 'a'), ("HistoryB", 'b')] {
-        let register = sparse
-            .replace("ProbeSparseHistory", name)
-            .replace("d1000000", &format!("{prefix}2000000"))
-            .replace("b1000000", &format!("{prefix}3000000"));
-        fs::write(registers.join(format!("{name}.xml")), register).unwrap();
-    }
-    let witness = scratch.0.join("witness");
-    fs::create_dir(&witness).unwrap();
-    fs::write(witness.join("Configuration.xml"), &configuration).unwrap();
-    let output = scratch.0.join("blocked.cfe");
-    let result = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
-        .args(["cf", "bootstrap", "--platform", "8.3.27.2214"])
-        .arg(&source)
-        .arg(&output)
-        .arg("--extension-source")
-        .arg(&witness)
-        .env("PATH", "")
-        .output()
-        .unwrap();
-
-    assert!(!result.status.success());
-    assert!(!output.exists());
-    let report: Value = serde_json::from_slice(&result.stderr).unwrap();
-    assert!(report["publication"].is_null());
-    let missing = report["errors"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|error| error["code"] == "extension_reference_invalid")
-        .map(|error| error["element"].as_str().unwrap())
-        .collect::<Vec<_>>();
-    assert_eq!(
-        missing,
-        [
-            "InformationRegisters/HistoryA.xml",
-            "InformationRegisters/HistoryB.xml",
-        ],
-        "{report}"
-    );
 }
 
 #[test]
@@ -382,8 +313,7 @@ fn generated_ordinary_cf_still_publishes_and_has_the_same_service_inventory() {
 fn success(result: Output) -> Value {
     assert!(
         result.status.success(),
-        "process exited with {}\nstdout: {}\nstderr: {}",
-        result.status,
+        "stdout: {}\nstderr: {}",
         String::from_utf8_lossy(&result.stdout),
         String::from_utf8_lossy(&result.stderr),
     );
@@ -752,9 +682,18 @@ fn ordinary_prefix_and_shared_compatibility_survive_public_native_rebuild() {
                 );
                 assert_eq!(stored[2].as_str(), Some(prefix));
                 assert_eq!(stored[26].as_atom(), Some("80324"));
-                // Both routes now use the unified base-free compiler: {67}
-                // retains the configuration's own stored value (80324).
-                assert_eq!(stored[43].as_atom(), Some("80324"));
+                // Legacy {68} transports the source's projected shared value;
+                // base-free {67} predates it and retains the own stored value.
+                assert_eq!(
+                    stored[43].as_atom(),
+                    Some(if base_free {
+                        "80324"
+                    } else if version == "2.20" {
+                        "80327"
+                    } else {
+                        "80501"
+                    })
+                );
                 let returned = scratch.0.join(format!("returned-{version}"));
                 export(&rebuilt, &returned, version);
                 // Independently authored properties must survive the actual
@@ -836,7 +775,10 @@ fn older_v85_projected_defaults_keep_complete_native_xml_through_both_routes() {
             let report = success(older_v85_bootstrap(&source, &first, base_free, "2.21"));
             assert_eq!(report["target_profile"], "platform-8.3.27.1989");
             let tuple = stored_configuration_tuple(&first, &scratch.0.join("first-tuple"));
-            assert_eq!(tuple[0].as_atom(), Some("67"));
+            assert_eq!(
+                tuple[0].as_atom(),
+                Some(if base_free { "67" } else { "68" })
+            );
             assert_mobile_tuple(&tuple, &[]);
             let native = scratch.0.join("native");
             export(&first, &native, "2.21");

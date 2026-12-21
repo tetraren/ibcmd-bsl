@@ -207,7 +207,6 @@ static RESOURCE_ORDER: &[FieldId] = &[
     base::F_FILL_VALUE,
     base::F_CHOICE_HISTORY_ON_INPUT,
     base::F_INDEXING,
-    base::F_BINARY_DATA_STORAGE_LOCATION_USE,
 ];
 
 /// EDT физический порядок свойств Attribute = ПОЛНЫЙ порядок фич xcore-класса
@@ -250,15 +249,7 @@ static ATTRIBUTE_ORDER: &[FieldId] = &[
 pub struct EdtResource;
 impl LocusMap for EdtResource {
     fn lookup(&self, field: FieldId) -> Option<FieldProjection> {
-        if let Some(p) = base_lookup(field) {
-            return Some(p);
-        }
-        match field {
-            base::F_BINARY_DATA_STORAGE_LOCATION_USE => {
-                Some(fp(&["binaryDataStorageLocationUse"], Codec::EnumSparse))
-            }
-            _ => None,
-        }
+        base_lookup(field)
     }
     fn field_emit_order(&self) -> Option<&'static [FieldId]> {
         Some(RESOURCE_ORDER)

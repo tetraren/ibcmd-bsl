@@ -310,15 +310,6 @@ fn attach_one(
                 return Ok(()); // bodyless stub (coverage s4 HTML property-stub).
             }
             let langs = html_manifest_langs(format, &manifest, target)?;
-            // Source-only framing facet: the installed EDT writer spells the manifest with
-            // bare LF line breaks; Designer (and the generated default) use CRLF.
-            let source_edt_lf = format == Format::Edt
-                && !std::fs::read(&manifest)
-                    .map_err(|e| ConvertError::Io {
-                        path: manifest.display().to_string(),
-                        reason: e.to_string(),
-                    })?
-                    .contains(&b'\r');
             let mut pages = Vec::with_capacity(langs.len());
             for lang in &langs {
                 let page = html_page_path(format, dir, lang);
@@ -377,7 +368,6 @@ fn attach_one(
                 pages,
                 resources,
                 body: None,
-                source_edt_lf,
             });
             return Ok(());
         }
@@ -399,7 +389,6 @@ fn attach_one(
         name: target.name.clone(),
         properties: Vec::new(),
         body: Some(body),
-        source_edt_lf: false,
     });
     Ok(())
 }
@@ -466,7 +455,7 @@ pub fn write_blob_template_bodies(
         if bk == BlobKind::Html {
             if let Some(t) = child.templates.first() {
                 if !t.pages.is_empty() {
-                    write_html(format, &dir, &t.pages, &t.resources, t.source_edt_lf)?;
+                    write_html(format, &dir, &t.pages, &t.resources)?;
                 }
             }
             continue;
@@ -489,7 +478,7 @@ pub fn write_blob_template_bodies(
     if bk == BlobKind::Html {
         if let Some(t) = obj.templates.first() {
             if !t.pages.is_empty() {
-                write_html(format, &dir, &t.pages, &t.resources, t.source_edt_lf)?;
+                write_html(format, &dir, &t.pages, &t.resources)?;
             }
         }
         return Ok(());
@@ -517,7 +506,6 @@ fn write_html(
     dir: &Path,
     pages: &[(String, Vec<u8>)],
     resources: &[(String, Vec<u8>)],
-    source_edt_lf: bool,
 ) -> Result<(), ConvertError> {
     let langs: Vec<String> = pages.iter().map(|(l, _)| l.clone()).collect();
     for (lang, body) in pages {
@@ -546,15 +534,7 @@ fn write_html(
             )?;
         }
         _ => {
-            // A current-EDT source spells the manifest with bare LF; reproduce that framing.
-            // Designer (and the generated default) keeps CRLF.
-            let generated = edt_htmldoc_manifest(&langs);
-            let bytes = if source_edt_lf {
-                crate::template_read::normalize_newlines(generated.as_bytes(), false)
-            } else {
-                generated.into_bytes()
-            };
-            crate::form_write::write_file(&manifest, &bytes)?;
+            crate::form_write::write_file(&manifest, edt_htmldoc_manifest(&langs).as_bytes())?;
         }
     }
     // `_files/<rel>` — сырые байты дословно (rel — `/`-разделённый канон; `join` на Windows

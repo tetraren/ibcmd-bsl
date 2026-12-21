@@ -9,17 +9,8 @@ Read-only for the inspected database: the kit never writes to it.  It only
 creates and drops an Extended Events session on the server.
 
 Needs: PowerShell 7 (or Windows PowerShell 5.1), Python 3.9+, SQL Server with
-existing Windows authentication or an existing SQL login (`ALTER ANY EVENT SESSION`
-for the trace). No sqlcmd, no bcp, no pip packages. Capture inspection connections require encryption
-and validate the server certificate by default. `-TrustServerCertificate` is an
-explicit opt-in for an authorized self-signed endpoint; it keeps encryption.
-
-All four entry points accept `-SqlUser <existing-login>` and
-`-SqlPasswordEnv <name>` (default `IBCMD_DB_PSW`). A SQL password is read only
-from that child-process environment variable and passed through `SqlCredential`;
-it is never placed in an argument or connection string. Missing passwords refuse
-locally. Leave `-SqlUser` empty to use the current Windows identity. No account,
-permission or server security setting is changed by these options.
+Windows authentication for the current user (`ALTER ANY EVENT SESSION` for the
+trace).  No sqlcmd, no bcp, no pip packages.
 
 | Script | What it does |
 |---|---|
@@ -31,7 +22,6 @@ permission or server security setting is changed by these options.
 | `export-xel.ps1 -Pattern <.xel files> -OutDir <dir> [-Report]` | recovers a trace from the `.xel` files when a run's report step failed |
 | `compare_traces.py --capture <label>=<dir> ...` | the writes of several captured runs side by side, one line per (table, operation, row-name shape): statements / rows / bytes per run, and the DDL verbs |
 | `blobstore.py rebuild\|merge\|verify\|stats <dir>` | maintenance of the content-addressed blob store shared by snapshots (see "Blob store") |
-| `check_capture.py <capture>` | bounded offline artifact/completeness gate; never certifies semantic acceptance |
 | `tests/` | offline unit tests: `python -m unittest discover -s scripts/apply-trace/tests` |
 | `lab/` | the case wrappers of the 0.4 trace track (stage, apply, path experiment, УХ plan); **not part of the kit**: they use `sqlcmd` and the lab paths `F:\ibcmd\lab\04\...`, see the last section |
 
@@ -153,23 +143,9 @@ filtered by `sqlserver.database_id`, events `rpc_completed`, `sql_batch_complete
 `sql_transaction` (user transactions: begin/commit/rollback with the duration),
 `begin/commit/rollback_tran_completed`, `error_reported` (severity 11+), optionally
 `sql_statement_completed` (`-IncludeStatements`); actions: event sequence, session,
-transaction id, client application, client PID and database. Files default to
-`<OutDir>\xel`; `-XelDirectory` selects an explicit server-local directory,
-for example an approved F-drive task directory. They are deleted after export
-unless `-KeepXel` is set.
+transaction id, client application, database.  Files under
+`C:\temp\ibcmd_rs_04\<Track>\`, deleted after the export (`-KeepXel` keeps them).
 The session is stopped and dropped even when the command fails.
-Stop must be confirmed before raw export; a stop failure throws instead of
-producing a successful trace record. The gate rejects an explicitly failed or
-unknown recorded stop marker, but remains only an artifact prerequisite check.
-
-`-ClientProcessId <pid>` selects only that native client's events across database
-contexts, useful for a new infobase on a shared server. It cannot combine with
-`-AllDatabases` or `-Predicate`, and both capture/trace refuse that ambiguity
-before connecting. The caller must own/hold the native process before SQL begins,
-then verify actual PID/SPID/phase coverage and raw events. Do not use
-`-AllDatabases` on a shared server; unknown child-session coverage is a failed
-control. Native initialization of a precreated SQL database must be labelled
-separately from physical SQL database/file creation.
 `-AllDatabases` replaces the database filter by "non-system sessions" (use it when
 the command also works in `master`, like `infobase create` may).
 
@@ -254,11 +230,3 @@ experiment: `run_paths*.ps1`, `make_case1*_tree*.ps1`, `stage_vs_config.ps1`), 1
 | `validate_sparse_import.ps1`, `check_stage.py` | native staging from a sparse base directory; the `versions` completeness test of a stage |
 | `stage_vs_config.ps1`, `dump_rows.ps1`, `row_sha.ps1`, `probe_stages.ps1`, `find_refs.ps1` | read-only row comparisons (ConfigSave against Config, decoded rows, hashes, which rows of a stage differ, which rows mention a guid) |
 | `run_uh_case1.ps1` | the ERP УХ case 1 (prepared) |
-
-## Remaining ERP УХ acceptance (#336)
-
-See [the case 2/3 runbook](../../docs/apply/uh-remaining-traces.md). For captures that must
-remain independently auditable, use `capture.ps1 -KeepXel -KeepRaw`: this retains both
-the original XE files, `trace/events.xml.gz`, and the intermediate `trace/events.tsv`.
-Direct `trace_report.py --xml` calls can use `--keep-intermediate` for the same retention.
-The default behavior stays unchanged.

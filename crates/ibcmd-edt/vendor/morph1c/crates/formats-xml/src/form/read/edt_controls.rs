@@ -135,10 +135,6 @@ pub(crate) fn read_edt_addition_control(el: &Element) -> Result<FormItem, FormEr
     if let Some(c) = el.child("contextMenu").filter(|c| c.prefix.is_empty()) {
         item.context_menu = Some(read_edt_context_menu(c)?);
     }
-    // toolTip (опц., Localized; метамодель Addition#4 — пуш ДО toolTipRepresentation).
-    if let Some(tt) = read_edt_title_multi(el, "toolTip")? {
-        item.properties.push((tables::F_ADDITION_TOOL_TIP, tt));
-    }
     // toolTipRepresentation (опц., ТЕЛО; метамодель Addition#5). Пуш ДО source — зеркально
     // остальным ридерам добавлений.
     if let Some(ttr) = el
@@ -266,7 +262,6 @@ pub(crate) fn read_edt_addition_control(el: &Element) -> Result<FormItem, FormEr
             "extendedTooltip",
             "contextMenu",
             "type",
-            "toolTip",
             "toolTipRepresentation",
             "source",
             "groupHorizontalAlign",
@@ -1271,7 +1266,6 @@ pub(crate) fn read_edt_extended_tooltip(el: &Element) -> Result<DecoratorRef, Fo
             "id",
             "displayImportance",
             "title",
-            "toolTip",
             "formatted",
             "type",
             "width",

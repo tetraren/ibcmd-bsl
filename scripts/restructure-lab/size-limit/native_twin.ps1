@@ -18,7 +18,7 @@ if (-not $env:DDL_LAB) { $env:DDL_LAB = 'F:\ibcmd\lab\04\ui-codec\s1j\ddlkit' }
 New-Item -ItemType Directory -Force $env:DDL_LAB, "$env:DDL_LAB\logs" | Out-Null
 $kit = $PSScriptRoot + '\..'
 . "$kit\xe.ps1"
-$ibcmd = Get-LabIbcmd '8327'
+$ibcmd = 'C:\Program Files\1cv8\8.3.27.2214\bin\ibcmd.exe'
 $sw = [Diagnostics.Stopwatch]::StartNew()
 if ($Action -eq 'apply') {
     $rows = sqlcmd -S localhost -E -C -h -1 -W -d $Database -Q "SET NOCOUNT ON; SELECT COUNT(*) FROM ConfigSave"

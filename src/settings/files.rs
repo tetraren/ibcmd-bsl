@@ -14,20 +14,9 @@ use super::{DatabaseBinding, Located, NativeConfig, SettingsFile, SettingsLayer}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 struct FileDocument {
-    // MCP validates its own policy; ordinary commands share this settings file.
-    #[serde(default, rename = "mcp")]
-    _mcp: Option<toml::Value>,
-    // The read-only preview validates its own optional project profiles.
-    #[serde(default, rename = "translation")]
-    _translation: Option<toml::Value>,
     platform: Option<Spanned<String>>,
     db_server: Option<Spanned<String>>,
     db_user: Option<Spanned<String>>,
-    #[serde(default, alias = "trust-cert")]
-    trust_server_certificate: Option<Spanned<bool>>,
-    report_issue: Option<Spanned<bool>>,
-    telemetry: Option<Spanned<bool>>,
-    report_endpoint: Option<Spanned<String>>,
     /// A whole number of rows, or a string of digits (S1-J).
     restructure_limit_rows: Option<Spanned<toml::Value>>,
     /// A number of bytes, or a string with a unit (`"4GB"`).
@@ -44,11 +33,6 @@ struct DatabaseDocument {
     name: Spanned<String>,
     platform: Spanned<String>,
     rows_dir: Option<Spanned<String>>,
-    db_path: Option<Spanned<String>>,
-    #[serde(default)]
-    agent_write: bool,
-    #[serde(default, alias = "trust-cert")]
-    trust_server_certificate: Option<Spanned<bool>>,
 }
 
 fn read_text(path: &Path, what: &str) -> Result<String> {
@@ -101,19 +85,6 @@ pub(super) fn read_settings_file(path: &Path, layer: SettingsLayer) -> Result<Se
         };
     let db_server = text_value(document.db_server, "db-server")?;
     let db_user = text_value(document.db_user, "db-user")?;
-    let trust_server_certificate = document.trust_server_certificate.map(|value| Located {
-        value: *value.get_ref(),
-        line: line_of(&text, value.span()),
-    });
-    let report_issue = document.report_issue.map(|value| Located {
-        value: *value.get_ref(),
-        line: line_of(&text, value.span()),
-    });
-    let telemetry = document.telemetry.map(|value| Located {
-        value: *value.get_ref(),
-        line: line_of(&text, value.span()),
-    });
-    let report_endpoint = text_value(document.report_endpoint, "report-endpoint")?;
     let limit = |value: Option<Spanned<toml::Value>>,
                  key: &str,
                  bytes: bool|
@@ -186,40 +157,12 @@ pub(super) fn read_settings_file(path: &Path, layer: SettingsLayer) -> Result<Se
             }
             None => None,
         };
-        let db_path = text_value(entry.db_path, "db-path")?.map(|value| {
-            let value = Path::new(&value.value);
-            if value.is_relative() {
-                path.parent().unwrap_or_else(|| Path::new(".")).join(value)
-            } else {
-                value.to_path_buf()
-            }
-        });
-        if db_path.is_some()
-            && (rows_dir.is_some()
-                || server.is_some()
-                || name.contains('*')
-                || entry.trust_server_certificate.is_some())
-        {
-            bail!(
-                "{}:{line}: db-path cannot be combined with rows-dir, server, trust-server-certificate or a database mask",
-                path.display()
-            );
-        }
-        if entry.agent_write && name.contains('*') {
-            bail!(
-                "{}:{line}: agent-write requires a fixed database name",
-                path.display()
-            );
-        }
         databases.push(DatabaseBinding {
             server,
             name: name.to_string(),
             platform,
             line,
             rows_dir,
-            db_path,
-            agent_write: entry.agent_write,
-            trust_server_certificate: entry.trust_server_certificate.map(|value| *value.get_ref()),
         });
     }
     Ok(SettingsFile {
@@ -228,10 +171,6 @@ pub(super) fn read_settings_file(path: &Path, layer: SettingsLayer) -> Result<Se
         platform,
         db_server,
         db_user,
-        trust_server_certificate,
-        report_issue,
-        telemetry,
-        report_endpoint,
         restructure_limit_rows,
         restructure_limit_bytes,
         databases,

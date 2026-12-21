@@ -7,7 +7,6 @@
   "constants": {
     "platform.xml_format": "2.21",
     "platform.form_layout": "8.5.1",
-    "platform.dcs.empty_picture": "stored",
     "platform.feature.palette-colors": "2dd2d9e1-40c8-430b-a433-a81ec6856ab0"
   },
   "fingerprints": {
@@ -16,7 +15,7 @@
   },
   "capabilities": {
     "mssql.extension.registry-read": "supported",
-    "mssql.extension.write": "supported",
+    "mssql.extension.write": "unsupported",
     "mssql.main.write": "unsupported",
     "mssql.config.apply": "supported",
     "mssql.config.apply.dynamic": "supported"
@@ -27,7 +26,6 @@
     "docs/evidence/cf-platform-8.5.md",
     "openspec/changes/complete-native-source-load-parity/evidence/empty-database-load-20260928.md",
     "openspec/changes/support-platform-8-5-live-activation/evidence/baseline-20260830.md",
-    "tests/fixtures/native-evidence/8.5.1.1150/form-root-8.5.1-down-conversion/manifest.json",
-    "openspec/changes/enable-extension-apply-851150/evidence/native-publication.md"
+    "tests/fixtures/native-evidence/8.5.1.1150/form-root-8.5.1-down-conversion/manifest.json"
   ]
 }

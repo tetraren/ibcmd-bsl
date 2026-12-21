@@ -99,10 +99,6 @@ impl LocusMap for DesignerCalculationRegister {
     fn child_bindings(&self) -> &'static [ChildBinding] {
         cr_bindings()
     }
-
-    fn emit_empty_child_container(&self) -> bool {
-        true
-    }
 }
 
 // ===== Дети — общий базовый набор (поля, ПРИСУТСТВУЮЩИЕ у Resource/Attribute/Dimension).

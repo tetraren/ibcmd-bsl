@@ -24,8 +24,7 @@
 //! * the rows an online update the target has pending publishes under another name
 //!   (`BASE_ROW_ALIASES`): the apply replaces them with the plain rows, so they are staged
 //!   from the published ones as before;
-//! * the objects the override builds (`override_stage`). Its replacement descriptors are
-//!   compiled only when the target's export differs at the descriptor's XML file.
+//! * the descriptors the override compiles (`override_stage`) and the objects it builds.
 //!
 //! When a file that differs belongs to no object the stage prepares, nothing is left out
 //! (the reason is in the report) and the stage stages everything, as it did.
@@ -35,11 +34,11 @@ use std::fs;
 use std::io::Read;
 use std::path::Path;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::Result;
 use rayon::prelude::*;
 
-use super::override_stage::{Plan, RetainedTemplateBodyRemoval};
-use super::stage_guard::{Difference, FileDifference, TargetComparison, compare_tree_with_target};
+use super::override_stage::Plan;
+use super::stage_guard::{Difference, FileDifference, compare_tree_with_target};
 use super::{PreparedCommonModuleObjectStage, PreparedMetadataObjectStage};
 use crate::cli::MssqlStageSourceObjectsArgs;
 use crate::module_blob::{hex_sha256, inflate_raw};
@@ -156,159 +155,6 @@ fn object_uuid(path: &Path) -> Option<String> {
     Some(value[..end].to_lowercase())
 }
 
-/// Resolve missing text modules through the surviving descriptor. A binary replacement
-/// still supplies the same row. Descriptors of new objects are excluded by the caller.
-fn removed_object_modules(
-    root: &Path,
-    xmls: &[&Path],
-    differences: &[FileDifference],
-    original: Option<&super::MetadataSourceContext>,
-) -> Result<HashSet<String>> {
-    let missing = differences
-        .iter()
-        .filter(|entry| entry.difference == Difference::OnlyInState)
-        .map(|entry| lower(&entry.path))
-        .filter(|path| path.ends_with("/ext/objectmodule.bsl"))
-        .collect::<HashSet<_>>();
-    let mut rows = HashSet::new();
-    if missing.is_empty() {
-        return Ok(rows);
-    }
-    for xml in xmls {
-        let module = xml.with_extension("").join("Ext").join("ObjectModule.bsl");
-        if !missing.contains(&relative(root, &module))
-            || super::source_module_body_path(module).is_some()
-        {
-            continue;
-        }
-        let owner =
-            super::parse_simple_metadata_xml_properties(&super::read_stage_source(original, xml)?)?;
-        if let Some((suffix, _)) = super::object_module_body_suffixes(&owner.kind)
-            .into_iter()
-            .find(|(_, file)| *file == "ObjectModule.bsl")
-        {
-            rows.insert(format!("{}.{suffix}", owner.uuid.to_ascii_lowercase()));
-        }
-    }
-    Ok(rows)
-}
-
-/// The complete tree differs only by one body. Its owner and template XML
-/// must have been reproduced by the stored-state exporter.
-fn removed_catalog_template_body(
-    root: &Path,
-    manifest: &SourceManifest,
-    differences: &[FileDifference],
-    original: Option<&super::MetadataSourceContext>,
-) -> Result<Option<RetainedTemplateBodyRemoval>> {
-    use crate::metadata_model::xml::MetadataXml;
-
-    let [missing] = differences else {
-        return Ok(None);
-    };
-    if missing.difference != Difference::OnlyInState {
-        return Ok(None);
-    }
-    let relative = lower(&missing.path);
-    let components = relative.split('/').collect::<Vec<_>>();
-    let [
-        "catalogs",
-        owner,
-        "templates",
-        template,
-        "ext",
-        "template.txt",
-    ] = components.as_slice()
-    else {
-        return Ok(None);
-    };
-    if [*owner, *template]
-        .iter()
-        .any(|part| part.is_empty() || [".", ".."].contains(part))
-    {
-        return Ok(None);
-    }
-    let ext = format!("catalogs/{owner}/templates/{template}/ext/");
-    if manifest
-        .files
-        .iter()
-        .any(|file| lower(&file.path).starts_with(&ext))
-    {
-        return Ok(None);
-    }
-    let descriptor = |relative: &str| -> Result<MetadataXml> {
-        let mut matches = manifest
-            .files
-            .iter()
-            .filter(|file| lower(&file.path) == relative);
-        let file = matches
-            .next()
-            .context("missing retained Template or Catalog descriptor")?;
-        ensure!(
-            matches.next().is_none(),
-            "ambiguous retained Template or Catalog descriptor"
-        );
-        let bytes = super::read_stage_source(original, &root.join(&file.path))?;
-        ensure!(
-            hex_sha256(&bytes).eq_ignore_ascii_case(&file.sha256),
-            "retained template source changed during import"
-        );
-        MetadataXml::parse(&bytes)
-    };
-    let owner_xml = descriptor(&format!("catalogs/{owner}.xml"))?;
-    let template_xml = descriptor(&format!("catalogs/{owner}/templates/{template}.xml"))?;
-    let catalog = owner_xml.object()?;
-    let member = template_xml.object()?;
-    let Some(catalog_props) = catalog.child("Properties") else {
-        return Ok(None);
-    };
-    let Some(template_props) = member.child("Properties") else {
-        return Ok(None);
-    };
-    let Some(catalog_name) = catalog_props.child("Name") else {
-        return Ok(None);
-    };
-    let Some(template_name) = template_props.child("Name") else {
-        return Ok(None);
-    };
-    let mut kinds = template_props.children_named("TemplateType");
-    if catalog.name != "Catalog"
-        || member.name != "Template"
-        || lower(catalog_name.text.trim()) != *owner
-        || lower(template_name.text.trim()) != *template
-        || !kinds
-            .next()
-            .is_some_and(|kind| kind.text.trim() == "TextDocument")
-        || kinds.next().is_some()
-        || owner_xml.root.children.len() != 1
-        || template_xml.root.children.len() != 1
-        || catalog
-            .child("ChildObjects")
-            .into_iter()
-            .flat_map(|children| children.children_named("Template"))
-            .filter(|entry| entry.text.trim().to_lowercase() == *template)
-            .count()
-            != 1
-    {
-        return Ok(None);
-    }
-    let id = |node: &crate::metadata_model::xml::Element| -> Result<uuid::Uuid> {
-        let id = uuid::Uuid::parse_str(
-            node.attr("uuid")
-                .context("retained descriptor lacks UUID")?,
-        )?;
-        ensure!(!id.is_nil(), "retained template identity is nil");
-        Ok(id)
-    };
-    let owner = id(catalog)?;
-    let descriptor = id(member)?;
-    ensure!(
-        owner != descriptor,
-        "template descriptor aliases its Catalog owner"
-    );
-    Ok(Some(RetainedTemplateBodyRemoval { owner, descriptor }))
-}
-
 /// Compares the tree with the target's export and decides what the stage leaves out.
 ///
 /// `xmls` are the metadata files the stage would prepare (the patch loop's, after the
@@ -318,41 +164,26 @@ pub(super) fn plan(
     args: &MssqlStageSourceObjectsArgs,
     sql: &SqlExec,
     manifest: &SourceManifest,
-    original: Option<&super::MetadataSourceContext>,
     xmls: &[&Path],
-    overrides: &mut Plan,
+    overrides: &Plan,
     aliases: &BTreeMap<String, String>,
 ) -> Result<Outcome> {
-    let comparison = compare_tree_with_target(args, sql, manifest, original)?;
-    if args.path_prefix.is_empty() {
-        overrides.removed_modules =
-            removed_object_modules(&args.source_root, xmls, &comparison.differences, original)?;
-        overrides.removed_template_body = removed_catalog_template_body(
-            &args.source_root,
-            manifest,
-            &comparison.differences,
-            original,
-        )?;
-    }
     if std::env::var(ALL_ROWS_ENV).is_ok_and(|value| value.trim() == "1") {
         return Ok(Outcome::Off(format!("{ALL_ROWS_ENV}=1")));
     }
-    plan_for_comparison(&args.source_root, xmls, overrides, aliases, comparison)
-}
-
-fn plan_for_comparison(
-    root: &Path,
-    xmls: &[&Path],
-    overrides: &mut Plan,
-    aliases: &BTreeMap<String, String>,
-    comparison: TargetComparison,
-) -> Result<Outcome> {
+    let comparison = compare_tree_with_target(args, sql, manifest)?;
+    let root = args.source_root.as_path();
     let mut units = xmls
         .iter()
         .map(|xml| relative(root, xml))
         .collect::<HashSet<_>>();
+    let forced_units = overrides
+        .changed
+        .iter()
+        .map(|(_, file)| lower(file))
+        .collect::<HashSet<_>>();
     units.extend(overrides.added.iter().map(|file| lower(file)));
-    units.extend(overrides.changed.iter().map(|(_, file)| lower(file)));
+    units.extend(forced_units.iter().cloned());
 
     let mut differing = comparison
         .differences
@@ -417,23 +248,12 @@ fn plan_for_comparison(
         })?
     };
 
-    let differing_set = differing.iter().cloned().collect::<HashSet<_>>();
-    // The descriptor-only comparison can report differences that disappear in
-    // the full export, which resolves cross-object references in context.
-    // Keep the stored descriptor bytes whenever that export reproduces its XML.
-    overrides
-        .changed
-        .retain(|(_, file)| differing_set.contains(&lower(file)));
-    let forced_units = overrides
-        .changed
-        .iter()
-        .map(|(_, file)| lower(file))
-        .collect();
     let forced_ids = overrides
         .changed
         .iter()
         .map(|(id, _)| id.to_lowercase())
         .collect();
+    let differing_set = differing.iter().cloned().collect();
     Ok(Outcome::Active(Box::new(Delta {
         stats: DeltaStats {
             compared: comparison.compared,
@@ -577,8 +397,8 @@ impl Delta {
         self.pending_fate(&body_id.to_lowercase(), body_id, pending)
     }
 
-    /// Keep siblings when every edit in the owner is to an independently
-    /// published module. An override or a widened owner keeps the old route.
+    /// Only two independent module files may differ, with an unchanged descriptor.
+    /// An override, built/widened owner or any other asset change keeps the old route.
     fn module_only_ext(
         &self,
         root: &Path,
@@ -599,40 +419,18 @@ impl Delta {
         {
             return None;
         }
-        let (prefix, ext, modules) = if unit == "configuration.xml" {
-            use crate::compiler::families::assets::{SourceAssetRegistry, SourceAssetRole};
-            let modules = [
-                SourceAssetRole::OrdinaryApplicationModule,
-                SourceAssetRole::ExternalConnectionModule,
-                SourceAssetRole::ManagedApplicationModule,
-                SourceAssetRole::SessionModule,
-            ]
-            .into_iter()
-            .map(|role| {
-                SourceAssetRegistry
-                    .route("Configuration", role)
-                    .expect("registered application module")
-                    .relative_path()
-                    .to_ascii_lowercase()
-            })
-            .collect::<Vec<_>>();
-            ("ext/".to_owned(), "ext".to_owned(), modules)
-        } else {
-            let folder = unit.strip_suffix(".xml")?;
-            let ext = format!("{folder}/ext");
-            let modules = ["objectmodule.bsl", "managermodule.bsl"]
-                .into_iter()
-                .map(|file| format!("{ext}/{file}"))
-                .collect();
-            (format!("{folder}/"), ext, modules)
-        };
+        let folder = unit.strip_suffix(".xml")?;
+        let prefix = format!("{folder}/");
+        let ext = format!("{folder}/ext");
+        let object_module = format!("{ext}/objectmodule.bsl");
+        let manager_module = format!("{ext}/managermodule.bsl");
         let mut found = false;
         for file in self
             .differing
             .iter()
             .filter(|file| file.starts_with(&prefix))
         {
-            if !modules.contains(file) {
+            if file != &object_module && file != &manager_module {
                 return None;
             }
             found = true;
@@ -793,125 +591,6 @@ mod tests {
     }
 
     #[test]
-    fn delta_only_compiles_descriptors_the_target_did_not_reproduce() {
-        let root = Path::new("tree");
-        let edited = root.join("Catalogs/Edited.xml");
-        let unchanged = root.join("Reports/Unchanged.xml");
-        let mut overrides = Plan::default();
-        overrides.changed = vec![
-            ("edited".into(), "Catalogs/Edited.xml".into()),
-            ("unchanged".into(), "Reports/Unchanged.xml".into()),
-        ];
-        let comparison = TargetComparison {
-            differences: vec![FileDifference {
-                path: "Catalogs/Edited.xml".into(),
-                difference: Difference::Changed { leaves: vec![] },
-            }],
-            compared: 2,
-            identical: 1,
-            seconds: 0.0,
-        };
-        let Outcome::Active(delta) = plan_for_comparison(
-            root,
-            &[&edited, &unchanged],
-            &mut overrides,
-            &BTreeMap::new(),
-            comparison,
-        )
-        .unwrap() else {
-            panic!("the edited file is owned by a staged object");
-        };
-
-        assert!(delta.prepares(root, &edited));
-        assert!(!delta.prepares(root, &unchanged));
-        assert_eq!(overrides.changed.len(), 1);
-        assert_eq!(overrides.changed[0].0, "edited");
-    }
-
-    #[test]
-    fn missing_object_module_removes_only_the_retained_owners_body() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/eds-matrix");
-        let xml = root.join("Catalogs/Справочник1.xml");
-        let differences = [
-            "Catalogs/Справочник1/Ext/ObjectModule.bsl",
-            "Catalogs/Справочник1/Ext/ManagerModule.bsl",
-            "Catalogs/Other/Ext/ObjectModule.bsl",
-        ]
-        .map(|path| FileDifference {
-            path: path.into(),
-            difference: Difference::OnlyInState,
-        });
-        let rows = removed_object_modules(&root, &[&xml], &differences, None).unwrap();
-        assert_eq!(
-            rows,
-            HashSet::from(["f9c81679-fe0f-428b-a0d5-5137e68c2913.0".into()])
-        );
-    }
-
-    #[test]
-    fn retained_catalog_text_template_can_only_omit_its_own_body() {
-        let root =
-            std::env::temp_dir().join(format!("ibcmd-template-omission-{}", uuid::Uuid::new_v4()));
-        fs::create_dir_all(root.join("Catalogs/Owner/Templates/Print/Ext")).unwrap();
-        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
-        let owner_id = uuid::Uuid::from_u128(1);
-        let template_id = uuid::Uuid::from_u128(2);
-        let owner_xml = |children: &str| {
-            format!(
-                "<MetaDataObject><Catalog uuid=\"{owner_id}\"><Properties><Name>Owner</Name></Properties><ChildObjects>{children}</ChildObjects></Catalog></MetaDataObject>"
-            )
-        };
-        let template_xml = |kind: &str| {
-            format!(
-                "<MetaDataObject><Template uuid=\"{template_id}\"><Properties><Name>Print</Name><TemplateType>{kind}</TemplateType></Properties></Template></MetaDataObject>"
-            )
-        };
-        let owner = root.join("Catalogs/Owner.xml");
-        let template = root.join("Catalogs/Owner/Templates/Print.xml");
-        fs::write(&owner, owner_xml("<Template>Print</Template>")).unwrap();
-        fs::write(&template, template_xml("TextDocument")).unwrap();
-        let difference = [FileDifference {
-            path: "Catalogs/Owner/Templates/Print/Ext/Template.txt".to_owned(),
-            difference: Difference::OnlyInState,
-        }];
-        let detect = || {
-            let manifest = crate::source::scan_sources(&root).unwrap();
-            removed_catalog_template_body(&root, &manifest, &difference, None).unwrap()
-        };
-        assert_eq!(
-            detect(),
-            Some(RetainedTemplateBodyRemoval {
-                owner: owner_id,
-                descriptor: template_id
-            })
-        );
-        let old_manifest = crate::source::scan_sources(&root).unwrap();
-        fs::write(&template, template_xml("BinaryData")).unwrap();
-        let changed = removed_catalog_template_body(&root, &old_manifest, &difference, None);
-        assert!(
-            changed
-                .unwrap_err()
-                .to_string()
-                .contains("retained template source changed during import")
-        );
-        assert!(detect().is_none());
-        fs::write(&template, template_xml("TextDocument")).unwrap();
-        fs::write(
-            &owner,
-            owner_xml("<Template>Print</Template><Template>Print</Template>"),
-        )
-        .unwrap();
-        assert!(detect().is_none());
-        fs::write(&owner, owner_xml("<Template>Print</Template>")).unwrap();
-        fs::write(
-            root.join("Catalogs/Owner/Templates/Print/Ext/Template.bin"),
-            b"alternate asset",
-        )
-        .unwrap();
-        assert!(detect().is_none());
-    }
-
-    #[test]
     fn the_ext_folder_of_a_file_is_the_nearest_one() {
         assert_eq!(
             ext_folder("catalogs/x/ext/objectmodule.bsl"),
@@ -991,76 +670,6 @@ mod tests {
             );
             assert_eq!(delta.stats.rows_left_out, 4);
         }
-    }
-
-    #[test]
-    fn application_module_edit_leaves_other_configuration_bodies_in_place() {
-        let root = Path::new("R");
-        let mut object = module_object();
-        object.kind = "Configuration".to_owned();
-        object.xml = root.join("Configuration.xml");
-        for (row, file) in object.body_rows.iter_mut().zip([
-            "OrdinaryApplicationModule.bsl",
-            "ManagedApplicationModule.bsl",
-            "Help.xml",
-            "ExternalConnectionModule.bsl",
-        ]) {
-            row.path = root.join("Ext").join(file);
-        }
-        let mut delta = delta(
-            &[
-                "ext/managedapplicationmodule.bsl",
-                "ext/externalconnectionmodule.bsl",
-                "catalogs/other/ext/managermodule.bsl",
-            ],
-            &[],
-            &[],
-        );
-        assert!(delta.trim_object(root, &mut object, &HashSet::new(), &no_update));
-        assert!(object.metadata_blob.is_empty());
-        assert_eq!(
-            object
-                .body_rows
-                .iter()
-                .map(|row| row.body_id.as_str())
-                .collect::<Vec<_>>(),
-            ["owner.1", "owner.3"]
-        );
-    }
-
-    #[test]
-    fn ordinary_and_session_module_edits_leave_other_configuration_bodies_in_place() {
-        let root = Path::new("R");
-        let mut object = module_object();
-        object.kind = "Configuration".to_owned();
-        object.xml = root.join("Configuration.xml");
-        for (row, file) in object.body_rows.iter_mut().zip([
-            "OrdinaryApplicationModule.bsl",
-            "ManagedApplicationModule.bsl",
-            "Help.xml",
-            "SessionModule.bsl",
-        ]) {
-            row.path = root.join("Ext").join(file);
-        }
-        let mut delta = delta(
-            &[
-                "ext/ordinaryapplicationmodule.bsl",
-                "ext/sessionmodule.bsl",
-                "catalogs/other/ext/managermodule.bsl",
-            ],
-            &[],
-            &[],
-        );
-        assert!(delta.trim_object(root, &mut object, &HashSet::new(), &no_update));
-        assert!(object.metadata_blob.is_empty());
-        assert_eq!(
-            object
-                .body_rows
-                .iter()
-                .map(|row| row.body_id.as_str())
-                .collect::<Vec<_>>(),
-            ["owner.0", "owner.3"]
-        );
     }
 
     #[test]
@@ -1270,7 +879,6 @@ mod tests {
     #[test]
     fn the_uuid_of_an_object_is_read_from_the_head_of_its_file() {
         let dir = std::env::temp_dir().join(format!("ibcmd-delta-head-{}", std::process::id()));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&dir);
         fs::create_dir_all(&dir).unwrap();
         let file = dir.join("X.xml");
         fs::write(
@@ -1284,6 +892,7 @@ mod tests {
         );
         fs::write(&file, "<Other/>").unwrap();
         assert_eq!(object_uuid(&file), None);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

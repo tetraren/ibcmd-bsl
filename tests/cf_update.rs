@@ -2,11 +2,11 @@
 //! file by rewriting only what changed. The acceptance check is always the
 //! same: the tree ends exactly as a full export of the newer file.
 
-use crate::common;
+mod common;
 
 use std::{
     fs,
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Output},
 };
 
@@ -84,11 +84,12 @@ fn load(tree: &Path, output: &Path, base: &Path) {
 }
 
 /// A newer version of `base`: `edit` applied to an export of it, loaded.
-fn newer(base: &Path, tag: &str, edit: impl FnOnce(&Path)) -> common::Scratch {
+fn newer(base: &Path, tag: &str, edit: impl FnOnce(&Path)) -> PathBuf {
     let tree = common::temp_dir(&format!("{tag}-edit"));
     assert!(common::export(base, &tree).status.success());
     edit(&tree);
-    let output = common::temp_file(&format!("{tag}-newer"), "bin");
+    let output = common::temp_dir(&format!("{tag}-newer")).with_extension("bin");
+    let _ = fs::remove_file(&output);
     load(&tree, &output, base);
     output
 }

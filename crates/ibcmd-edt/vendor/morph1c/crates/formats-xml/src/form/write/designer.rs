@@ -213,19 +213,14 @@ pub(crate) fn designer_root(body: &FormBody) -> Result<OutElement, FormError> {
     // сверено по корпусу: форма без реквизитов несёт `<Attributes/>`). ФОРМ-уровневое
     // условное оформление (`<ConditionalAppearance>` c dcsset:item) — ПОСЛЕ всех Attribute
     // ВНУТРИ `<Attributes>` (witness РаботаСФайлами.ВерсияПрисоединенногоФайла).
-    if body.data_attributes.is_empty()
-        && body.conditional_appearance.is_empty()
-        && !body.source_conditional_appearance_present
-    {
+    if body.data_attributes.is_empty() && body.conditional_appearance.is_empty() {
         root.push(OutElement::self_closing("", "Attributes"));
     } else {
         let mut attrs = OutElement::branch("", "Attributes");
         for a in &body.data_attributes {
             attrs.push(designer_data_attribute(a)?);
         }
-        if !body.conditional_appearance.is_empty()
-            || body.source_conditional_appearance_present
-        {
+        if !body.conditional_appearance.is_empty() {
             let mut ca = OutElement::branch("", "ConditionalAppearance");
             for it in &body.conditional_appearance {
                 ca.push(designer_dcs_item(it));
@@ -431,18 +426,6 @@ pub(crate) fn designer_auto_command_bar(
     // Designer тоже ставит `<Visible>` перед `<Title>` (тот же класс контрола `{22,…}`).
     if !acb.visible {
         el.push(OutElement::leaf("", "Visible", "false"));
-    }
-    if let Some(PropertyValue::Localized(pairs)) = &acb.tool_tip {
-        if !pairs.is_empty() {
-            let mut t = OutElement::branch("", "ToolTip");
-            for (lang, content) in pairs {
-                let mut it = OutElement::branch("v8", "item");
-                it.push(OutElement::leaf("v8", "lang", lang.as_str().to_string()));
-                it.push(OutElement::leaf("v8", "content", content.clone()));
-                t.push(it);
-            }
-            el.push(t);
-        }
     }
     // Designer опускает `Left` (свой ACB-дефолт); эмитит иное.
     if let Some(h) = &acb.horizontal_align {

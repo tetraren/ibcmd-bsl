@@ -2564,14 +2564,12 @@ fn parse_dcs_filter_item(
                 ));
             }
             "left" if phase <= 1 && field.is_none() => {
-                if filter_operand_type(child, root)? != policy.left_field_type_qname() {
+                let (value, value_type) = parse_typed_filter_child(child, root)?;
+                if value_type != policy.left_field_type_qname() {
                     return Ok(DcsChildParseOutcome::Unsupported(
                         "filter left type is unsupported",
                     ));
                 }
-                let value = simple_element_text(child).ok_or(DcsSettingsParseError {
-                    reason: "filter left field is empty or complex",
-                })?;
                 field = Some(value);
                 phase = 2;
             }
@@ -2588,19 +2586,22 @@ fn parse_dcs_filter_item(
                 phase = 3;
             }
             "right" if phase == 3 && right.is_none() => {
-                if filter_operand_type(child, root)? != policy.right_string_type_qname() {
+                if resolved_xsi_type(child, root).as_deref() == Some(DCS_STANDARD_BEGINNING_DATE_TYPE) {
+                    if is_native_standard_beginning_date_operand(child, root) {
+                        return Ok(DcsChildParseOutcome::Unsupported(
+                            "filter has a native structured StandardBeginningDate operand",
+                        ));
+                    }
+                    return Err(DcsSettingsParseError {
+                        reason: "filter StandardBeginningDate has an invalid native structure",
+                    });
+                }
+                let (value, value_type) = parse_typed_filter_child(child, root)?;
+                if value_type != policy.right_string_type_qname() {
                     return Ok(DcsChildParseOutcome::Unsupported(
                         "filter right type is unsupported",
                     ));
                 }
-                if child.children().is_empty() {
-                    return Ok(DcsChildParseOutcome::Unsupported(
-                        "empty string filter value is outside the typed cohort",
-                    ));
-                }
-                let value = simple_element_text(child).ok_or(DcsSettingsParseError {
-                    reason: "filter right string has non-text content",
-                })?;
                 let value = CanonicalText::new(&value).map_err(|_| DcsSettingsParseError {
                     reason: "filter string value is invalid",
                 })?;
@@ -2654,13 +2655,114 @@ fn parse_simple_filter_child(element: &XmlElement) -> Result<String, DcsSettings
     })
 }
 
-fn filter_operand_type(
+fn parse_typed_filter_child(
     element: &XmlElement,
     root: &XmlElement,
-) -> Result<String, DcsSettingsParseError> {
-    resolved_xsi_type(element, root).ok_or(DcsSettingsParseError {
+) -> Result<(String, String), DcsSettingsParseError> {
+    let value_type = resolved_xsi_type(element, root).ok_or(DcsSettingsParseError {
         reason: "filter operand lacks one exact xsi:type",
-    })
+    })?;
+    let value = simple_element_text(element).ok_or(DcsSettingsParseError {
+        reason: "filter operand is empty or complex",
+    })?;
+    Ok((value, value_type))
+}
+
+const DCS_STANDARD_BEGINNING_DATE_TYPE: &str =
+    "{http://v8.1c.ru/8.1/data/core}StandardBeginningDate";
+
+/// The typed settings cohort is intentionally scalar-only. An independently
+/// replayed .2490/.1343 StandardBeginningDate is a well-formed structured operand,
+/// not a malformed string: the existing native transliterator can preserve it
+/// verbatim. Both builds preserve the same 22 typed variants and the
+/// date child only for Custom. Admit only those measured shapes.
+fn is_native_standard_beginning_date_operand(element: &XmlElement, root: &XmlElement) -> bool {
+    const V8: &str = "http://v8.1c.ru/8.1/data/core";
+    const VARIANT_TYPE: &str = "{http://v8.1c.ru/8.1/data/core}StandardBeginningDateVariant";
+    let mut children = Vec::with_capacity(2);
+    for child in element.children() {
+        match child {
+            XmlNode::Element(child)
+                if children.len() < 2 && xml_element_uses_namespace(child, root, V8) =>
+            {
+                children.push(child);
+            }
+            XmlNode::Text(text) if text.value().trim().is_empty() => {}
+            XmlNode::CData(text) if text.value().trim().is_empty() => {}
+            _ => return false,
+        }
+    }
+    let Some(variant) = children.first() else {
+        return false;
+    };
+    if variant.name().local() != "variant"
+        || resolved_xsi_type(variant, root).as_deref() != Some(VARIANT_TYPE)
+    {
+        return false;
+    }
+    match (simple_element_text(variant).as_deref(), children.as_slice()) {
+        (Some(
+            "BeginningOfThisDay"
+            | "BeginningOfThisWeek"
+            | "BeginningOfThisTenDays"
+            | "BeginningOfThisMonth"
+            | "BeginningOfThisQuarter"
+            | "BeginningOfThisHalfYear"
+            | "BeginningOfThisYear"
+            | "BeginningOfLastDay"
+            | "BeginningOfLastWeek"
+            | "BeginningOfLastTenDays"
+            | "BeginningOfLastMonth"
+            | "BeginningOfLastQuarter"
+            | "BeginningOfLastHalfYear"
+            | "BeginningOfLastYear"
+            | "BeginningOfNextDay"
+            | "BeginningOfNextWeek"
+            | "BeginningOfNextTenDays"
+            | "BeginningOfNextMonth"
+            | "BeginningOfNextQuarter"
+            | "BeginningOfNextHalfYear"
+            | "BeginningOfNextYear"
+        ), [_]) => true,
+        (Some("Custom"), [_, date]) if date.name().local() == "date" => {
+            !date
+                .attributes()
+                .iter()
+                .any(|attribute| matches!(attribute.kind(), AttributeKind::Ordinary(_)))
+                && simple_element_text(date).as_deref().is_some_and(is_native_dcs_date)
+        }
+        _ => false,
+    }
+}
+
+fn is_native_dcs_date(value: &str) -> bool {
+    if value.len() != 19 || !value.is_ascii() {
+        return false;
+    }
+    let bytes = value.as_bytes();
+    if bytes[4] != b'-' || bytes[7] != b'-' || bytes[10] != b'T'
+        || bytes[13] != b':' || bytes[16] != b':'
+    {
+        return false;
+    }
+    let number = |start: usize, end: usize| -> Option<u32> {
+        let part = &value[start..end];
+        part.bytes().all(|b| b.is_ascii_digit()).then(|| part.parse().ok()).flatten()
+    };
+    let Some((year, month, day, hours, minutes, seconds)) = (|| Some((
+        number(0, 4)?, number(5, 7)?, number(8, 10)?,
+        number(11, 13)?, number(14, 16)?, number(17, 19)?,
+    )))() else {
+        return false;
+    };
+    let days = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+        2 => 28,
+        _ => return false,
+    };
+    year > 0 && day > 0 && day <= days && hours < 24 && minutes < 60 && seconds < 60
 }
 
 /// Parses the physical BOM/base64 `<Filter>` document stored by Form dynamic
@@ -2696,6 +2798,34 @@ pub fn parse_dcs_filter_storage_document(
         ));
     }
     Ok(outcome)
+}
+
+#[cfg(test)]
+#[test]
+fn native_standard_beginning_date_is_a_structured_filter_not_a_bad_scalar() {
+    let wrap = |body: &str| format!(
+        "<Filter xmlns=\"{DCS_SETTINGS_NAMESPACE}\" xmlns:core=\"http://v8.1c.ru/8.1/data-composition-system/core\" xmlns:xsi=\"{XSI_NAMESPACE}\" xmlns:v8=\"http://v8.1c.ru/8.1/data/core\"><item xsi:type=\"FilterItemComparison\"><left xsi:type=\"core:Field\">Stamp</left><comparisonType>Equal</comparisonType><right xsi:type=\"v8:StandardBeginningDate\">{body}</right></item></Filter>"
+    );
+    let variant = |name| format!("<v8:variant xsi:type=\"v8:StandardBeginningDateVariant\">{name}</v8:variant>");
+    for xml in [
+        variant("BeginningOfThisDay"),
+        variant("BeginningOfLastYear"),
+        format!("{}<v8:date>0001-01-01T00:00:00</v8:date>", variant("Custom")),
+        format!("{}<v8:date>2026-12-15T00:00:00</v8:date>", variant("Custom")),
+    ] {
+        assert!(matches!(
+            parse_dcs_filter_storage_document(wrap(&xml).as_bytes()),
+            Ok(DcsChildParseOutcome::Unsupported(
+                "filter has a native structured StandardBeginningDate operand"
+            ))
+        ));
+    }
+    let missing_date = wrap(&variant("Custom"));
+    assert!(parse_dcs_filter_storage_document(wrap("2026-12-15T00:00:00").as_bytes()).is_err());
+    assert!(parse_dcs_filter_storage_document(wrap(&variant("Invented")).as_bytes()).is_err());
+    assert!(parse_dcs_filter_storage_document(missing_date.as_bytes()).is_err());
+    let invalid_date = wrap(&format!("{}<v8:date>2026-02-31T00:00:00</v8:date>", variant("Custom")));
+    assert!(parse_dcs_filter_storage_document(invalid_date.as_bytes()).is_err());
 }
 
 /// Extracts every direct Form `ListSettings/filter` in document order.
@@ -4319,7 +4449,37 @@ fn is_xml_prefix(prefix: &str) -> bool {
     {
         return false;
     }
-    crate::names::is_ncname(prefix)
+    let mut characters = prefix.chars();
+    characters.next().is_some_and(is_ncname_start_char) && characters.all(is_ncname_char)
+}
+
+fn is_ncname_start_char(character: char) -> bool {
+    matches!(
+        character,
+        'A'..='Z'
+            | '_'
+            | 'a'..='z'
+            | '\u{c0}'..='\u{d6}'
+            | '\u{d8}'..='\u{f6}'
+            | '\u{f8}'..='\u{2ff}'
+            | '\u{370}'..='\u{37d}'
+            | '\u{37f}'..='\u{1fff}'
+            | '\u{200c}'..='\u{200d}'
+            | '\u{2070}'..='\u{218f}'
+            | '\u{2c00}'..='\u{2fef}'
+            | '\u{3001}'..='\u{d7ff}'
+            | '\u{f900}'..='\u{fdcf}'
+            | '\u{fdf0}'..='\u{fffd}'
+            | '\u{10000}'..='\u{effff}'
+    )
+}
+
+fn is_ncname_char(character: char) -> bool {
+    is_ncname_start_char(character)
+        || matches!(
+            character,
+            '-' | '.' | '0'..='9' | '\u{b7}' | '\u{300}'..='\u{36f}' | '\u{203f}'..='\u{2040}'
+        )
 }
 
 fn is_xml_1_0_char(character: char) -> bool {
@@ -4695,169 +4855,6 @@ fn invalid_evidence(
         diagnostic: Box::new(diagnostic),
         missing_decisions: Vec::new(),
     }
-}
-
-/// Reads direct ordinary dynamic-list field declarations from a normalized
-/// Form ServerState sibling fragment. Duplicate bindings are retained so the
-/// caller can refuse ambiguous spelling overrides. Nested and calculated fields
-/// contribute nothing; malformed recognized fields refuse the whole fragment.
-///
-/// Namespace defaults match the Form writer's inherited context. Byte, depth
-/// and source-derived scan progress bounds precede retaining an XML tree.
-pub fn form_dynamic_list_direct_field_bindings(fragment: &str) -> Option<Vec<(String, String)>> {
-    const MAX_DEPTH: usize = 64;
-    // Only root -> direct Field -> simple value ancestry is admitted. Never
-    // search the sibling tree to resolve a prefix for each individual field.
-    fn direct_namespace<'a>(ancestors: &[&'a XmlElement], prefix: Option<&str>) -> Option<&'a str> {
-        for element in ancestors.iter().rev() {
-            for attribute in element.attributes() {
-                if let AttributeKind::Namespace(declared) = attribute.kind()
-                    && declared.as_deref() == prefix
-                {
-                    // An empty declaration shadows an inherited binding too.
-                    return Some(attribute.value());
-                }
-            }
-        }
-        None
-    }
-    fn direct_xsi_type(
-        element: &XmlElement,
-        root: &XmlElement,
-        xsi_namespace: &str,
-    ) -> Option<String> {
-        let ancestors = [root, element];
-        let mut value = None;
-        for attribute in element.attributes() {
-            let AttributeKind::Ordinary(name) = attribute.kind() else {
-                continue;
-            };
-            // The default namespace never applies to an unprefixed XML
-            // attribute, even when it does apply to the QName value.
-            if value.is_some()
-                || name.local() != "type"
-                || name.prefix().is_none()
-                || direct_namespace(&ancestors, name.prefix()) != Some(xsi_namespace)
-            {
-                return None;
-            }
-            value = Some(attribute.value());
-        }
-        let name = crate::node::QName::new(value?).ok()?;
-        let namespace = direct_namespace(&ancestors, name.prefix())?;
-        if namespace.is_empty() {
-            return None;
-        }
-        Some(format!("{{{namespace}}}{}", name.local()))
-    }
-    if fragment.len() > MAX_DCS_RETAINED_BYTES {
-        return None;
-    }
-    let policy = ibcmd_schema::bundled_dcs_inner_schema_policy().ok()?;
-    let core = bundled_dcs_filter_policy().ok()?;
-    let wrapped = format!(
-        "<Form xmlns=\"{FORM_LOG_NAMESPACE}\" xmlns:dcssch=\"{}\" xmlns:xsi=\"{}\" xmlns:dcscor=\"{}\" xmlns:v8=\"{}\" xmlns:xs=\"{}\" xmlns:dcsset=\"{}\">{fragment}</Form>",
-        policy.schema_namespace_uri(),
-        policy.xsi_namespace_uri(),
-        core.core_namespace_uri(),
-        policy.data_core_namespace_uri(),
-        policy.xml_schema_namespace_uri(),
-        policy.settings_namespace_uri(),
-    );
-    if wrapped.len() > MAX_DCS_RETAINED_BYTES {
-        return None;
-    }
-    let mut reader = QuickXmlReader::from_str(&wrapped);
-    reader.config_mut().check_end_names = true;
-    let mut buffer = Vec::new();
-    let mut depth = 0usize;
-    // Match the existing DCS reader's progress bound: one byte per event,
-    // plus the terminating EOF event, rather than a corpus-size ceiling.
-    let mut events = 0usize;
-    let event_bound = wrapped.len().checked_add(1)?;
-    loop {
-        events = events.checked_add(1)?;
-        if events > event_bound {
-            return None;
-        }
-        match reader.read_event_into(&mut buffer).ok()? {
-            QuickXmlEvent::Start(_) => {
-                depth = depth.checked_add(1)?;
-                if depth > MAX_DEPTH {
-                    return None;
-                }
-            }
-            QuickXmlEvent::Empty(_) if depth.checked_add(1)? > MAX_DEPTH => {
-                return None;
-            }
-            QuickXmlEvent::End(_) => depth = depth.checked_sub(1)?,
-            QuickXmlEvent::DocType(_) => return None,
-            QuickXmlEvent::Eof => {
-                if depth != 0 {
-                    return None;
-                }
-                break;
-            }
-            _ => {}
-        }
-        buffer.clear();
-    }
-    let document = XmlReader::from_slice(wrapped.as_bytes()).ok()?;
-    let root = document.root();
-    let mut bindings = Vec::new();
-    for node in root.children() {
-        let element = match node {
-            XmlNode::Element(element) => element,
-            XmlNode::Text(text) if text.value().trim().is_empty() => continue,
-            XmlNode::CData(text) if text.value().trim().is_empty() => continue,
-            XmlNode::Comment(_) => continue,
-            _ => return None,
-        };
-        if element.name().local() != "Field"
-            || direct_namespace(&[root, element], element.name().prefix())
-                != Some(FORM_LOG_NAMESPACE)
-        {
-            continue;
-        }
-        if direct_xsi_type(element, root, policy.xsi_namespace_uri())?
-            != policy.data_set_field_type_qname()
-        {
-            continue;
-        }
-        let mut data_path = None;
-        let mut field = None;
-        for node in element.children() {
-            let child = match node {
-                XmlNode::Element(child) => child,
-                XmlNode::Text(text) if text.value().trim().is_empty() => continue,
-                XmlNode::CData(text) if text.value().trim().is_empty() => continue,
-                XmlNode::Comment(_) => continue,
-                _ => return None,
-            };
-            let destination = match child.name().local() {
-                "dataPath" => &mut data_path,
-                "field" => &mut field,
-                _ => continue,
-            };
-            if destination.is_some()
-                || direct_namespace(&[root, element, child], child.name().prefix())
-                    != Some(policy.schema_namespace_uri())
-                || child
-                    .attributes()
-                    .iter()
-                    .any(|attribute| matches!(attribute.kind(), AttributeKind::Ordinary(_)))
-            {
-                return None;
-            }
-            let value = simple_element_text(child)?;
-            if value.trim().is_empty() {
-                return None;
-            }
-            *destination = Some(value);
-        }
-        bindings.push((data_path?, field?));
-    }
-    Some(bindings)
 }
 
 #[cfg(test)]
@@ -6373,14 +6370,12 @@ pub fn reconcile_form_list_settings_data_parameters(
     server_state_xml: Option<&str>,
 ) -> Option<String> {
     let xml = server_state_xml.unwrap_or_default();
-    // A list-valued override has no value element when empty, even when
-    // that parameter is restricted. Resolve it before omitting unused nils.
-    let parameter_names =
-        form_server_state_nil_parameter_names(xml, FormSchemaParameterFlag::ValueListAllowed);
-    let fragment = reconcile_nil_data_parameter_items(fragment, &parameter_names, false);
     let restricted_names =
         form_server_state_nil_parameter_names(xml, FormSchemaParameterFlag::UseRestriction);
-    let mut fragment = reconcile_nil_data_parameter_items(&fragment, &restricted_names, true);
+    let fragment = reconcile_nil_data_parameter_items(fragment, &restricted_names, true);
+    let parameter_names =
+        form_server_state_nil_parameter_names(xml, FormSchemaParameterFlag::ValueListAllowed);
+    let mut fragment = reconcile_nil_data_parameter_items(&fragment, &parameter_names, false);
     if fragment
         .replace("<dcsset:dataParameters>", "")
         .replace("</dcsset:dataParameters>", "")
@@ -6589,15 +6584,7 @@ fn reconcile_nil_data_parameter_items(
             && let Some(value_start) = item.find(NIL_VALUE)
         {
             if omit_restricted_item {
-                // An unused nil value of a restricted parameter sets nothing and
-                // is not published (ЛИМС КОРП, 8.3.27.2214) -- unless it is a
-                // user setting: an item with a `userSettingID` is the place of
-                // one, and the platform keeps it (БСП 3.2 demo, 8.5.1.1150:
-                // `Catalogs/СценарииОбменовДанными/Forms/
-                // НастройкаРасписанияОбменовДанными`, `УзелИнформационнойБазы`).
-                if item.contains("<dcscor:use>false</dcscor:use>")
-                    && !item.contains("<dcsset:userSettingID>")
-                {
+                if item.contains("<dcscor:use>false</dcscor:use>") {
                     let line_start = output.rfind('\n').map_or(0, |offset| offset + 1);
                     if output[line_start..]
                         .bytes()
@@ -6648,27 +6635,6 @@ mod form_data_parameters_reconciliation_tests {
     use super::reconcile_form_list_settings_data_parameters;
 
     #[test]
-    fn an_unused_restricted_item_that_is_a_user_setting_is_kept() {
-        let item = |user_setting: &str| {
-            format!(
-                "\t<dcsset:dataParameters>\r\n\t\t<dcscor:item xsi:type=\"dcsset:SettingsParameterValue\">\r\n\t\t\t<dcscor:use>false</dcscor:use>\r\n\t\t\t<dcscor:parameter>Узел</dcscor:parameter>\r\n\t\t\t<dcscor:value xsi:nil=\"true\"/>\r\n{user_setting}\t\t</dcscor:item>\r\n\t</dcsset:dataParameters>\r\n"
-            )
-        };
-        let schema = "<schema><Parameter><name>Узел</name><value xsi:nil=\"true\"/><useRestriction>true</useRestriction></Parameter></schema>";
-        let with_id = item(
-            "\t\t\t<dcsset:userSettingID>d02cd8a2-019b-4f18-8b6f-4061464e120d</dcsset:userSettingID>\r\n",
-        );
-        assert_eq!(
-            reconcile_form_list_settings_data_parameters(&with_id, Some(schema)).as_deref(),
-            Some(with_id.as_str())
-        );
-        assert_eq!(
-            reconcile_form_list_settings_data_parameters(&item(""), Some(schema)).as_deref(),
-            Some("\t<dcsset:dataParameters/>\r\n")
-        );
-    }
-
-    #[test]
     fn unchanged_fragments_retain_exact_source_bytes() {
         let fragment = "\t<dcsset:dataParameters>\r\n\t\t<dcscor:item xsi:type=\"dcsset:SettingsParameterValue\"><dcscor:parameter>X</dcscor:parameter><dcscor:value xsi:nil=\"true\"/></dcscor:item>\r\n\t</dcsset:dataParameters>\r\n";
         assert_eq!(
@@ -6703,15 +6669,6 @@ mod form_data_parameters_reconciliation_tests {
             allowed,
             fragment.replace("\t\t\t<dcscor:value xsi:nil=\"true\"/>\r\n", "")
         );
-        let restricted_list = schema("useRestriction").replace(
-            "</Parameter>",
-            "<valueListAllowed>true</valueListAllowed></Parameter>",
-        );
-        assert_eq!(
-            reconcile_form_list_settings_data_parameters(fragment, Some(&restricted_list))
-                .as_deref(),
-            Some(allowed.as_str())
-        );
         let valued = fragment.replace(
             "<dcscor:value xsi:nil=\"true\"/>",
             "<dcscor:value>7</dcscor:value>",
@@ -6721,175 +6678,5 @@ mod form_data_parameters_reconciliation_tests {
                 .as_deref(),
             Some(valued.as_str())
         );
-    }
-
-    fn direct_binding_fragment(data_path: &str, field: &str) -> String {
-        format!(
-            "<Field xsi:type=\"dcssch:DataSetFieldField\"><dcssch:dataPath>{data_path}</dcssch:dataPath><dcssch:field>{field}</dcssch:field></Field>"
-        )
-    }
-
-    #[test]
-    fn direct_form_field_bindings_preserve_ordinary_values_and_duplicate_records() {
-        let fragment = direct_binding_fragment("Selected", "Stored");
-        assert_eq!(
-            super::form_dynamic_list_direct_field_bindings(&format!("{fragment}{fragment}")),
-            Some(vec![("Selected".into(), "Stored".into()); 2])
-        );
-        assert_eq!(
-            super::form_dynamic_list_direct_field_bindings(""),
-            Some(vec![])
-        );
-        let with_metadata = fragment.replace(
-            "</Field>",
-            "<dcssch:valueType><v8:Type>xs:string</v8:Type></dcssch:valueType></Field>",
-        );
-        assert_eq!(
-            super::form_dynamic_list_direct_field_bindings(&with_metadata),
-            Some(vec![("Selected".into(), "Stored".into())])
-        );
-    }
-
-    #[test]
-    fn direct_form_field_bindings_decode_entities_without_trimming_values() {
-        assert_eq!(
-            super::form_dynamic_list_direct_field_bindings(&direct_binding_fragment(
-                " A&amp;B ",
-                "C&#x26;D"
-            )),
-            Some(vec![(" A&B ".into(), "C&D".into())])
-        );
-        assert!(
-            super::form_dynamic_list_direct_field_bindings(&direct_binding_fragment(
-                "A&unresolved;",
-                "B"
-            ))
-            .is_none()
-        );
-    }
-
-    #[test]
-    fn direct_form_field_bindings_exclude_nested_calculated_and_foreign_fields() {
-        let ordinary = direct_binding_fragment("A", "B");
-        let calculated = ordinary.replace("DataSetFieldField", "DataSetFieldExpression");
-        let foreign = ordinary.replace("<Field ", "<Field xmlns=\"urn:foreign\" ");
-        assert_eq!(
-            super::form_dynamic_list_direct_field_bindings(&format!(
-                "<Container>{ordinary}</Container>{calculated}{foreign}"
-            )),
-            Some(vec![])
-        );
-    }
-
-    #[test]
-    fn direct_form_field_bindings_resolve_qnames_and_refuse_namespace_rebinding() {
-        let policy = ibcmd_schema::bundled_dcs_inner_schema_policy().unwrap();
-        let ordinary = direct_binding_fragment("A", "B");
-        let alias = ordinary.replace(
-            "<Field ",
-            &format!("<Field xmlns:alias=\"{}\" ", policy.schema_namespace_uri()),
-        );
-        let alias = alias.replace("dcssch:", "alias:");
-        assert_eq!(
-            super::form_dynamic_list_direct_field_bindings(&alias),
-            Some(vec![("A".into(), "B".into())])
-        );
-        assert_eq!(
-            super::form_dynamic_list_direct_field_bindings(
-                &ordinary.replace("<Field ", "<Field xmlns:dcssch=\"urn:foreign\" ")
-            ),
-            Some(vec![])
-        );
-        for changed in [
-            ordinary.replace(
-                "<dcssch:dataPath>",
-                "<dcssch:dataPath xmlns:dcssch=\"urn:foreign\">",
-            ),
-            ordinary.replace("<Field ", "<Field xmlns:xsi=\"urn:foreign\" "),
-            ordinary.replace("dcssch:DataSetFieldField", "unbound:DataSetFieldField"),
-        ] {
-            assert!(super::form_dynamic_list_direct_field_bindings(&changed).is_none());
-        }
-    }
-
-    #[test]
-    fn direct_form_field_bindings_refuse_missing_duplicate_empty_or_nested_values() {
-        let ordinary = direct_binding_fragment("A", "B");
-        for changed in [
-            ordinary.replace("<dcssch:field>B</dcssch:field>", ""),
-            ordinary.replace(
-                "<dcssch:field>B</dcssch:field>",
-                "<dcssch:field>B</dcssch:field><dcssch:field>C</dcssch:field>",
-            ),
-            ordinary.replace(
-                "<dcssch:dataPath>A</dcssch:dataPath>",
-                "<dcssch:dataPath>A</dcssch:dataPath><dcssch:dataPath>C</dcssch:dataPath>",
-            ),
-            direct_binding_fragment("", "B"),
-            direct_binding_fragment("A", " "),
-            direct_binding_fragment("A", "<Nested>B</Nested>"),
-        ] {
-            assert!(super::form_dynamic_list_direct_field_bindings(&changed).is_none());
-        }
-    }
-
-    #[test]
-    fn direct_form_field_bindings_refuse_malformed_depth_and_byte_limits() {
-        assert!(super::form_dynamic_list_direct_field_bindings("<Field>").is_none());
-        assert!(super::form_dynamic_list_direct_field_bindings("<!DOCTYPE Field>").is_none());
-        let deep = format!("{}{}", "<Nested>".repeat(64), "</Nested>".repeat(64));
-        assert!(super::form_dynamic_list_direct_field_bindings(&deep).is_none());
-        assert!(
-            super::form_dynamic_list_direct_field_bindings(
-                &" ".repeat(ibcmd_core::dcs::MAX_DCS_RETAINED_BYTES + 1)
-            )
-            .is_none()
-        );
-    }
-
-    #[test]
-    fn direct_form_field_bindings_keep_large_sibling_records_and_local_prefix_scopes() {
-        let mut fragment = String::new();
-        for index in 0..4_096 {
-            fragment.push_str(&direct_binding_fragment(
-                &format!("Selected{index}"),
-                &format!("Stored{index}"),
-            ));
-        }
-        let bindings = super::form_dynamic_list_direct_field_bindings(&fragment).unwrap();
-        assert_eq!(bindings.len(), 4_096);
-        for (index, (path, field)) in bindings.iter().enumerate() {
-            assert_eq!(path, &format!("Selected{index}"));
-            assert_eq!(field, &format!("Stored{index}"));
-        }
-        let policy = ibcmd_schema::bundled_dcs_inner_schema_policy().unwrap();
-        let restored = format!(
-            "<Field xmlns:dcssch=\"urn:shadow\" xmlns:local=\"{0}\" xsi:type=\"local:DataSetFieldField\"><dcssch:dataPath xmlns:dcssch=\"{0}\">Selected</dcssch:dataPath><dcssch:field xmlns:dcssch=\"{0}\">Stored</dcssch:field></Field>",
-            policy.schema_namespace_uri(),
-        );
-        let foreign = direct_binding_fragment("Ignored", "Ignored")
-            .replace("<Field ", "<Field xmlns:dcssch=\"urn:foreign\" ");
-        let ordinary = direct_binding_fragment("Next", "Next");
-        assert_eq!(
-            super::form_dynamic_list_direct_field_bindings(&format!(
-                "{foreign}{restored}{ordinary}"
-            )),
-            Some(vec![
-                ("Selected".into(), "Stored".into()),
-                ("Next".into(), "Next".into()),
-            ])
-        );
-    }
-
-    #[test]
-    fn direct_form_field_bindings_refuse_empty_prefix_shadows_and_unprefixed_type() {
-        let ordinary = direct_binding_fragment("Selected", "Stored");
-        for changed in [
-            ordinary.replace("<Field ", "<Field xmlns:dcssch=\"\" "),
-            ordinary.replace("<dcssch:field>", "<dcssch:field xmlns:dcssch=\"\">"),
-            ordinary.replace("xsi:type=", "type="),
-        ] {
-            assert!(super::form_dynamic_list_direct_field_bindings(&changed).is_none());
-        }
     }
 }

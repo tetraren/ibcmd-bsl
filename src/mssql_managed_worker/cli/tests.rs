@@ -7,90 +7,6 @@ use clap::Parser;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-#[test]
-fn guarded_online_choice_requires_one_explicit_command_and_eof_keeps() {
-    for input in [b"undo\n".as_slice(), b"undo\r\n"] {
-        assert!(read_online_undo_choice(input, || panic!("valid choice")).unwrap());
-    }
-    for input in [b"keep\n".as_slice(), b"keep\r\n", b""] {
-        assert!(!read_online_undo_choice(input, || panic!("valid choice")).unwrap());
-    }
-    for input in [b"undo".as_slice(), b"undo malformed\n", b"UNDO\n", b"\n"] {
-        let mut invalid = 0;
-        assert!(
-            !read_online_undo_choice(input, || {
-                invalid += 1;
-                Ok(())
-            })
-            .unwrap()
-        );
-        assert_eq!(invalid, 1);
-    }
-    let mut invalid = 0;
-    assert!(
-        read_online_undo_choice(b"udno\n1234567undo\nundo\r\n".as_slice(), || {
-            invalid += 1;
-            Ok(())
-        })
-        .unwrap()
-    );
-    assert_eq!(invalid, 2);
-
-    struct BrokenInput;
-    impl std::io::Read for BrokenInput {
-        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
-            Err(std::io::Error::other("broken input"))
-        }
-    }
-    assert!(read_online_undo_choice(BrokenInput, || panic!("input failure")).is_err());
-}
-
-#[test]
-fn guarded_online_cannot_use_an_old_or_worker_target() {
-    let mut args = activation();
-    args.retain_for_undo = true;
-    args.platform_profile = MssqlNativePlatformProfile::Platform8_3_27_2342;
-    assert!(
-        crate::mssql::activate_staged_main(&args)
-            .unwrap_err()
-            .to_string()
-            .contains("--mode online")
-    );
-    args.mode = MssqlMainActivationModeArg::Online;
-    args.managed_worker = Default::default();
-    assert!(
-        crate::mssql::activate_staged_main(&args)
-            .unwrap_err()
-            .to_string()
-            .contains("fresh managed 2342 owner")
-    );
-}
-
-#[test]
-fn guarded_online_and_worker_observation_conflict_before_creator_effects() {
-    let mut raw = argv("mssql-activate-staged-main");
-    raw.extend([
-        "--retain-for-undo".into(),
-        "--managed-observe-thin-client".into(),
-    ]);
-    assert_eq!(
-        Cli::try_parse_from(raw).unwrap_err().kind(),
-        clap::error::ErrorKind::ArgumentConflict
-    );
-
-    let mut args = activation();
-    args.mode = MssqlMainActivationModeArg::Online;
-    args.platform_profile = MssqlNativePlatformProfile::Platform8_3_27_2342;
-    args.retain_for_undo = true;
-    args.managed_observe_thin_client = true;
-    assert!(
-        crate::mssql::activate_staged_main(&args)
-            .unwrap_err()
-            .to_string()
-            .contains("cannot observe a WORKER handoff")
-    );
-}
-
 fn argv(command: &str) -> Vec<String> {
     let mut args = vec![
         "ibcmd-rs",
@@ -327,51 +243,7 @@ fn public_commands_refuse_external_sql_or_profile_drift() {
         crate::mssql::activate_staged_main(&activation)
             .unwrap_err()
             .to_string()
-            .contains("mssql.main.worker.staged-activation")
-    );
-}
-
-#[test]
-fn current_profile_only_admits_fresh_managed_worker_staged_promotion() {
-    let profile = MssqlNativePlatformProfile::Platform8_3_27_2342;
-    let mut args = activation();
-    args.platform_profile = profile;
-    args.dry_run = true;
-    assert!(
-        crate::mssql::activate_staged_main(&args)
-            .unwrap_err()
-            .to_string()
-            .contains("dry-run is refused before creator effects")
-    );
-    args.mode = MssqlMainActivationModeArg::Online;
-    assert!(
-        crate::mssql::activate_staged_main(&args)
-            .unwrap_err()
-            .to_string()
-            .contains("requires --mode worker")
-    );
-
-    args.managed_worker = Default::default();
-    assert!(
-        crate::mssql::activate_staged_main(&args)
-            .unwrap_err()
-            .to_string()
-            .contains("mssql.main.write")
-    );
-    let mut args = source();
-    args.platform_profile = profile;
-    assert!(
-        crate::mssql_apply::apply_source_change(&args)
-            .unwrap_err()
-            .to_string()
-            .contains("fresh managed source apply requires platform-8.3.27.2214")
-    );
-    args.managed_worker = Default::default();
-    assert!(
-        crate::mssql_apply::apply_source_change(&args)
-            .unwrap_err()
-            .to_string()
-            .contains("mssql.main.write")
+            .contains("platform-8.3.27.2214")
     );
 }
 #[test]
@@ -399,9 +271,9 @@ fn public_programmatic_args_cannot_adopt_an_endpoint() {
 #[test]
 fn public_source_rejects_unsupported_cohort_before_creation() {
     for path in [
-        "InformationRegisters/Unknown/Ext/ObjectModule.bsl",
+        "InformationRegisters/Unknown/Ext/RecordSetModule.bsl",
         "Constants/Unknown/Ext/ObjectModule.bsl",
-        "FilterCriteria/Unknown/Forms/Card/Ext/Form.xml",
+        "Catalogs/Unknown/Forms/Card/Ext/Form.xml",
     ] {
         let mut args = source();
         args.source_path = path.into();
@@ -421,9 +293,7 @@ fn fresh_source_uses_current_measured_module_form_and_template_cohorts() {
         "CommonModules/Probe/Ext/Module.bsl",
         "CommonForms/Probe/Ext/Form.xml",
         "Catalogs/Probe/Ext/ObjectModule.bsl",
-        "Catalogs/Probe/Forms/Card/Ext/Form.xml",
         "InformationRegisters/Probe/Ext/ManagerModule.bsl",
-        "InformationRegisters/Probe/Ext/RecordSetModule.bsl",
         "DataProcessors/Probe/Templates/Page/Ext/Template.xml",
         "Reports/Probe/Templates/Main/Ext/Template.xml",
         "ExchangePlans/Probe/Templates/Text/Ext/Template.txt",
@@ -514,10 +384,6 @@ fn invalid_ports_and_deadline_refuse_before_credentials_or_creation() {
         },
         ManagedWorkerCliArgs {
             managed_timeout_seconds: Some(121),
-            ..portable_group()
-        },
-        ManagedWorkerCliArgs {
-            managed_startup_timeout_seconds: Some(901),
             ..portable_group()
         },
         ManagedWorkerCliArgs {
@@ -663,7 +529,7 @@ fn register_failure_keeps_strong_original_and_skips_consumer_shutdown() {
         Retained::Ready { failure, .. } => {
             assert_eq!(failure.phase, "register/load");
             assert_eq!(
-                failure.error.as_ref().unwrap().to_string(),
+                failure._error.as_ref().unwrap().to_string(),
                 "original register error"
             );
         }
@@ -813,7 +679,6 @@ fn typed_postcommit_refusal_enters_same_retention_and_cannot_signal_or_undo() {
 fn public_fresh_commands_refuse_tail_before_files_credentials_or_creation() {
     let missing =
         std::env::temp_dir().join(format!("managed-cli-tail-refusal-{}", uuid::Uuid::new_v4()));
-    let _scratch = crate::test_scratch::TestScratch::adopt(&missing);
     assert!(!missing.exists());
     let mut source = source();
     let mut activation = activation();
@@ -1056,7 +921,6 @@ fn complete_group_and_empty_group_select_only_their_original_routes() {
 fn complete_programmatic_group_cannot_adopt_any_legacy_target_field() {
     let missing =
         std::env::temp_dir().join(format!("managed-cli-adoption-{}", uuid::Uuid::new_v4()));
-    let _scratch = crate::test_scratch::TestScratch::adopt(&missing);
     assert!(!missing.exists());
     for index in 0..6 {
         let mut source = source();
@@ -1104,41 +968,4 @@ fn complete_programmatic_group_cannot_adopt_any_legacy_target_field() {
         );
     }
     assert!(!missing.exists());
-}
-
-#[test]
-fn retained_ready_diagnostics_never_display_nested_error_text() {
-    fn reason(error: anyhow::Error) -> String {
-        guarded("register/load", || Err::<(), _>(error))
-            .err()
-            .expect("guarded failure")
-            .public_reason()
-    }
-
-    let secret = "registration password=private-secret; SQL=SELECT private";
-    let nested_timeout =
-        anyhow::Error::new(std::io::Error::new(std::io::ErrorKind::TimedOut, secret))
-            .context("managed registration preflight")
-            .context(secret.to_owned());
-    assert_eq!(
-        reason(nested_timeout),
-        "registration preflight deadline exceeded"
-    );
-
-    let nested_stage = anyhow::Error::msg(secret.to_owned())
-        .context("original managed infobase read COM command")
-        .context(secret.to_owned());
-    assert_eq!(reason(nested_stage), "infobase read COM unproved");
-
-    let nested_managed_deadline =
-        anyhow::anyhow!("managed child deadline; no signal sent").context(secret.to_owned());
-    assert_eq!(reason(nested_managed_deadline), "managed deadline exceeded");
-
-    let com_timeout = anyhow::Error::new(std::sync::mpsc::RecvTimeoutError::Timeout)
-        .context("original managed registration COM command")
-        .context(secret.to_owned());
-    assert_eq!(reason(com_timeout), "registration COM deadline exceeded");
-
-    let lookalike = anyhow::Error::msg(format!("managed registration preflight: {secret}"));
-    assert_eq!(reason(lookalike), "outcome unproved");
 }

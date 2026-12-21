@@ -14,7 +14,7 @@ use std::{
 
 use anyhow::{Context, Result};
 
-use super::{LoadError, LoadReport, ScratchScope, TreeDiff, compiled, keys_by_output};
+use super::{LoadError, LoadReport, TreeDiff, compiled, keys_by_output};
 use crate::{
     external::{export, header, rename},
     legacy_version::InfobaseConfigSourceVersion,
@@ -31,14 +31,13 @@ const INTERNAL_ONLY: [&str; 4] = [
 ];
 
 /// `Ok(None)` when `base` is not an external object.
-pub(super) fn load_external(
+pub(crate) fn load_external(
     edited: &Path,
     base: &Path,
     output: &Path,
     source_version: InfobaseConfigSourceVersion,
     diff: &TreeDiff,
     report: &mut LoadReport,
-    scratch_scope: ScratchScope<'_>,
 ) -> std::result::Result<Option<()>, LoadError> {
     let (archive, limits) = compiled::decode_base(base)?;
     let entries = archive
@@ -59,7 +58,7 @@ pub(super) fn load_external(
     let name = main.name.as_str();
     let folder = main.kind.internal_folder();
 
-    let scratch = scratch_scope.allocate("ibcmd-load-external", true)?;
+    let scratch = Scratch::new()?;
     let exported = crate::mssql_dump::export_packed_entries_to_source(
         "storage:cf-cli",
         adapted.entries.clone(),
@@ -69,9 +68,8 @@ pub(super) fn load_external(
         Some(&adapted.foreign),
     )
     .context("failed to export the base in the configuration layout")?;
-    let mut keys = keys_by_output(&exported);
+    let keys = keys_by_output(&exported);
     write_foreign_stubs(&scratch.0, &adapted.foreign, source_version)?;
-    write_configuration_stub(&scratch.0, source_version)?;
 
     // The tree's edits, carried into the configuration layout.
     let root = format!("{name}.xml");
@@ -102,15 +100,6 @@ pub(super) fn load_external(
     ] {
         for path in paths {
             let target = map(path).expect("mapped above");
-            // A help page shares its storage row with Help.xml. The export
-            // report names only that descriptor, even for a page-only edit.
-            if let Some((dir, page)) = target.rsplit_once('/')
-                && dir.ends_with("/Ext/Help")
-                && page.ends_with(".html")
-                && let Some(key) = keys.get(&format!("{dir}.xml")).cloned()
-            {
-                keys.entry(target.clone()).or_insert(key);
-            }
             let bytes =
                 fs::read(edited.join(path)).with_context(|| format!("failed to read {path}"))?;
             let bytes = if *path == root {
@@ -137,14 +126,7 @@ pub(super) fn load_external(
     }
 
     let base_rows = adapted.entries.iter().cloned().collect::<HashMap<_, _>>();
-    let owner = format!("{}.{}", main.kind.internal_kind(), main.name);
-    let edit = compiled::compile_edit(
-        &scratch.0,
-        base_rows,
-        &internal,
-        &keys,
-        Some(super::CompileContext::External(&owner)),
-    )?;
+    let edit = compiled::compile_edit(&scratch.0, base_rows, &internal, &keys)?;
     // The object's row goes back into the main row, under the main entry.
     let original_main = entries_text(&archive, &main.main_uuid)?;
     let mut rows = BTreeMap::new();
@@ -232,36 +214,6 @@ fn write_foreign_stubs(
     Ok(())
 }
 
-/// The configuration root a base-free compile of a new object reads
-/// (`mssql::empty_stage::StageContext::for_objects`): only its uuid and
-/// compatibility mode. An external object has no configuration of its own;
-/// it is compiled as one of the platform its XML dialect names. Never
-/// written over an exported root.
-fn write_configuration_stub(
-    root: &Path,
-    source_version: InfobaseConfigSourceVersion,
-) -> Result<()> {
-    let path = root.join("Configuration.xml");
-    if path.exists() {
-        return Ok(());
-    }
-    let compatibility = if source_version == InfobaseConfigSourceVersion::V2_21 {
-        "Version8_5_1"
-    } else {
-        "Version8_3_27"
-    };
-    let xml = format!(
-        "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<MetaDataObject \
-         xmlns=\"http://v8.1c.ru/8.3/MDClasses\" version=\"{}\">\r\n\
-         \t<Configuration uuid=\"00000000-0000-0000-0000-000000000000\">\r\n\
-         \t\t<Properties>\r\n\t\t\t<Name>External</Name>\r\n\
-         \t\t\t<CompatibilityMode>{compatibility}</CompatibilityMode>\r\n\
-         \t\t</Properties>\r\n\t</Configuration>\r\n</MetaDataObject>",
-        source_version.as_str()
-    );
-    fs::write(&path, xml).context("failed to write the configuration stub")
-}
-
 /// A file of the object's folder with its references back in the
 /// configuration spelling.
 fn internal_bytes(path: &str, bytes: Vec<u8>, main: &header::ExternalMain) -> Vec<u8> {
@@ -270,9 +222,7 @@ fn internal_bytes(path: &str, bytes: Vec<u8>, main: &header::ExternalMain) -> Ve
     };
     if path.ends_with(".xml") {
         rename::to_internal_references(&text, main.kind, &main.name).into_bytes()
-    } else if path.ends_with(".html") && !path.contains("/Ext/Help/") {
-        // The help writer needs the original link to distinguish a literal
-        // target from a reference to the external object.
+    } else if path.ends_with(".html") {
         rename::to_internal_html_references(&text, main.kind, &main.name).into_bytes()
     } else {
         bytes
@@ -348,11 +298,9 @@ fn properties(xml: &str) -> Option<Vec<(String, String)>> {
     let body = &xml[open..close];
     let mut out: Vec<(String, String)> = Vec::new();
     // Every property starts a line at three tabs; its text runs to the next.
-    // A multi-line property's closing tag (`\t\t\t</Synonym>`) continues it.
     let mut starts = body
         .match_indices("\n\t\t\t<")
         .map(|(at, _)| at + 1)
-        .filter(|at| !body[*at..].starts_with("\t\t\t</"))
         .collect::<Vec<_>>();
     starts.push(body.len());
     let lead = &body[..starts[0]];
@@ -390,6 +338,30 @@ fn entries_text(archive: &ibcmd_cf::archive::CfArchive, key: &str) -> Result<Str
         .find(|entry| entry.logical_key().as_str().eq_ignore_ascii_case(key))
         .with_context(|| format!("the base has no entry {key}"))?;
     String::from_utf8(inflate_raw(entry.packed_payload())?).context("the main row is not UTF-8")
+}
+
+/// A scratch directory removed when dropped.
+struct Scratch(std::path::PathBuf);
+
+impl Scratch {
+    fn new() -> Result<Self> {
+        let dir = std::env::temp_dir().join(format!(
+            "ibcmd-load-external-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or_default()
+        ));
+        fs::create_dir_all(&dir)?;
+        Ok(Self(dir))
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
 }
 
 #[cfg(test)]

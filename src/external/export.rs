@@ -82,37 +82,33 @@ fn detect_by<'a>(find: impl Fn(&str) -> Option<&'a [u8]>) -> Result<Option<Exter
     header::parse_main(main_uuid, &main_text)
 }
 
+/// The platform's `AnyIBRef` type id, which a dump made in the configuration
+/// infobase writes `cfg:AnyRef` for an external object (corpus: 17 of 17;
+/// only an empty infobase keeps `AnyIBRef`).
+const ANY_REF_TYPE_ID: &str = "280f5f0e-9c8a-49cc-bf6d-4d296cc17a63";
+
 /// Configuration references an external object carries in `copyinfo`, in the
 /// spelling the pipeline indexes use.
-///
-/// The `AnyIBRef` type set is deliberately not named here: which spelling the
-/// export writes is the dump's compatibility mode's answer
-/// (`mssql_dump::respell_any_ib_ref_by_compatibility`), and an object exported
-/// on its own carries no mode at all. Forcing `cfg:AnyRef` here made the file
-/// route disagree with the platform, whose own `config export --file` of
-/// `Обработка все типы` writes `cfg:AnyIBRef`; the infobase route keeps
-/// `cfg:AnyRef` through the mode the configuration's own row carries.
 pub fn foreign_references(
     info: &copyinfo::CopyInfo,
     main: &ExternalMain,
 ) -> mssql_dump::ForeignReferences {
-    let types: Vec<(String, String, String)> = copyinfo::resolve(info)
+    let mut types: Vec<(String, String, String)> = copyinfo::resolve(info)
         .into_iter()
         .map(|t| (t.type_id, format!("cfg:{}", t.name), t.category.to_owned()))
         .collect();
+    types.push((
+        ANY_REF_TYPE_ID.into(),
+        "cfg:AnyRef".into(),
+        "TypeSet".into(),
+    ));
     let mut objects = copyinfo::object_references(info);
     // Help links name the object itself by its main uuid, which the adapter
     // moved to the object id; renamed to the external spelling on output.
     objects
         .entry(main.main_uuid.clone())
         .or_insert_with(|| format!("{}.{}", main.kind.internal_kind(), main.name));
-    mssql_dump::ForeignReferences {
-        objects,
-        types,
-        external_report_owner: (main.kind == super::ExternalKind::Report)
-            .then(|| main.object_id.clone()),
-        external_help_owner: None,
-    }
+    mssql_dump::ForeignReferences { objects, types }
 }
 
 /// An external object's entries as the configuration pipeline reads them:
@@ -195,9 +191,6 @@ pub fn export_if_external(
         }
     }
 
-    // The load adapter also uses foreign_references, but its base tree
-    // stays in the internal configuration layout.
-    foreign.external_help_owner = Some(format!("{}.{}", main.kind.internal_kind(), main.name));
     let mut report = mssql_dump::export_packed_entries_to_source(
         archive.source_profile().as_str(),
         adapted,
@@ -282,20 +275,28 @@ fn rename_directory(from: &Path, to: &Path) -> std::io::Result<()> {
     unreachable!()
 }
 
-/// Renames XML references. Help links are resolved by the dump pipeline;
-/// rewriting the rendered HTML here would also change literal URLs.
+/// Renames object references in every XML/HTML file under `dir`. A file that
+/// is not UTF-8 (a legacy help page the pipeline writes through unchanged) is
+/// left as it is.
 fn rename_tree(dir: &Path, main: &ExternalMain) -> Result<()> {
     for entry in walkdir::WalkDir::new(dir) {
         let entry = entry?;
         let path = entry.path();
-        if !(entry.file_type().is_file() && path.extension().is_some_and(|ext| ext == "xml")) {
+        let renamable = path
+            .extension()
+            .is_some_and(|ext| ext == "xml" || ext == "html");
+        if !(entry.file_type().is_file() && renamable) {
             continue;
         }
         let bytes = fs::read(path).with_context(|| format!("failed to read {}", path.display()))?;
         let Ok(text) = std::str::from_utf8(&bytes) else {
             continue;
         };
-        let renamed = rename::to_external_references(text, main.kind, &main.name);
+        let renamed = if path.extension().is_some_and(|ext| ext == "html") {
+            rename::to_external_html_references(text, main.kind, &main.name)
+        } else {
+            rename::to_external_references(text, main.kind, &main.name)
+        };
         if renamed != text {
             fs::write(path, renamed)
                 .with_context(|| format!("failed to write {}", path.display()))?;
@@ -313,8 +314,6 @@ fn rewrite_report(
     main: &ExternalMain,
     entries: &[(String, usize)],
 ) {
-    // This is a projected external-object tree, not a held extension image.
-    report.source_receipt = None;
     let prefix = format!("{}/", main.kind.internal_folder());
     let backslashed = format!("{}\\", main.kind.internal_folder());
     let stored = |name: &str| {
@@ -417,7 +416,6 @@ mod tests {
             output_dir: "out".into(),
             source_version: "2.20".into(),
             files_written: 1,
-            source_receipt: None,
             storage: ibcmd_cf::export::StorageExportReport::from_parts(
                 None,
                 2,
@@ -457,31 +455,25 @@ mod tests {
     #[test]
     fn help_links_to_the_object_itself_resolve() {
         let foreign = foreign_references(&copyinfo::CopyInfo::default(), &sample_main());
-        assert!(foreign.external_help_owner.is_none());
         assert_eq!(
             foreign.objects["73380bb1-bee3-4b73-a3df-1dbea99011d2"],
             "DataProcessor.Ввод"
         );
     }
 
-    /// The any-reference type set is not spelled here: a file exported on its
-    /// own has no compatibility mode to spell it with, and the built-in table's
-    /// own name (`cfg:AnyIBRef`) is what the platform writes in that case.
     #[test]
-    fn the_any_reference_spelling_is_left_to_the_compatibility_mode() {
+    fn any_ib_ref_is_written_as_any_ref() {
         let foreign = foreign_references(&copyinfo::CopyInfo::default(), &sample_main());
-        assert!(
-            foreign
-                .types
-                .iter()
-                .all(|(type_id, _, _)| type_id != "280f5f0e-9c8a-49cc-bf6d-4d296cc17a63")
-        );
+        assert!(foreign.types.contains(&(
+            "280f5f0e-9c8a-49cc-bf6d-4d296cc17a63".to_owned(),
+            "cfg:AnyRef".to_owned(),
+            "TypeSet".to_owned()
+        )));
     }
 
     #[test]
     fn rename_skips_files_that_are_not_utf8() {
         let dir = std::env::temp_dir().join(format!("ibcmd-rename-tree-{}", std::process::id()));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&dir);
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("Ext/Help")).unwrap();
         // windows-1251 "ссылка DataProcessor.Ввод" — upstream writes such pages through unchanged

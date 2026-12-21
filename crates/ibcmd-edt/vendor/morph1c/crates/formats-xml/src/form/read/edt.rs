@@ -62,44 +62,23 @@ pub(crate) fn read_edt(root: &Element) -> Result<FormBody, FormError> {
         a.claimed.set(true);
     }
 
-    // `xmlns:core_1` — alias DCS-core-namespace в current-EDT 2026.2 (когда `core` уже занят
-    // mcore). Витнессирован не только на `<DesignTimeValueValue>`, но и на
-    // `<DataCompositionChoiceParameters>` (ZUP DocumentJournal.НесчастныеСлучаи.ФормаСписка:
-    // `<values xsi:type="core_1:DataCompositionChoiceParameters">`); поэтому обязательность
-    // определяется ПРИВЯЗКОЙ префикса к DCS-core URI: объявлен ⇒ должен биндиться к нему.
-    // Восстанавливается на записи из содержимого, в IR не хранится.
-    if let Some(a) = root.attr("xmlns:core_1") {
-        if a.value != "http://g5.1c.ru/v8/dt/data-composition-system/core" {
-            return Err(FormError::Envelope(format!(
-                "root xmlns:core_1={:?} want DCS core namespace",
-                a.value
-            )));
-        }
-        // A declaration is a claim only when the document actually binds the
-        // prefix: an unused extra namespace declaration stays unclaimed and
-        // fails the totality check like any other unwitnessed cell.
-        if tree_mentions_prefix(root, "core_1") {
-            a.claimed.set(true);
-        }
-    }
-
-/// Whether any element or attribute value in the subtree references `prefix:`.
-fn tree_mentions_prefix(root: &Element, prefix: &str) -> bool {
-    fn visit(element: &Element, needle: &str) -> bool {
-        if element.prefix == needle {
-            return true;
-        }
-        if element
-            .attrs
+    fn uses_dcs_value(el: &Element) -> bool {
+        el.attrs
             .iter()
-            .any(|attr| attr.value.contains(needle))
-        {
-            return true;
-        }
-        element.children.iter().any(|child| visit(child, needle))
+            .any(|a| a.name == "xsi:type" && a.value == "core_1:DesignTimeValueValue")
+            || el.children.iter().any(uses_dcs_value)
     }
-    visit(root, &format!("{prefix}:"))
-}
+    match (root.attr("xmlns:core_1"), uses_dcs_value(&root)) {
+        (Some(a), true) if a.value == "http://g5.1c.ru/v8/dt/data-composition-system/core" => {
+            a.claimed.set(true)
+        }
+        (None, false) => {}
+        _ => {
+            return Err(FormError::Envelope(
+                "DCS core namespace must bind interpreted DesignTimeValueValue".into(),
+            ));
+        }
+    }
 
     let mut body = FormBody::new();
 
@@ -296,7 +275,6 @@ pub(crate) fn read_edt_auto_command_bar(el: &Element) -> Result<AutoCommandBar, 
             c.claim_with_text();
             c.text.clone()
         });
-    let tool_tip = read_edt_title_multi(el, "toolTip")?;
     // Дочерние контролы панели (`<items>` — как правило Button-команды).
     let mut items = Vec::new();
     for c in el
@@ -341,7 +319,6 @@ pub(crate) fn read_edt_auto_command_bar(el: &Element) -> Result<AutoCommandBar, 
             "name",
             "id",
             "displayImportance",
-            "toolTip",
             "items",
             "visible",
             "horizontalAlign",
@@ -353,7 +330,6 @@ pub(crate) fn read_edt_auto_command_bar(el: &Element) -> Result<AutoCommandBar, 
         id,
         horizontal_align: ha,
         display_importance,
-        tool_tip,
         auto_fill,
         items,
         visible,
@@ -904,7 +880,6 @@ pub(crate) fn read_edt_data_attribute(el: &Element) -> Result<FormDataAttribute,
     )?;
     Ok(FormDataAttribute {
         chart_settings: None,
-        planner_settings: None,
         name,
         id,
         title,
@@ -1051,19 +1026,6 @@ pub(crate) fn read_edt_attribute_ext_info(
                 ));
             }
             Ok((false, None, false, None, Some("GanttChart")))
-        }
-        // «Планировщик» — тот же класс пустых EDT-only маркеров (реквизит с
-        // `valueType`=Planner). Тело настроек EDT держит в сайдкаре
-        // `Attributes/<attr>/ExtInfo/PlannerSettings.pnrs` (planner_settings, транскодит
-        // pipeline); Designer инлайнит его в `<Settings xsi:type="pl:Planner">`.
-        "form:PlannerExtInfo" => {
-            xt.claimed.set(true);
-            if !ex.children.is_empty() || !ex.text.is_empty() {
-                return Err(FormError::Frame(
-                    "form:PlannerExtInfo: must be empty (§1.0)".into(),
-                ));
-            }
-            Ok((false, None, false, None, Some("Planner")))
         }
         "form:DynamicListExtInfo" => {
             xt.claimed.set(true);

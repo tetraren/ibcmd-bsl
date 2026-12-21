@@ -50,29 +50,27 @@ use crate::cli::{
 };
 use crate::compiler::bodies::template::{
     TemplateKind, TemplateSource, compile_evidenced_template,
-    compile_evidenced_template_with_source_policy, compile_scalar_source_template,
+    compile_evidenced_template_with_resolvers,
 };
 use crate::compiler::families::assets::{SourceAssetRegistry, SourceAssetRole};
 use crate::compiler::{
     AdditionalIndexesMapping, CompileAxes, CompileRequest, SourcePayload, compile_source,
 };
-use crate::metadata_model::descriptor_patch::{
-    compile_common_module_descriptor_blob, compile_or_patch_descriptor_blob,
-};
 use crate::module_blob::{
-    CommonModuleProperties, InterfaceAssetSource, MetadataSource, MetadataSourceContext,
-    PredefinedPatch, SimpleMetadataXmlProperties, VersionReplacement,
-    business_process_flowchart_base_free_blockers, command_interface_base_free_blockers,
-    command_interface_xml_can_pack_without_base, common_module_metadata_base_free_blockers,
-    form_body_base_free_blockers, form_body_base_free_compilation_blockers, hex_sha256,
-    interface_asset_plaintext, metadata_xml_base_free_blockers, module_blob_text_sha256,
+    CommonModuleXmlProperties, InterfaceAssetSource, MetadataSourceContext, PredefinedPatch,
+    SimpleMetadataXmlProperties, VersionReplacement, business_process_flowchart_base_free_blockers,
+    command_interface_base_free_blockers, command_interface_xml_can_pack_without_base,
+    common_module_metadata_base_free_blockers, form_body_base_free_blockers,
+    form_body_base_free_compilation_blockers, hex_sha256, interface_asset_plaintext,
+    metadata_xml_base_free_blockers, module_blob_text_sha256,
     pack_business_process_flowchart_blob_from_xml, pack_command_interface_blob_from_xml,
-    pack_exchange_plan_content_blob_from_xml, pack_ext_picture_blob_from_xml_and_bytes,
-    pack_form_body_blob_from_form_xml_base_free,
+    pack_common_module_metadata_blob_from_xml, pack_exchange_plan_content_blob_from_xml,
+    pack_ext_picture_blob_from_xml_and_bytes, pack_form_body_blob_from_form_xml_base_free,
     pack_form_body_blob_from_form_xml_with_source_and_assets, pack_help_blob_from_parts,
-    pack_interface_asset_blob, pack_module_blob_container_bytes, pack_role_rights_blob_base_free,
-    pack_role_rights_blob_from_xml_with_source, pack_schedule_blob_from_xml,
-    pack_style_body_blob_from_xml, parse_common_module_properties,
+    pack_interface_asset_blob, pack_module_blob_container_bytes, pack_native_form_body_blob,
+    pack_role_rights_blob_base_free, pack_role_rights_blob_from_xml_with_source,
+    pack_schedule_blob_from_xml, pack_simple_metadata_blob_from_xml_with_source,
+    pack_style_body_blob_from_xml, parse_common_module_xml_properties,
     parse_ext_picture_file_name_from_xml, parse_help_pages_from_xml,
     parse_simple_metadata_xml_properties, parse_template_type_from_xml,
     patch_predefined_data_blob_from_xml, patch_versions_blob_bytes,
@@ -80,16 +78,11 @@ use crate::module_blob::{
     raw_deflated_first_base64_payload_sha256, raw_deflated_help_content_sha256,
     raw_deflated_plain_sha256, role_rights_base_free_blockers, versions_base_free_blockers,
 };
-use crate::module_blob::{HtmlPageOwner, html_page_storage_bytes_with_attachments};
+use crate::module_blob::{HtmlPageOwner, html_page_storage_bytes};
 use crate::mssql_main_activation::{
     MainActivationDryRunReport, MainActivationExecutor, MainActivationMode, MainActivationPlan,
-    MainActivationSnapshot as MainPublicationSnapshot, prepare_main_activation_for,
+    MainActivationSnapshot as MainPublicationSnapshot, MainStorageRow, prepare_main_activation_for,
     render_main_activation_sql_with,
-};
-// The inputs of a main activation, at their old paths (`mssql_apply` reads the marker rule).
-pub(crate) use crate::mssql_main_activation::{
-    ActivationInputs, allowed_activation_targets, exactly_one_optional_marker,
-    read_activation_inputs,
 };
 use crate::parallel;
 use crate::source::{scan_sources, scan_sources_with_prefixes};
@@ -97,29 +90,19 @@ use crate::source_audit::{
     SourceLoadCoverageAuditReport, audit_source_load_coverage_from_manifest,
 };
 use crate::source_listing;
-use crate::sql::{
-    ScriptVariables, SqlBackend, SqlExec, SqlLogin, SqlOptions, SqlParam, SqlTarget, SqlTools,
-};
+use crate::sql::{ScriptVariables, SqlBackend, SqlExec, SqlOptions, SqlParam, SqlTools};
 
 pub mod base_free_cf;
 pub mod cf_load_stage;
 mod delta_stage;
-mod import_guard;
-mod incremental_object_add;
-pub(crate) use import_guard::PreparedImport;
 pub(crate) mod empty_stage;
 pub mod files_stage;
-mod form_representation;
 pub(crate) mod offline_compile;
+pub(crate) mod parent_configuration_spool;
 mod override_stage;
+pub mod partial_cf;
 mod patch_refusal;
 mod stage_guard;
-// For the import into a file infobase (`crate::file_infobase`).
-pub(crate) use override_stage::deleted_row as stage_deleted_row;
-pub(crate) use stage_guard::{
-    GuardRequest, StageKind, TreeFiles, strict_source_content_equal, verify_staged_state,
-    verify_staged_state_locked, wanted as stage_guard_wanted,
-};
 mod stage_timing;
 
 pub use override_stage::StageOverrides;
@@ -370,13 +353,9 @@ pub struct MssqlActivateStagedMainReport {
     pub claimed_platform_profile: String,
     pub verified_platform_profile: String,
     pub storage_schema_sha256: String,
-    pub identity_source: &'static str,
-    pub physical_database_binding_verified: bool,
     pub dry_run: bool,
     pub executed: bool,
     pub activation: MainActivationDryRunReport,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub publication_sql_session_id: Option<i64>,
     pub script: PathBuf,
     pub recovery: PathBuf,
     pub tail_log_output: Option<PathBuf>,
@@ -387,9 +366,6 @@ pub struct MssqlActivateStagedMainReport {
     /// Internally created lifetime only; absent on generic endpoint commands.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub managed_worker: Option<serde_json::Value>,
-    /// Resolution chosen while the original managed ONLINE owner was retained.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub guarded_online_undo: Option<&'static str>,
     /// What the live gate found before the promotion (#409 F-9, F-10): the log backup chain, the tail directory, the sessions whose
     /// work the switch interrupts. Only for the `live` mode on the built-in SQL client.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -467,7 +443,7 @@ pub struct StageCommonModuleMetadataReport {
     pub database: String,
     pub module_id: String,
     pub xml: PathBuf,
-    pub properties: CommonModuleProperties,
+    pub properties: CommonModuleXmlProperties,
     pub script: PathBuf,
     pub before: StorageTableManifest,
     pub after: StorageTableManifest,
@@ -484,7 +460,7 @@ pub struct StageCommonModuleObjectReport {
     pub module_body_id: String,
     pub xml: PathBuf,
     pub text: PathBuf,
-    pub properties: CommonModuleProperties,
+    pub properties: CommonModuleXmlProperties,
     pub script: PathBuf,
     pub before: StorageTableManifest,
     pub after: StorageTableManifest,
@@ -513,7 +489,7 @@ pub struct StagedCommonModuleObjectReport {
     pub module_body_id: String,
     pub xml: PathBuf,
     pub text: PathBuf,
-    pub properties: CommonModuleProperties,
+    pub properties: CommonModuleXmlProperties,
     pub metadata_plain_bytes: usize,
     pub metadata_blob: GeneratedBlobReport,
     pub text_bytes: usize,
@@ -540,23 +516,12 @@ pub struct StageSourceObjectsReport {
     pub before: StorageTableManifest,
     pub after: StorageTableManifest,
     pub versions_blob: GeneratedBlobReport,
-    /// Identity of the whole base-free stage prepared by the writer.
-    #[serde(skip)]
-    pub(crate) expected_stage: Option<ibcmd_config_apply::snapshot::StageIdentity>,
     pub version_replacements: Vec<VersionReplacement>,
     /// What the guard compared with the tree, when it ran.
     pub verification: Option<StageVerification>,
     /// What a patch stage built from the tree because the target's rows could
     /// not carry it, when it looked.
     pub overrides: Option<StageOverrides>,
-    #[serde(skip)]
-    pub(crate) exact_stage: Option<ExactSourceStageReceipt>,
-}
-
-#[derive(Debug)]
-pub(crate) struct ExactSourceStageReceipt {
-    rows: Vec<crate::mssql_main_activation::MainStorageRow>,
-    session_id: i64,
 }
 
 /// What a bulk stage writes besides the rows of the objects it prepared:
@@ -667,7 +632,7 @@ struct PreparedCommonModuleObjectStage {
     has_module_body: bool,
     xml: PathBuf,
     text: PathBuf,
-    properties: CommonModuleProperties,
+    properties: CommonModuleXmlProperties,
     metadata_plain_bytes: usize,
     metadata_blob: Vec<u8>,
     metadata_blob_sha256: String,
@@ -1000,15 +965,22 @@ pub fn activate_staged_main(
     if crate::mssql_managed_worker::cli::selects_fresh(&args.managed_worker)? {
         return crate::mssql_managed_worker::cli::activate(args);
     }
-    if args.managed_observe_thin_client {
-        bail!("thin-client observation requires a fresh managed worker");
-    }
     if args.live_compact_recovery && !args.live_checkpoint {
         bail!("--live-compact-recovery requires --live-checkpoint");
     }
+    if args.live_checkpoint && !matches!(args.mode, MssqlMainActivationModeArg::Live) {
+        bail!("--live-checkpoint requires --mode live");
+    }
+
     // The declared policy is checked before any external process starts, so an
     // unsupported build never reaches rac, sqlcmd, or the source tree.
-    require_staged_main_capability(args, None, false)?;
+    args.platform_profile.require_main_write_supported()?;
+    if args.live_checkpoint
+        && args.platform_profile
+            != crate::mssql_platform_profile::MssqlNativePlatformProfile::Platform8_3_27_2214
+    {
+        bail!("live continuation checkpoint is measured on platform-8.3.27.2214 only");
+    }
 
     if args.interrupt_sessions && !matches!(args.mode, MssqlMainActivationModeArg::Live) {
         bail!("--interrupt-sessions is only valid for live activation");
@@ -1039,74 +1011,6 @@ pub fn activate_staged_main(
     activate_staged_main_verified(args, profile_verification)
 }
 
-fn require_staged_main_capability(
-    args: &MssqlActivateStagedMainArgs,
-    managed: Option<&crate::mssql_managed_worker::NativeManagedWorker>,
-    exact_configuration_module_online: bool,
-) -> Result<()> {
-    require_main_activation_transport(
-        args.mode,
-        args.sqlcmd.is_some() || args.bcp_executable.is_some(),
-    )?;
-    if args.retain_for_undo {
-        if args.managed_observe_thin_client {
-            bail!("guarded ONLINE undo cannot observe a WORKER handoff");
-        }
-        if managed.is_none()
-            || args.mode != MssqlMainActivationModeArg::Online
-            || args.platform_profile
-                != crate::mssql_platform_profile::MssqlNativePlatformProfile::Platform8_3_27_2342
-            || args.dry_run
-            || args.live_checkpoint
-            || args.live_compact_recovery
-            || args.sqlcmd.is_some()
-            || args.bcp_executable.is_some()
-            || args.interrupt_sessions
-            || args.tail_log_output.is_some()
-        {
-            bail!("guarded ONLINE undo requires the fresh managed 2342 owner and built-in SQL");
-        }
-        return Ok(());
-    }
-    if managed.is_some() {
-        if args.mode != MssqlMainActivationModeArg::Worker
-            || args.live_checkpoint
-            || args.live_compact_recovery
-            || args.sqlcmd.is_some()
-            || args.bcp_executable.is_some()
-            || args.interrupt_sessions
-        {
-            bail!("managed staged main activation requires worker mode and built-in SQL");
-        }
-        return args
-            .platform_profile
-            .require_managed_staged_main_worker_supported();
-    }
-    if exact_configuration_module_online && args.mode == MssqlMainActivationModeArg::Online {
-        args.platform_profile
-            .require_online_configuration_module_source_supported()
-    } else if args.live_checkpoint {
-        if !matches!(args.mode, MssqlMainActivationModeArg::Live) {
-            bail!("--live-checkpoint requires --mode live");
-        }
-        args.platform_profile.require_live_checkpoint_supported()
-    } else {
-        args.platform_profile.require_main_write_supported()
-    }
-}
-
-pub(crate) fn require_main_activation_transport(
-    mode: MssqlMainActivationModeArg,
-    external_tools: bool,
-) -> Result<()> {
-    if mode != MssqlMainActivationModeArg::Exclusive && external_tools {
-        bail!(
-            "main ONLINE, LIVE and WORKER activation require the built-in SQL client; omit --sqlcmd and --bcp-executable"
-        );
-    }
-    Ok(())
-}
-
 /// [`activate_staged_main`] for a caller that has verified the platform
 /// profile of this same target already (`apply_source_change`), so the two
 /// rac calls and the SQL probe run once per command (#409 F-6).
@@ -1123,9 +1027,7 @@ pub(crate) fn activate_staged_main_managed(
     args: &MssqlActivateStagedMainArgs,
     session: &mut crate::mssql_managed_worker::NativeManagedWorker,
 ) -> Result<MssqlActivateStagedMainReport> {
-    require_staged_main_capability(args, Some(session), false)?;
-    session.require_activation_target(&args.managed_target())?;
-    session.observe_thin_client_before_plan()?;
+    session.require_activation_target(args)?;
     let profile = session.verify_target_profile(
         args.platform_profile,
         crate::mssql_platform_profile::MssqlNativeProfileVerificationOptions {
@@ -1154,66 +1056,17 @@ pub(crate) fn activate_staged_main_source_verified(
     profile: crate::mssql_platform_profile::MssqlNativeProfileVerification,
     managed: Option<&mut crate::mssql_managed_worker::NativeManagedWorker>,
     original: &crate::mssql_config_apply::dynamic::SourceOwnerPreimages,
-    exact_stage: Option<&ExactSourceStageReceipt>,
-    original_sql: Option<&SqlExec>,
 ) -> Result<MssqlActivateStagedMainReport> {
-    let exact = match (exact_stage, original_sql) {
-        (Some(receipt), Some(sql)) => Some(ExactSourceStage { receipt, sql }),
-        (None, None) => None,
-        _ => bail!("an exact stage receipt requires the original SQL session"),
-    };
-    activate_staged_main_verified_inner(
-        args,
-        profile,
-        managed,
-        Some(SourceActivation { original, exact }),
-    )
-}
-
-struct ExactSourceStage<'a> {
-    receipt: &'a ExactSourceStageReceipt,
-    sql: &'a SqlExec,
-}
-
-struct SourceActivation<'a> {
-    original: &'a crate::mssql_config_apply::dynamic::SourceOwnerPreimages,
-    exact: Option<ExactSourceStage<'a>>,
+    activate_staged_main_verified_inner(args, profile, managed, Some(original))
 }
 
 fn activate_staged_main_verified_inner(
     args: &MssqlActivateStagedMainArgs,
     profile_verification: crate::mssql_platform_profile::MssqlNativeProfileVerification,
     mut managed: Option<&mut crate::mssql_managed_worker::NativeManagedWorker>,
-    source: Option<SourceActivation<'_>>,
+    source_preimages: Option<&crate::mssql_config_apply::dynamic::SourceOwnerPreimages>,
 ) -> Result<MssqlActivateStagedMainReport> {
-    let exact_stage = source.as_ref().and_then(|source| source.exact.as_ref());
-    let exact_configuration_module_online = exact_stage.is_some();
-    require_staged_main_capability(args, managed.as_deref(), exact_configuration_module_online)?;
-    if exact_configuration_module_online
-        && (!profile_verification.physical_database_binding_verified
-            || profile_verification.verified_platform_profile != args.platform_profile.id()
-            || Some(profile_verification.verified_cluster_id) != args.cluster_id
-            || Some(profile_verification.verified_infobase_id) != args.infobase_id)
-    {
-        bail!("configuration module source publication requires a verified physical MSSQL binding");
-    }
-    let source_preimages = source.as_ref().map(|source| source.original);
-    let managed_2342 = managed.is_some()
-        && args.platform_profile
-            == crate::mssql_platform_profile::MssqlNativePlatformProfile::Platform8_3_27_2342;
-    if let Some(session) = managed.as_deref_mut().filter(|_| managed_2342) {
-        if !profile_verification.physical_database_binding_verified
-            || profile_verification.verified_platform_profile != args.platform_profile.id()
-            || profile_verification.claimed_platform_profile != args.platform_profile.id()
-            || Some(profile_verification.verified_cluster_id) != args.cluster_id
-            || Some(profile_verification.verified_infobase_id) != args.infobase_id
-        {
-            bail!(
-                "managed staged main activation requires verified physical SQL layout and exact owned target"
-            );
-        }
-        session.require_activation_target(&args.managed_target())?;
-    }
+    args.platform_profile.require_main_write_supported()?;
     if args.interrupt_sessions && !matches!(args.mode, MssqlMainActivationModeArg::Live) {
         bail!("--interrupt-sessions is only valid for live activation");
     }
@@ -1226,63 +1079,22 @@ fn activate_staged_main_verified_inner(
         &args.sql_pwd_env,
     );
     let user = args.sql_user.as_deref();
-    let sql = if let Some(exact) = exact_stage {
-        exact.sql.clone()
-    } else if args.retain_for_undo {
-        guarded_online_undo_sql(
-            &args.server,
-            user,
-            password.as_deref(),
-            args.sqlcmd_trust_cert,
-        )?
-    } else {
-        stage_sql_with_certificate_policy(
-            args.sqlcmd.as_deref(),
-            args.bcp_executable.as_deref(),
-            &args.server,
-            user,
-            password.as_deref(),
-            &args.sql_pwd_env,
-            args.sqlcmd_trust_cert,
-        )?
-    };
-    let live_sql_version = args
-        .live_checkpoint
-        .then(|| {
-            crate::mssql_live_continue::preflight_backend(
-                &sql,
-                &args.database,
-                args.platform_profile,
-            )
-        })
-        .transpose()?;
-    let inputs = read_activation_inputs(
-        &crate::mssql_dump::StoredActivationRows,
-        &sql,
-        &args.database,
+    let sql = stage_sql_with_certificate_policy(
+        args.sqlcmd.as_deref(),
+        args.bcp_executable.as_deref(),
+        &args.server,
+        user,
+        password.as_deref(),
+        &args.sql_pwd_env,
+        args.sqlcmd_trust_cert,
     )?;
-    if exact_stage.is_some_and(|expected| expected.receipt.rows != inputs.staged) {
-        bail!("configuration module ConfigSave changed after verified staging");
+    if args.live_checkpoint {
+        crate::mssql_live_continue::preflight_backend(&sql, &args.database)?;
     }
+    let inputs = read_activation_inputs(&sql, &args.database)?;
     if inputs.staged.is_empty() {
         bail!("ConfigSave is empty; there is no staged main-configuration change");
     }
-    let mode = match args.mode {
-        MssqlMainActivationModeArg::Exclusive => MainActivationMode::Exclusive,
-        MssqlMainActivationModeArg::Online => MainActivationMode::Online,
-        MssqlMainActivationModeArg::Live => MainActivationMode::Live,
-        MssqlMainActivationModeArg::Worker => MainActivationMode::Worker,
-    };
-    let mut preconditions = if mode == MainActivationMode::Exclusive {
-        String::new()
-    } else {
-        crate::mssql_config_apply::dynamic::prove_staged_metadata(
-            &sql,
-            &args.database,
-            args.platform_profile,
-            &inputs,
-        )?
-    };
     let allowed_targets = allowed_activation_targets(&inputs.staged);
     let ActivationInputs {
         staged,
@@ -1290,10 +1102,16 @@ fn activate_staged_main_verified_inner(
         config_marker,
         params_marker,
     } = inputs;
+    let mode = match args.mode {
+        MssqlMainActivationModeArg::Exclusive => MainActivationMode::Exclusive,
+        MssqlMainActivationModeArg::Online => MainActivationMode::Online,
+        MssqlMainActivationModeArg::Live => MainActivationMode::Live,
+        MssqlMainActivationModeArg::Worker => MainActivationMode::Worker,
+    };
     // The exclusive mode is carried out by the own apply (`mssql_config_apply`), which folds the rows of the
     // online generations the way the native apply does (#408 step 2). It needs the built-in SQL client; with
     // `--sqlcmd` the script of this module carries the promotion out and refuses such a database (step 1), as
-    // does the live mode.
+    // do the live and worker modes.
     let executor =
         MainActivationExecutor::for_mode(mode, matches!(sql.backend(), SqlBackend::Client(_)));
     let plan = prepare_main_activation_for(
@@ -1308,20 +1126,10 @@ fn activate_staged_main_verified_inner(
         &allowed_targets,
         args.allow_non_lab,
     )
-    .map_err(anyhow::Error::new)?
-    .with_profile_verification(&profile_verification);
-    if args.managed_observe_thin_client && plan.is_no_op() {
-        bail!("managed thin-client observation requires a new generation and worker handoff");
-    }
-    if mode == MainActivationMode::Live
-        && !plan.is_no_op()
-        && !profile_verification.physical_database_binding_verified
-    {
-        crate::mssql_platform_profile::refuse_unbound_live_sessions(&sql, &args.database)?;
-    }
+    .map_err(anyhow::Error::new)?;
     if let Some(session) = managed.as_deref_mut() {
         if !args.dry_run && !plan.is_no_op() {
-            session.require_activation_target(&args.managed_target())?;
+            session.require_activation_target(args)?;
         }
     } else {
         crate::mssql_worker_switch::preflight_worker_execution(
@@ -1336,10 +1144,11 @@ fn activate_staged_main_verified_inner(
     // write, on the cluster's word.
     let plan = if mode == MainActivationMode::Exclusive && !plan.is_no_op() {
         plan.with_own_ras_processes(
-            crate::mssql_platform_profile::own_ras_processes_for_verified_exclusive(
+            crate::mssql_platform_profile::own_ras_processes_for_exclusive(
                 &args.rac,
                 &args.ras_endpoint,
-                &profile_verification,
+                profile_verification.verified_cluster_id,
+                profile_verification.verified_infobase_id,
             )?,
         )
     } else {
@@ -1348,19 +1157,11 @@ fn activate_staged_main_verified_inner(
     if plan.is_carried_out_by_config_apply() {
         return activate_by_config_apply(args, &sql, &plan, profile_verification, source_preimages);
     }
-    if let Some(original) = source_preimages {
+    let plan = if let Some(original) = source_preimages {
         original.require_current(&sql, &args.database)?;
-        preconditions.push_str(&original.precondition_sql(&args.database)?);
-    }
-    let plan = plan.with_precondition_sql(preconditions);
-    let (plan, online_undo) = if args.retain_for_undo {
-        let session = managed
-            .as_deref_mut()
-            .context("missing guarded ONLINE owner")?;
-        let (plan, undo) = session.prepare_online_undo(&sql, plan)?;
-        (plan, Some(undo))
+        plan.with_precondition_sql(original.precondition_sql(&args.database)?)
     } else {
-        (plan, None)
+        plan
     };
     if matches!(args.mode, MssqlMainActivationModeArg::Live)
         && args
@@ -1407,20 +1208,11 @@ fn activate_staged_main_verified_inner(
         args.interrupt_sessions,
     )
     .map_err(anyhow::Error::new)?;
-    if exact_configuration_module_online {
-        // The text artifact cannot reproduce the original connection or the
-        // typed parameters and commit receipt owned by the public command.
-        rendered.sql.insert_str(0, "-- Inspection only. The CLI owns the original SQL session and the commit receipt.\nTHROW 57254, 'Inspection-only source publication artifact', 1;\n");
-    }
     crate::mssql_main_activation::protect_live_script(
         &args.database,
         args.live_checkpoint,
         &mut rendered,
     );
-    if managed_2342 {
-        rendered.sql =
-            crate::mssql_live_continue::guard_pending_live(&args.database, &rendered.sql);
-    }
     let worker_options = if matches!(args.mode, MssqlMainActivationModeArg::Worker)
         && !plan.is_no_op()
         && managed.is_none()
@@ -1441,13 +1233,8 @@ fn activate_staged_main_verified_inner(
         .with_context(|| format!("failed to create {}", artifact_root.display()))?;
     let token = &rendered.report.recovery_token[..16];
     let script = args.script_output.clone().unwrap_or_else(|| {
-        let purpose = if exact_configuration_module_online {
-            "inspect_activation"
-        } else {
-            "activate"
-        };
         artifact_root.join(format!(
-            "{purpose}_{}_{}.sql",
+            "activate_{}_{}.sql",
             safe_file_stem(&args.database),
             token
         ))
@@ -1468,16 +1255,14 @@ fn activate_staged_main_verified_inner(
     )?;
 
     let live_artifact_path = recovery.with_extension("live.json");
-    let live_artifact = if let Some(sql_engine_version) =
-        live_sql_version.filter(|_| !plan.is_no_op())
-    {
+    let live_artifact = if args.live_checkpoint && !plan.is_no_op() {
         let SqlBackend::Client(client) = sql.backend() else {
             bail!("live phase splitting requires the built-in SQL client; --sqlcmd is refused");
         };
         let identity = crate::mssql_live_continue::identity(client, &args.database)?;
         let artifact = crate::mssql_live_continue::LiveArtifact {
             format: 1,
-            sql_engine_version,
+            sql_engine_version: crate::mssql_live_continue::LIVE_SQL_VERSION.to_owned(),
             verified_platform_profile: profile_verification.verified_platform_profile.clone(),
             storage_schema_sha256: profile_verification.storage_schema_sha256.clone(),
             operation: uuid::Uuid::from_slice(
@@ -1503,13 +1288,12 @@ fn activate_staged_main_verified_inner(
             uuid::Uuid::parse_str(&artifact.identity.database_guid)?
         );
         rendered.sql = format!(
-            "USE [master]; IF CONVERT(nvarchar(128),SERVERPROPERTY('ProductVersion'))<>N'{}' THROW 57261,'live continuation SQL Server version changed',1; DECLARE @LivePhaseLock int; EXEC @LivePhaseLock=sys.sp_getapplock @Resource=N'{resource}',@LockMode='Exclusive',@LockOwner='Session',@LockTimeout=0; IF @LivePhaseLock<0 THROW 57260,'live switch is already running',1; BEGIN TRY\n{}\nUSE [master]; EXEC sys.sp_releaseapplock @Resource=N'{resource}',@LockOwner='Session'; END TRY BEGIN CATCH USE [master]; EXEC sys.sp_releaseapplock @Resource=N'{resource}',@LockOwner='Session'; THROW; END CATCH;",
-            artifact.sql_engine_version, rendered.sql
+            "USE [master]; IF CONVERT(nvarchar(128),SERVERPROPERTY('ProductVersion'))<>N'17.0.1135.8' THROW 57261,'live continuation is measured on SQL Server 17.0.1135.8 only',1; DECLARE @LivePhaseLock int; EXEC @LivePhaseLock=sys.sp_getapplock @Resource=N'{resource}',@LockMode='Exclusive',@LockOwner='Session',@LockTimeout=0; IF @LivePhaseLock<0 THROW 57260,'live switch is already running',1; BEGIN TRY\n{}\nUSE [master]; EXEC sys.sp_releaseapplock @Resource=N'{resource}',@LockOwner='Session'; END TRY BEGIN CATCH USE [master]; EXEC sys.sp_releaseapplock @Resource=N'{resource}',@LockOwner='Session'; THROW; END CATCH;",
+            rendered.sql
         );
         let pending = crate::mssql_live_continue::pending_operation_query(&args.database);
-        let fork_guard = crate::mssql_live_continue::checkpoint_fork_guard(&args.database);
         let guarded = format!(
-            "IF NOT EXISTS(SELECT 1 FROM sys.databases d JOIN sys.database_recovery_status r ON r.database_id=d.database_id WHERE d.name=N'{}' AND d.state_desc=N'ONLINE' AND d.user_access_desc=N'MULTI_USER' AND r.database_guid='{}' AND r.family_guid='{}' AND r.recovery_fork_guid='{}') THROW 57262,'live phase 1 database identity changed',1; IF EXISTS({pending}) THROW 57269,'an earlier live cycle 1 is unfinished; continue it before another activation',1; {fork_guard}",
+            "IF NOT EXISTS(SELECT 1 FROM sys.databases d JOIN sys.database_recovery_status r ON r.database_id=d.database_id WHERE d.name=N'{}' AND d.state_desc=N'ONLINE' AND d.user_access_desc=N'MULTI_USER' AND r.database_guid='{}' AND r.family_guid='{}' AND r.recovery_fork_guid='{}') THROW 57262,'live phase 1 database identity changed',1; IF EXISTS({pending}) THROW 57269,'an earlier live cycle 1 is unfinished; continue it before another activation',1;",
             args.database.replace('\'', "''"),
             artifact.identity.database_guid,
             artifact.identity.family_guid,
@@ -1528,58 +1312,29 @@ fn activate_staged_main_verified_inner(
     let mut live_continuation = None;
     let mut worker_switch = None;
     let mut managed_worker = None;
-    let mut guarded_online_undo = None;
-    let mut publication_sql_session_id = None;
     if !args.dry_run {
         let worker_plan = worker_options
             .as_ref()
             .map(crate::mssql_worker_switch::prepare_dedicated_worker)
             .transpose()?;
-        let mut publish = || {
-            if let Some(exact) = exact_stage {
-                let client = sql.client().context("missing original SQL client")?;
-                let receipt = crate::mssql_main_activation::publish_retained_online(
-                    client,
-                    &args.database,
-                    &plan,
-                    &exact.receipt.rows,
-                    exact.receipt.session_id,
-                    &mut || Ok(ibcmd_cancel::check()?),
-                )?;
-                publication_sql_session_id = Some(receipt.session_id);
-                Ok(())
-            } else {
-                run_sql_file(&sql, &script)
-            }
-        };
-        if let Some(undo) = online_undo {
-            let session = managed
-                .as_deref_mut()
-                .context("missing guarded ONLINE owner")?;
-            guarded_online_undo = Some(session.publish_and_resolve_online(
-                &sql,
-                undo,
-                publish,
-                crate::mssql_managed_worker::cli::choose_online_undo,
-            )?);
-        } else if let Some(session) = managed.as_deref_mut().filter(|_| !plan.is_no_op()) {
+        if let Some(session) = managed.as_deref_mut().filter(|_| !plan.is_no_op()) {
             // SQL stage was already physically captured by the activation plan.
             // This dispatch journals publication uncertainty and preserves a
             // confirmed COMMIT even when worker handoff cannot be proved.
-            let outcome = session.publish_and_handoff(|| Ok(()), publish)?;
+            let outcome = session.publish_and_handoff(|| Ok(()), || run_sql_file(&sql, &script))?;
             // Inspect the actual typed state before serialization. A confirmed
             // COMMIT without replacement proof must never set executed=true.
             crate::mssql_managed_worker::cli::require_completed(&outcome)?;
             managed_worker = Some(serde_json::to_value(outcome)?);
         } else {
-            publish().with_context(|| if live_artifact.is_some() { format!("promotion/cycle 1 may have committed; retained recovery {} and live continuation {} must be inspected before retry",recovery.display(),live_artifact_path.display()) } else {format!("activation outcome must be inspected using retained recovery {} before retry",recovery.display())})?;
+            run_sql_file(&sql, &script).with_context(|| if live_artifact.is_some() { format!("promotion/cycle 1 may have committed; retained recovery {} and live continuation {} must be inspected before retry",recovery.display(),live_artifact_path.display()) } else {format!("activation outcome must be inspected using retained recovery {} before retry",recovery.display())})?;
         }
         if let Some(artifact) = &live_artifact {
             let SqlBackend::Client(client) = sql.backend() else {
                 unreachable!()
             };
             live_continuation = Some(
-                match crate::mssql_live_continue::finish_verified(
+                match crate::mssql_live_continue::finish(
                     client,
                     artifact,
                     &live_artifact_path,
@@ -1588,7 +1343,6 @@ fn activate_staged_main_verified_inner(
                     args.infobase_user.as_deref(),
                     args.infobase_pwd.as_deref(),
                     args.interrupt_sessions,
-                    &profile_verification,
                 ) {
                     Ok(report) => report,
                     Err(error) => {
@@ -1610,12 +1364,9 @@ fn activate_staged_main_verified_inner(
         claimed_platform_profile: profile_verification.claimed_platform_profile,
         verified_platform_profile: profile_verification.verified_platform_profile,
         storage_schema_sha256: profile_verification.storage_schema_sha256,
-        identity_source: profile_verification.identity_source,
-        physical_database_binding_verified: profile_verification.physical_database_binding_verified,
         dry_run: args.dry_run,
         executed: !args.dry_run,
         activation: rendered.report,
-        publication_sql_session_id,
         script,
         recovery,
         tail_log_output: if matches!(args.mode, MssqlMainActivationModeArg::Live)
@@ -1638,7 +1389,6 @@ fn activate_staged_main_verified_inner(
         live_continuation,
         worker_switch,
         managed_worker,
-        guarded_online_undo,
         config_apply: None,
         live_gate,
     })
@@ -1649,8 +1399,61 @@ pub(crate) fn activate_staged_main_managed_verified(
     profile: crate::mssql_platform_profile::MssqlNativeProfileVerification,
     session: &mut crate::mssql_managed_worker::NativeManagedWorker,
 ) -> Result<MssqlActivateStagedMainReport> {
-    session.require_activation_target(&args.managed_target())?;
+    session.require_activation_target(args)?;
     activate_staged_main_verified_inner(args, profile, Some(session), None)
+}
+
+/// What a main activation plans from, as stored: the exact `ConfigSave` image, the `Config` rows of the
+/// same names and the `DynamicallyUpdated` markers of `Config` and `Params`.
+pub(crate) struct ActivationInputs {
+    pub staged: Vec<MainStorageRow>,
+    pub active: Vec<MainStorageRow>,
+    pub config_marker: Option<MainStorageRow>,
+    pub params_marker: Option<MainStorageRow>,
+}
+
+/// Reads the [`ActivationInputs`] of `database` (`staged` is empty when nothing is staged).
+pub(crate) fn read_activation_inputs(sql: &SqlExec, database: &str) -> Result<ActivationInputs> {
+    let empty = BTreeSet::new();
+    let staged =
+        crate::mssql_dump::fetch_main_activation_rows(sql, database, "ConfigSave", &empty)?;
+    if staged.is_empty() {
+        return Ok(ActivationInputs {
+            staged,
+            active: Vec::new(),
+            config_marker: None,
+            params_marker: None,
+        });
+    }
+    let selected = staged
+        .iter()
+        .map(|row| row.file_name.clone())
+        .collect::<BTreeSet<_>>();
+    let active = crate::mssql_dump::fetch_main_activation_rows(sql, database, "Config", &selected)?;
+    let marker_name = BTreeSet::from(["DynamicallyUpdated".to_owned()]);
+    let config_marker = exactly_one_optional_marker(
+        "Config",
+        crate::mssql_dump::fetch_main_activation_rows(sql, database, "Config", &marker_name)?,
+    )?;
+    let params_marker = exactly_one_optional_marker(
+        "Params",
+        crate::mssql_dump::fetch_main_activation_rows(sql, database, "Params", &marker_name)?,
+    )?;
+    Ok(ActivationInputs {
+        staged,
+        active,
+        config_marker,
+        params_marker,
+    })
+}
+
+/// The staged names an activation may change: every row but the three service rows.
+pub(crate) fn allowed_activation_targets(staged: &[MainStorageRow]) -> Vec<String> {
+    staged
+        .iter()
+        .filter(|row| !matches!(row.file_name.as_str(), "root" | "version" | "versions"))
+        .map(|row| row.file_name.clone())
+        .collect()
 }
 
 /// The exclusive promotion of the staged ConfigSave, carried out by the own apply (#408 step 2, F-4 of #344).
@@ -1711,12 +1514,9 @@ fn activate_by_config_apply(
         claimed_platform_profile: profile_verification.claimed_platform_profile,
         verified_platform_profile: profile_verification.verified_platform_profile,
         storage_schema_sha256: profile_verification.storage_schema_sha256,
-        identity_source: profile_verification.identity_source,
-        physical_database_binding_verified: profile_verification.physical_database_binding_verified,
         dry_run: args.dry_run,
         executed: applied.executed,
         activation: report,
-        publication_sql_session_id: None,
         script,
         recovery,
         tail_log_output: None,
@@ -1724,7 +1524,6 @@ fn activate_by_config_apply(
         live_continuation: None,
         worker_switch: None,
         managed_worker: None,
-        guarded_online_undo: None,
         config_apply: Some(applied),
         live_gate: None,
     })
@@ -1741,12 +1540,7 @@ fn config_apply_options(
     script: &Path,
     own_ras_processes: &[crate::mssql_platform_profile::OwnRasProcess],
 ) -> crate::mssql_config_apply::ConfigApplyOptions {
-    let mut options = crate::mssql_config_apply::ConfigApplyOptions::new(
-        database,
-        profile,
-        crate::restructure::extensions::read_adoptions,
-        &crate::mssql_dump::StoredActivationRows,
-    );
+    let mut options = crate::mssql_config_apply::ConfigApplyOptions::new(database, profile);
     options.dry_run = dry_run;
     options.exclusivity = crate::mssql_config_apply::Exclusivity::SqlSessions;
     options.script_output = Some(script.to_path_buf());
@@ -1800,6 +1594,17 @@ mod config_apply_options_tests {
         );
         assert!(dry.dry_run);
         assert!(dry.own_ras_processes.is_empty());
+    }
+}
+
+pub(crate) fn exactly_one_optional_marker(
+    table: &str,
+    mut rows: Vec<MainStorageRow>,
+) -> Result<Option<MainStorageRow>> {
+    match rows.len() {
+        0 => Ok(None),
+        1 => Ok(rows.pop()),
+        count => bail!("{table}.DynamicallyUpdated returned {count} rows"),
     }
 }
 
@@ -2144,7 +1949,7 @@ fn source_bootstrap_readiness_report(
     for xml_path in common_module_xmls {
         let xml = fs::read(xml_path)
             .with_context(|| format!("failed to read common module XML {}", xml_path.display()))?;
-        let properties = parse_common_module_properties(&xml)
+        let properties = parse_common_module_xml_properties(&xml)
             .with_context(|| format!("failed to parse common module XML {}", xml_path.display()))?;
         let object_path = source_relative_path(source_root, xml_path);
         let object_start = rows.len();
@@ -2290,6 +2095,17 @@ fn metadata_body_bootstrap_rows(
             BootstrapGeneration::CanGenerateWithoutBaseBlob,
             false,
             "raw deflated body packer builds the Config blob directly from source bytes without reading the active Config row",
+        )),
+        "Interface" => rows.extend(optional_body_bootstrap_row(
+            source_root,
+            properties,
+            object_path,
+            infer_legacy_interface_body_path(xml_path),
+            "0",
+            "raw_deflated_body",
+            BootstrapGeneration::CanGenerateWithoutBaseBlob,
+            false,
+            "legacy Interface.bin is already the inflated Config body",
         )),
         "WSReference" => rows.extend(optional_body_bootstrap_row(
             source_root,
@@ -2581,6 +2397,74 @@ fn metadata_module_body_base_free_reason(kind: &str) -> &'static str {
     }
 }
 
+/// Scans `source_root/StyleItems/*.xml` for a uuid -> semantic-name map,
+/// the same fact a `DataCompositionSchema` custom-`StyleItem` style-color
+/// reference needs to compile base-free (see
+/// `compiler::bodies::dcs::compile_dcs_with_references`). Each object's
+/// name comes from its own file name -- the same `StyleItems/<Name>.xml`
+/// convention `source::infer_object_hint` already treats as this family's
+/// object identity -- paired with the root `<StyleItem uuid="...">`
+/// attribute read directly from that same file. A missing `StyleItems`
+/// directory, or any individual file that fails to parse or carries no
+/// `uuid` attribute, is skipped rather than treated as an error: this map
+/// is best-effort evidence gathering for one optional compile-direction
+/// coordinate, not a required precondition for the rest of the bootstrap
+/// scan.
+pub(crate) fn style_reference_types_from_source_root(
+    source_root: &Path,
+) -> BTreeMap<String, String> {
+    let mut style_reference_types = BTreeMap::new();
+    let Ok(entries) = fs::read_dir(source_root.join("StyleItems")) else {
+        return style_reference_types;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|extension| extension.to_str()) != Some("xml") {
+            continue;
+        }
+        let Some(name) = path.file_stem().and_then(|stem| stem.to_str()) else {
+            continue;
+        };
+        let Ok(xml) = fs::read(&path) else {
+            continue;
+        };
+        if let Some(uuid) = parse_style_item_root_uuid(&xml) {
+            style_reference_types.insert(uuid, name.to_string());
+        }
+    }
+    style_reference_types
+}
+
+/// Reads the `uuid` attribute off a `StyleItems/<Name>.xml` object's root
+/// `<StyleItem>` element, canonicalized to the lowercase-hyphenated form
+/// (matching the `compile_dcs_with_references` resolver contract). Returns
+/// `None` for anything else (malformed XML, a different root element, a
+/// missing or non-UUID `uuid` attribute) -- the caller treats that as "this
+/// file contributes nothing," never as a hard error.
+fn parse_style_item_root_uuid(xml: &[u8]) -> Option<String> {
+    let mut reader = Reader::from_reader(xml);
+    let mut buffer = Vec::new();
+    loop {
+        match reader.read_event_into(&mut buffer).ok()? {
+            Event::Start(event) | Event::Empty(event) => {
+                if event.local_name().as_ref() != b"StyleItem" {
+                    continue;
+                }
+                let uuid = xml_attr_value_for_stage(&event, "uuid")?;
+                return Some(
+                    uuid::Uuid::parse_str(uuid.trim())
+                        .ok()?
+                        .hyphenated()
+                        .to_string(),
+                );
+            }
+            Event::Eof => return None,
+            _ => {}
+        }
+        buffer.clear();
+    }
+}
+
 /// Compiles one `DataCompositionSchema` template body from its source XML --
 /// the one entry both the loader and the bootstrap audit go through.
 ///
@@ -2595,37 +2479,11 @@ pub(crate) fn compile_dcs_template_body(
     match source {
         Some(source) => {
             let resolver = |name: &str| source.dcs_generated_type_id(name);
-            // Only the new readable picture spelling needs the full picture
-            // index; leave other template compilation independent of that scan.
-            let readable_ns = b"http://v8.1c.ru/8.3/xcf/readable";
-            let picture_refs = bytes
-                .windows(readable_ns.len())
-                .any(|window| window == readable_ns)
-                .then(|| source.moxel_object_refs())
-                .transpose()
-                .map_err(|error| {
-                    crate::compiler::bodies::template::TemplateCodecError::InvalidSource(format!(
-                        "failed to read configuration picture context: {error:#}"
-                    ))
-                })?;
-            let empty_spelling =
-                if ibcmd_platform_spec::platform::export_writes_readable_empty_dcs_picture() {
-                    ibcmd_schema::dcs_picture_values::EmptyPictureSpelling::Readable
-                } else {
-                    ibcmd_schema::dcs_picture_values::EmptyPictureSpelling::Stored
-                };
-            compile_evidenced_template_with_source_policy(
+            compile_evidenced_template_with_resolvers(
                 TemplateKind::DataCompositionSchema,
                 TemplateSource::Bytes(bytes),
                 source.dcs_style_items(),
                 &resolver,
-                picture_refs.as_ref(),
-                ibcmd_compiler::compiler::bodies::dcs::DcsSourcePolicy {
-                    empty_picture: empty_spelling,
-                    script: source.configuration_script_variant().unwrap_or(
-                        ibcmd_schema::metadata_record_upgrades::ConfigurationScriptVariant::Russian,
-                    ),
-                },
             )
         }
         None => compile_evidenced_template(
@@ -2679,7 +2537,7 @@ fn template_bootstrap_rows(
                     // object's `InternalInfo` and `StyleItems/<Name>.xml`),
                     // and resolving them is this adapter's job, not the XML
                     // codec's.
-                    if let Err(error) = compile_dcs_template_file(&body_path, &source, Some(source_context)) {
+                    if let Err(error) = compile_dcs_template_body(&source, Some(source_context)) {
                         rows.push(bootstrap_row_report(
                             "metadata_object",
                             &properties.kind,
@@ -3550,14 +3408,13 @@ pub fn stage_common_module(args: &MssqlStageCommonModuleArgs) -> Result<StageCom
         args.sql_pwd.as_deref(),
         &args.sql_pwd_env,
     );
-    let sql = stage_sql_with_certificate_policy(
-        args.backend.sqlcmd.as_deref(),
+    let sql = stage_sql(
+        args.sqlcmd.as_deref(),
         None,
         &args.server,
         args.sql_user.as_deref(),
         sql_password.as_deref(),
         &args.sql_pwd_env,
-        args.backend.trust_server_certificate,
     )?;
     let report = stage_common_module_specs(
         &sql,
@@ -3598,14 +3455,13 @@ pub fn stage_common_modules(
         args.sql_pwd.as_deref(),
         &args.sql_pwd_env,
     );
-    let sql = stage_sql_with_certificate_policy(
-        args.backend.sqlcmd.as_deref(),
+    let sql = stage_sql(
+        args.sqlcmd.as_deref(),
         None,
         &args.server,
         args.sql_user.as_deref(),
         sql_password.as_deref(),
         &args.sql_pwd_env,
-        args.backend.trust_server_certificate,
     )?;
     let specs = parse_common_module_specs(&args.modules)?;
     stage_common_module_specs(
@@ -3631,14 +3487,13 @@ pub fn stage_common_module_metadata(
         args.sql_pwd.as_deref(),
         &args.sql_pwd_env,
     );
-    let sql = stage_sql_with_certificate_policy(
-        args.backend.sqlcmd.as_deref(),
+    let sql = stage_sql(
+        args.sqlcmd.as_deref(),
         None,
         &args.server,
         args.sql_user.as_deref(),
         sql_password.as_deref(),
         &args.sql_pwd_env,
-        args.backend.trust_server_certificate,
     )?;
 
     let module_id = normalize_uuid_arg(&args.module_id)?;
@@ -3653,7 +3508,7 @@ pub fn stage_common_module_metadata(
     )?;
     let required = required_base_key(&dependency, "CommonModule metadata XML")?;
     let base_metadata_blob = fetch_config_blob(&sql, &args.database, required.as_str())?;
-    let packed_metadata = compile_common_module_descriptor_blob(&base_metadata_blob, &xml)?;
+    let packed_metadata = pack_common_module_metadata_blob_from_xml(&base_metadata_blob, &xml)?;
     if packed_metadata.properties.uuid != module_id {
         return Err(anyhow!(
             "XML CommonModule uuid {} does not match --module-id {}",
@@ -3718,14 +3573,13 @@ pub fn stage_common_module_object(
         args.sql_pwd.as_deref(),
         &args.sql_pwd_env,
     );
-    let sql = stage_sql_with_certificate_policy(
-        args.backend.sqlcmd.as_deref(),
+    let sql = stage_sql(
+        args.sqlcmd.as_deref(),
         None,
         &args.server,
         args.sql_user.as_deref(),
         sql_password.as_deref(),
         &args.sql_pwd_env,
-        args.backend.trust_server_certificate,
     )?;
     let prepared = prepare_common_module_object_stage(
         &sql,
@@ -3795,14 +3649,13 @@ pub fn stage_common_module_objects(
         args.sql_pwd.as_deref(),
         &args.sql_pwd_env,
     );
-    let sql = stage_sql_with_certificate_policy(
-        args.backend.sqlcmd.as_deref(),
+    let sql = stage_sql(
+        args.sqlcmd.as_deref(),
         None,
         &args.server,
         args.sql_user.as_deref(),
         sql_password.as_deref(),
         &args.sql_pwd_env,
-        args.backend.trust_server_certificate,
     )?;
 
     let prepared = parallel::install(|| {
@@ -3840,14 +3693,13 @@ pub fn stage_metadata_objects(
         args.sql_pwd.as_deref(),
         &args.sql_pwd_env,
     );
-    let sql = stage_sql_with_certificate_policy(
-        args.backend.sqlcmd.as_deref(),
+    let sql = stage_sql(
+        args.sqlcmd.as_deref(),
         None,
         &args.server,
         args.sql_user.as_deref(),
         sql_password.as_deref(),
         &args.sql_pwd_env,
-        args.backend.trust_server_certificate,
     )?;
 
     install_always_used_constants_source(&sql, &args.database, args.source_root.as_deref());
@@ -3934,7 +3786,7 @@ pub fn stage_source_metadata_objects(
         database: args.database.clone(),
         xmls,
         source_root: Some(args.source_root.clone()),
-        backend: args.backend.clone(),
+        sqlcmd: args.sqlcmd.clone(),
         replace_config_save: args.replace_config_save,
         allow_non_lab: args.allow_non_lab,
         script_output: args.script_output.clone(),
@@ -3960,7 +3812,7 @@ pub fn stage_source_common_module_objects(
         sql_pwd_env: args.sql_pwd_env.clone(),
         database: args.database.clone(),
         xmls,
-        backend: args.backend.clone(),
+        sqlcmd: args.sqlcmd.clone(),
         replace_config_save: args.replace_config_save,
         allow_non_lab: args.allow_non_lab,
         script_output: args.script_output.clone(),
@@ -3985,41 +3837,41 @@ pub fn import_target_state(
     args: &MssqlStageSourceObjectsArgs,
     configuration_uuid: &str,
 ) -> Result<ImportTargetState> {
-    Ok(prepare_source_import(args, false, Some(configuration_uuid))?.target())
-}
-
-fn import_target_query(database: &str, configuration_uuid: &str) -> String {
-    ibcmd_sql::mssql_import::snapshot_query(database, Some(configuration_uuid))
-}
-
-pub(crate) fn prepare_source_import(
-    args: &MssqlStageSourceObjectsArgs,
-    trust_server_certificate: bool,
-    configuration_uuid: Option<&str>,
-) -> Result<PreparedImport> {
-    stage_timing::reset_from_env();
-    import_guard::prepare(args, trust_server_certificate, configuration_uuid)
-}
-
-pub(crate) fn stage_prepared_source_import(
-    args: &MssqlStageSourceObjectsArgs,
-    prepared: PreparedImport,
-) -> Result<StageSourceObjectsReport> {
-    let PreparedImport { sql, snapshot } = prepared;
-    stage_source_objects_prepared(args, Some(sql), None, Some(&snapshot), None)
-}
-
-#[cfg(test)]
-mod import_2019_regressions {
-    #[test]
-    fn initial_target_read_does_not_require_server_json() {
-        let query = super::import_target_query("db]name", "00000000-0000-4000-8000-000000000001");
-        assert!(
-            !query.contains("FOR JSON"),
-            "the initial import result must be serialized on the client: {query}"
-        );
-        assert!(query.contains("[db]]name]"));
+    #[derive(Deserialize)]
+    struct Counts {
+        config_rows: i64,
+        configuration_rows: i64,
     }
+    let sql_password = resolve_sqlcmd_password(
+        args.sql_user.as_deref(),
+        args.sql_pwd.as_deref(),
+        &args.sql_pwd_env,
+    );
+    let sql = stage_sql(
+        args.sqlcmd.as_deref(),
+        args.bcp_executable.as_deref(),
+        &args.server,
+        args.sql_user.as_deref(),
+        sql_password.as_deref(),
+        &args.sql_pwd_env,
+    )?;
+    let query = format!(
+        "SET NOCOUNT ON; USE {db}; SELECT COUNT_BIG(*) AS config_rows, COUNT_BIG(CASE WHEN FileName = N'{uuid}' THEN 1 END) AS configuration_rows FROM dbo.Config FOR JSON PATH;",
+        db = quote_ident(&args.database),
+        uuid = quote_string(configuration_uuid),
+    );
+    let json = query_json_required(&sql, &query, "import_target_state")
+        .with_context(|| format!("failed to read the Config table of {}", args.database))?;
+    let counts: Vec<Counts> =
+        serde_json::from_str(&json).context("failed to parse the Config row counts")?;
+    let counts = counts
+        .into_iter()
+        .next()
+        .ok_or_else(|| anyhow!("the Config row count query returned no row"))?;
+    Ok(ImportTargetState {
+        config_rows: counts.config_rows,
+        holds_configuration: counts.configuration_rows > 0,
+    })
 }
 
 pub fn stage_source_objects(
@@ -4041,70 +3893,13 @@ pub(crate) fn stage_source_objects_with_source(
     sql_override: Option<SqlExec>,
     original: Option<&MetadataSourceContext>,
 ) -> Result<StageSourceObjectsReport> {
-    stage_source_objects_prepared(args, sql_override, original, None, None)
-}
-
-pub(crate) fn stage_exact_configuration_module_source(
-    args: &MssqlStageSourceObjectsArgs,
-    sql: SqlExec,
-    original: &MetadataSourceContext,
-    preimages: &crate::mssql_config_apply::dynamic::SourceOwnerPreimages,
-) -> Result<StageSourceObjectsReport> {
-    if args.files.len() != 1
-        || !crate::mssql_source_change::is_measured_configuration_module_source(&args.files[0])
-        || !args.per_row
-        || args.script_only
-    {
-        bail!("an exact configuration module source stage requires one existing module");
-    }
-    let guard = preimages.precondition_sql(&args.database)?;
-    stage_source_objects_prepared(args, Some(sql), Some(original), None, Some(&guard))
-}
-
-fn stage_source_objects_prepared(
-    args: &MssqlStageSourceObjectsArgs,
-    sql_override: Option<SqlExec>,
-    original: Option<&MetadataSourceContext>,
-    snapshot: Option<&ibcmd_sql::mssql_import::ImportSnapshot>,
-    exact_stage_guard: Option<&str>,
-) -> Result<StageSourceObjectsReport> {
-    if !args.script_only
-        && args
-            .platform
-            .map(|p| p.xml_version())
-            .or(args.source_version)
-            == Some(InfobaseConfigSourceVersion::V2_22)
-    {
-        bail!("8.5.4 publication requires a file database (--db-path)");
-    }
     if !args.files.is_empty() {
-        return stage_source_files(args, sql_override, original, snapshot, exact_stage_guard);
+        return stage_source_files(args, sql_override, original);
     }
     if args.base_free {
-        return empty_stage::stage_source_objects_base_free(args, sql_override, snapshot);
+        return empty_stage::stage_source_objects_base_free(args);
     }
-    stage_source_objects_patch(args, None, sql_override, original, snapshot, None)
-}
-
-/// A sparse tree has no Configuration.xml. Check every selected owner
-/// before the first SQL probe, including owners inferred from module paths.
-pub(crate) fn check_sql_selection_dialects(
-    root: &Path,
-    selection: &files_stage::FilesSelection,
-) -> Result<()> {
-    let root = fs::canonicalize(root)?;
-    for owner in selection.owners() {
-        let path = fs::canonicalize(root.join(owner))?;
-        if !path.starts_with(&root) {
-            bail!("selected metadata owner outside source root: {owner}");
-        }
-        if source_xml_version(&path)?.as_deref()
-            == Some(InfobaseConfigSourceVersion::V2_22.as_str())
-        {
-            bail!("8.5.4 publication requires a file database (--db-path)");
-        }
-    }
-    Ok(())
+    stage_source_objects_patch(args, None, sql_override, original)
 }
 
 /// `--file` (`infobase config import files`, #363): the objects the listed
@@ -4114,8 +3909,6 @@ fn stage_source_files(
     args: &MssqlStageSourceObjectsArgs,
     sql_override: Option<SqlExec>,
     original: Option<&MetadataSourceContext>,
-    snapshot: Option<&ibcmd_sql::mssql_import::ImportSnapshot>,
-    exact_stage_guard: Option<&str>,
 ) -> Result<StageSourceObjectsReport> {
     if args.base_free {
         bail!(
@@ -4125,16 +3918,7 @@ fn stage_source_files(
     if !args.path_prefix.is_empty() {
         bail!("--file selects the objects itself: it does not go with --path-prefix");
     }
-    let selection = match args.native_files {
-        Some(partial) => files_stage::select_native(&args.source_root, &args.files, partial)?,
-        None => files_stage::select(&args.source_root, &args.files)?,
-    };
-    if !args.script_only {
-        check_sql_selection_dialects(&args.source_root, &selection)?;
-    }
-    if args.native_files.is_some() {
-        refuse_existing_stage(args, sql_override.as_ref())?;
-    }
+    let selection = files_stage::select(&args.source_root, &args.files)?;
     let mut scoped = args.clone();
     scoped.path_prefix = selection.owners().to_vec();
     scoped.files = selection.files().to_vec();
@@ -4148,53 +3932,7 @@ fn stage_source_files(
         scoped.source_version =
             <InfobaseConfigSourceVersion as clap::ValueEnum>::from_str(&version, true).ok();
     }
-    stage_source_objects_patch(
-        &scoped,
-        Some(&selection),
-        sql_override,
-        original,
-        snapshot,
-        exact_stage_guard,
-    )
-}
-
-/// `import files` adds to a stage `ConfigSave` already holds (8.5.1.1529:
-/// two imports one after the other leave the rows of both), and this stage
-/// replaces `ConfigSave`: a stage there is refused, not lost.
-fn refuse_existing_stage(
-    args: &MssqlStageSourceObjectsArgs,
-    sql_override: Option<&SqlExec>,
-) -> Result<()> {
-    let owned;
-    let sql = match sql_override {
-        Some(sql) => sql,
-        None => {
-            owned = source_stage_sql(args)?;
-            &owned
-        }
-    };
-    let staged = storage_table_stats(sql, &args.database, "ConfigSave")?;
-    if staged.row_count != 0 {
-        return Err(files_stage::FilesRefused::existing_stage(staged.row_count).into());
-    }
-    Ok(())
-}
-
-/// Published target names for the files-import deletion check, including
-/// bodies held only by an active dynamic generation's alias.
-fn file_import_target_row_names(
-    rows: &std::collections::HashMap<String, std::sync::Arc<Vec<u8>>>,
-    aliases: &BTreeMap<String, String>,
-) -> Vec<String> {
-    let mut names = rows
-        .keys()
-        .filter(|name| !name.contains("_dynupdate_"))
-        .cloned()
-        .chain(aliases.keys().cloned())
-        .collect::<Vec<_>>();
-    names.sort();
-    names.dedup();
-    names
+    stage_source_objects_patch(&scoped, Some(&selection), sql_override, original)
 }
 
 fn stage_source_objects_patch(
@@ -4202,11 +3940,8 @@ fn stage_source_objects_patch(
     selection: Option<&files_stage::FilesSelection>,
     sql_override: Option<SqlExec>,
     original: Option<&MetadataSourceContext>,
-    snapshot: Option<&ibcmd_sql::mssql_import::ImportSnapshot>,
-    exact_stage_guard: Option<&str>,
 ) -> Result<StageSourceObjectsReport> {
     require_non_lab_confirmation(args.allow_non_lab, "source tree staging")?;
-    let capture_exact_stage = exact_stage_guard.is_some();
     if !args.replace_config_save {
         return Err(anyhow!(
             "staging deletes existing ConfigSave rows; pass --replace-config-save"
@@ -4243,6 +3978,11 @@ fn stage_source_objects_patch(
     let source = original
         .cloned()
         .unwrap_or_else(|| MetadataSourceContext::new(args.source_root.clone()));
+    let sql_password = resolve_sqlcmd_password(
+        args.sql_user.as_deref(),
+        args.sql_pwd.as_deref(),
+        &args.sql_pwd_env,
+    );
     // `--script-only` with the base rows in files reaches no database at all
     // (and needs no login).
     let offline = args.script_only && std::env::var_os("IBCMD_RS_BASE_ROWS_DIR").is_some();
@@ -4252,28 +3992,21 @@ fn stage_source_objects_patch(
     } else if let Some(sql) = sql_override {
         sql
     } else {
-        source_stage_sql(args)?
+        stage_sql(
+            args.sqlcmd.as_deref(),
+            args.bcp_executable.as_deref(),
+            &args.server,
+            args.sql_user.as_deref(),
+            sql_password.as_deref(),
+            &args.sql_pwd_env,
+        )?
     };
     install_always_used_constants_source(&sql, &args.database, Some(&args.source_root));
-    if !offline
-        && exact_stage_guard.is_none()
-        && let Some(report) = incremental_object_add::try_stage_new_objects(
-            args,
-            selection,
-            &sql,
-            original,
-            snapshot,
-            &metadata_xmls,
-            &common_module_xmls,
-        )?
-    {
-        return Ok(report);
-    }
     // What the target's rows cannot carry is built from the tree: the
     // objects it lacks, the descriptors that differ, the removals
     // (`override_stage`). Only a bulk stage against a database can.
     let overriding = !args.per_row && !offline;
-    let mut plan = if overriding {
+    let plan = if overriding {
         timed_stage_step("compare the tree with the target", || {
             override_stage::plan(args, &sql)
         })?
@@ -4283,13 +4016,6 @@ fn stage_source_objects_patch(
     if let Some(selection) = selection {
         selection.refuse_added(&plan.added)?;
     }
-    // A sparse file import can patch a changed descriptor against the target.
-    // Compiling a replacement descriptor needs the whole configuration context.
-    // Prove the patch reproduces the selected files before publishing it.
-    let verify_sparse_patch = selection.is_some()
-        && !plan.changed.is_empty()
-        && !args.source_root.join("Configuration.xml").try_exists()?;
-    let can_build = overriding && !verify_sparse_patch;
     let leave_to_the_build =
         |xml: &PathBuf| plan.is_added(&source_relative_path(&args.source_root, xml));
     let metadata_xmls = metadata_xmls
@@ -4340,9 +4066,7 @@ fn stage_source_objects_patch(
             .map(PathBuf::as_path)
             .collect::<Vec<_>>();
         match timed_stage_step("compare the tree with the target's export", || {
-            delta_stage::plan(
-                args, &sql, &manifest, original, &prepared, &mut plan, &aliases,
-            )
+            delta_stage::plan(args, &sql, &manifest, &prepared, &plan, &aliases)
         })? {
             delta_stage::Outcome::Active(found) => delta = Some(found),
             delta_stage::Outcome::Off(reason) => all_rows_because = Some(reason),
@@ -4437,12 +4161,12 @@ fn stage_source_objects_patch(
         // does not hold) is not a refusal: the object is built whole instead.
         let (fixable, mut failures): (Vec<_>, Vec<_>) = failures
             .into_iter()
-            .partition(|failure| can_build && override_stage::is_buildable(&failure.error));
+            .partition(|failure| overriding && override_stage::is_buildable(&failure.error));
         let rebuild = fixable
             .into_iter()
             .map(|failure| failure.xml)
             .collect::<Vec<_>>();
-        let built = if can_build && !(plan.is_empty() && rebuild.is_empty()) {
+        let built = if overriding && !(plan.is_empty() && rebuild.is_empty()) {
             let patched = |id: &str| {
                 metadata_objects
                     .iter()
@@ -4519,22 +4243,6 @@ fn stage_source_objects_patch(
                 &mut metadata_objects,
                 &mut common_modules,
             )?;
-            let prefetched = PREFETCHED_BASE_ROWS
-                .get()
-                .filter(|(database, _)| database == &args.database)
-                .map(|(_, rows)| rows);
-            let aliases = BASE_ROW_ALIASES
-                .get()
-                .filter(|(database, _)| database == &args.database)
-                .map(|(_, aliases)| aliases.clone())
-                .unwrap_or_default();
-            let target_names = prefetched.map(|rows| file_import_target_row_names(rows, &aliases));
-            selection.refuse_removed_bodies(
-                &args.source_root,
-                target_names.as_deref(),
-                &metadata_objects,
-                &common_modules,
-            )?;
         }
         let metadata_object_count = metadata_objects.len();
         let common_module_count = common_modules.len();
@@ -4563,9 +4271,9 @@ fn stage_source_objects_patch(
             } else {
                 Vec::new()
             };
-            override_stage::removal(&names, &plan, dynamic)?
+            override_stage::removal(&names, &plan, dynamic)
         } else {
-            override_stage::removal(&[], &plan, Vec::new())?
+            override_stage::removal(&[], &plan, Vec::new())
         };
         if !removal.object_rows.is_empty() {
             patched_versions.blob = override_stage::drop_versions_entries(
@@ -4602,7 +4310,7 @@ fn stage_source_objects_patch(
 
         // The guard: the state this stage would leave, exported with the model and
         // compared with the tree, before anything is written.
-        let verification = if verify_sparse_patch || stage_guard::wanted(args.verify) {
+        let verification = if stage_guard::wanted(args.verify) {
             let staged = bulk_stage_rows(
                 &metadata_objects,
                 &common_modules,
@@ -4612,15 +4320,9 @@ fn stage_source_objects_patch(
             );
             let verified = timed_stage_step("verify the staged state", || {
                 stage_guard::verify_patch_stage(
-                    if verify_sparse_patch {
-                        stage_guard::StageKind::SparsePatch
-                    } else {
-                        stage_guard::StageKind::Patch
-                    },
                     args,
                     &sql,
                     &manifest,
-                    original,
                     &staged,
                     &additions.deleted_names,
                 )
@@ -4666,11 +4368,6 @@ fn stage_source_objects_patch(
     } else {
         build_source_stage_batches(metadata_objects.clone(), common_modules.clone(), batch_size)
     };
-    if capture_exact_stage
-        && (batches.len() != 1 || batches.first().is_none_or(|batch| batch.row_count != 1))
-    {
-        bail!("the selected configuration module did not produce exactly one body");
-    }
     // A script-only run changes nothing, so it measures nothing either.
     let before = if args.script_only {
         unqueried_storage_table_stats("ConfigSave")
@@ -4680,7 +4377,6 @@ fn stage_source_objects_patch(
     let mut scripts = Vec::with_capacity(batches.len().max(2));
     let mut running_rows = 0usize;
     let mut after = before.clone();
-    let mut exact_stage = None;
 
     if !args.per_row {
         scripts = stage_source_rows_bulk(
@@ -4690,7 +4386,6 @@ fn stage_source_objects_patch(
             &common_modules,
             &patched_versions.blob,
             &additions,
-            snapshot,
         )?;
         if !args.script_only {
             after = storage_table_stats(&sql, &args.database, "ConfigSave")?;
@@ -4712,29 +4407,18 @@ fn stage_source_objects_patch(
         let batch_report = &batch_reports[index];
         running_rows += batch.row_count;
         debug_assert_eq!(running_rows, batch_report.running_staged_rows);
-        let stable_rows = match (exact_stage_guard, batch_report.include_stable_rows) {
-            (Some(guard), _) => StableStageRows::CopyAndCapture(guard),
-            (None, true) => StableStageRows::Copy,
-            (None, false) => StableStageRows::Skip,
-        };
         let statements = build_stage_source_objects_sql(
             &args.database,
             &batch.metadata_objects,
             &batch.common_modules,
             &patched_versions.blob,
-            stable_rows,
+            batch_report.include_stable_rows,
             batch_report.include_versions_row,
             batch_report.expected_total_rows,
         );
-        fs::write(&script, &statements)
+        fs::write(&script, statements)
             .with_context(|| format!("failed to write {}", script.display()))?;
-        if capture_exact_stage {
-            exact_stage = Some(read_committed_configuration_module_stage(
-                &sql,
-                &statements,
-            )?);
-            after = storage_table_stats(&sql, &args.database, "ConfigSave")?;
-        } else if !args.script_only {
+        if !args.script_only {
             run_sql_file(&sql, &script)?;
             after = storage_table_stats(&sql, &args.database, "ConfigSave")?;
         }
@@ -4792,45 +4476,10 @@ fn stage_source_objects_patch(
             bytes: patched_versions.blob.len(),
             sha256: patched_versions.output_sha256,
         },
-        expected_stage: None,
         version_replacements: patched_versions.replacements,
         verification,
         overrides,
-        exact_stage,
     })
-}
-
-fn read_committed_configuration_module_stage(
-    sql: &SqlExec,
-    statements: &str,
-) -> Result<ExactSourceStageReceipt> {
-    let SqlBackend::Client(client) = sql.backend() else {
-        bail!("the selected configuration module requires the built-in SQL client");
-    };
-    let rows = client.query_rows(statements, &[])?;
-    if rows.len() != 4 {
-        bail!("the selected configuration module stage receipt must contain four rows");
-    }
-    let session_id = rows[0].i64(7)?;
-    let rows = rows
-        .into_iter()
-        .map(|row| {
-            anyhow::ensure!(
-                row.i64(7)? == session_id,
-                "the exact stage receipt mixed SQL sessions"
-            );
-            Ok(crate::mssql_main_activation::MainStorageRow {
-                file_name: row.text(0)?.to_owned(),
-                part_no: row.i64(1)?.try_into()?,
-                attributes: row.i64(2)?.try_into()?,
-                creation: row.text(3)?.to_owned(),
-                modified: row.text(4)?.to_owned(),
-                data_size: row.i64(5)?.try_into()?,
-                binary_data: row.binary(6)?.to_owned(),
-            })
-        })
-        .collect::<Result<Vec<_>>>()?;
-    Ok(ExactSourceStageReceipt { rows, session_id })
 }
 
 pub fn stage_exchange_plan_object(
@@ -4841,7 +4490,7 @@ pub fn stage_exchange_plan_object(
         &args.database,
         &args.xml,
         args.source_root.clone(),
-        &args.backend,
+        args.sqlcmd.as_deref(),
         args.replace_config_save,
         args.allow_non_lab,
         args.script_output.clone(),
@@ -4854,7 +4503,7 @@ fn integrated_single_xml_metadata_stage_args(
     database: &str,
     xml: &Path,
     source_root: Option<PathBuf>,
-    backend: &crate::cli::StageSqlOptions,
+    sqlcmd: Option<&Path>,
     replace_config_save: bool,
     allow_non_lab: bool,
     script_output: Option<PathBuf>,
@@ -4867,7 +4516,7 @@ fn integrated_single_xml_metadata_stage_args(
         database: database.to_string(),
         xmls: vec![xml.to_path_buf()],
         source_root,
-        backend: backend.clone(),
+        sqlcmd: sqlcmd.map(Path::to_path_buf),
         replace_config_save,
         allow_non_lab,
         script_output,
@@ -4912,37 +4561,8 @@ fn is_form_metadata_xml(path: &str) -> bool {
 fn is_stage_metadata_xml(path: &str) -> bool {
     is_configuration_metadata_xml(path)
         || is_root_metadata_xml(path)
-        || is_nested_subsystem_xml(path)
         || is_template_metadata_xml(path)
         || is_form_metadata_xml(path)
-        || is_recalculation_metadata_xml(path)
-}
-
-fn is_recalculation_metadata_xml(path: &str) -> bool {
-    let path = path.replace('\\', "/");
-    let parts: Vec<_> = path.split('/').collect();
-    matches!(parts.as_slice(), [registers, _, recalculations, file]
-        if registers.eq_ignore_ascii_case("CalculationRegisters")
-            && recalculations.eq_ignore_ascii_case("Recalculations")
-            && Path::new(file).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("xml")))
-}
-
-/// The folder of subsystems, at the root and inside a subsystem.
-const SUBSYSTEMS_FOLDER: &str = "subsystems";
-
-/// A subsystem of a subsystem (`Subsystems/A/Subsystems/B.xml`, any depth):
-/// a metadata object of its own row, which the patch stage compiles like a
-/// root one (#417: an edit of a nested subsystem's content had no entry).
-fn is_nested_subsystem_xml(path: &str) -> bool {
-    let lower = path.replace('\\', "/").to_ascii_lowercase();
-    let parts = lower.split('/').collect::<Vec<_>>();
-    lower.ends_with(".xml")
-        && parts.len() >= 4
-        && parts.len() % 2 == 0
-        && parts
-            .iter()
-            .step_by(2)
-            .all(|segment| *segment == SUBSYSTEMS_FOLDER)
 }
 
 fn is_configuration_metadata_xml(path: &str) -> bool {
@@ -4967,7 +4587,7 @@ pub fn stage_business_process_object(
         &args.database,
         &args.xml,
         args.source_root.clone(),
-        &args.backend,
+        args.sqlcmd.as_deref(),
         args.replace_config_save,
         args.allow_non_lab,
         args.script_output.clone(),
@@ -4983,7 +4603,7 @@ pub fn stage_document_journal_object(
         &args.database,
         &args.xml,
         args.source_root.clone(),
-        &args.backend,
+        args.sqlcmd.as_deref(),
         args.replace_config_save,
         args.allow_non_lab,
         args.script_output.clone(),
@@ -4999,7 +4619,7 @@ pub fn stage_report_object(
         &args.database,
         &args.xml,
         args.source_root.clone(),
-        &args.backend,
+        args.sqlcmd.as_deref(),
         args.replace_config_save,
         args.allow_non_lab,
         args.script_output.clone(),
@@ -5015,7 +4635,7 @@ pub fn stage_data_processor_object(
         &args.database,
         &args.xml,
         args.source_root.clone(),
-        &args.backend,
+        args.sqlcmd.as_deref(),
         args.replace_config_save,
         args.allow_non_lab,
         args.script_output.clone(),
@@ -5031,7 +4651,7 @@ pub fn stage_catalog_object(
         &args.database,
         &args.xml,
         args.source_root.clone(),
-        &args.backend,
+        args.sqlcmd.as_deref(),
         args.replace_config_save,
         args.allow_non_lab,
         args.script_output.clone(),
@@ -5047,7 +4667,7 @@ pub fn stage_information_register_object(
         &args.database,
         &args.xml,
         args.source_root.clone(),
-        &args.backend,
+        args.sqlcmd.as_deref(),
         args.replace_config_save,
         args.allow_non_lab,
         args.script_output.clone(),
@@ -5063,7 +4683,7 @@ pub fn stage_scheduled_job_object(
         &args.database,
         &args.xml,
         args.source_root.clone(),
-        &args.backend,
+        args.sqlcmd.as_deref(),
         args.replace_config_save,
         args.allow_non_lab,
         args.script_output.clone(),
@@ -5079,7 +4699,7 @@ pub fn stage_xdtopackage_object(
         &args.database,
         &args.xml,
         args.source_root.clone(),
-        &args.backend,
+        args.sqlcmd.as_deref(),
         args.replace_config_save,
         args.allow_non_lab,
         args.script_output.clone(),
@@ -5093,7 +4713,7 @@ pub fn stage_role_object(args: &MssqlStageRoleObjectArgs) -> Result<StageMetadat
         &args.database,
         &args.xml,
         args.source_root.clone(),
-        &args.backend,
+        args.sqlcmd.as_deref(),
         args.replace_config_save,
         args.allow_non_lab,
         args.script_output.clone(),
@@ -5109,7 +4729,7 @@ pub fn stage_constant_object(
         &args.database,
         &args.xml,
         args.source_root.clone(),
-        &args.backend,
+        args.sqlcmd.as_deref(),
         args.replace_config_save,
         args.allow_non_lab,
         args.script_output.clone(),
@@ -5125,7 +4745,7 @@ pub fn stage_defined_type_object(
         &args.database,
         &args.xml,
         args.source_root.clone(),
-        &args.backend,
+        args.sqlcmd.as_deref(),
         args.replace_config_save,
         args.allow_non_lab,
         args.script_output.clone(),
@@ -5141,7 +4761,7 @@ pub fn stage_session_parameter_object(
         &args.database,
         &args.xml,
         args.source_root.clone(),
-        &args.backend,
+        args.sqlcmd.as_deref(),
         args.replace_config_save,
         args.allow_non_lab,
         args.script_output.clone(),
@@ -5157,7 +4777,7 @@ pub fn stage_settings_storage_object(
         &args.database,
         &args.xml,
         args.source_root.clone(),
-        &args.backend,
+        args.sqlcmd.as_deref(),
         args.replace_config_save,
         args.allow_non_lab,
         args.script_output.clone(),
@@ -5173,7 +4793,7 @@ pub fn stage_functional_option_object(
         &args.database,
         &args.xml,
         args.source_root.clone(),
-        &args.backend,
+        args.sqlcmd.as_deref(),
         args.replace_config_save,
         args.allow_non_lab,
         args.script_output.clone(),
@@ -5189,7 +4809,7 @@ pub fn stage_functional_options_parameter_object(
         &args.database,
         &args.xml,
         args.source_root.clone(),
-        &args.backend,
+        args.sqlcmd.as_deref(),
         args.replace_config_save,
         args.allow_non_lab,
         args.script_output.clone(),
@@ -5205,7 +4825,7 @@ pub fn stage_event_subscription_object(
         &args.database,
         &args.xml,
         args.source_root.clone(),
-        &args.backend,
+        args.sqlcmd.as_deref(),
         args.replace_config_save,
         args.allow_non_lab,
         args.script_output.clone(),
@@ -5221,7 +4841,7 @@ pub fn stage_http_service_object(
         &args.database,
         &args.xml,
         args.source_root.clone(),
-        &args.backend,
+        args.sqlcmd.as_deref(),
         args.replace_config_save,
         args.allow_non_lab,
         args.script_output.clone(),
@@ -5237,7 +4857,7 @@ pub fn stage_web_service_object(
         &args.database,
         &args.xml,
         args.source_root.clone(),
-        &args.backend,
+        args.sqlcmd.as_deref(),
         args.replace_config_save,
         args.allow_non_lab,
         args.script_output.clone(),
@@ -5253,7 +4873,7 @@ pub fn stage_common_attribute_object(
         &args.database,
         &args.xml,
         args.source_root.clone(),
-        &args.backend,
+        args.sqlcmd.as_deref(),
         args.replace_config_save,
         args.allow_non_lab,
         args.script_output.clone(),
@@ -5269,7 +4889,7 @@ pub fn stage_language_object(
         &args.database,
         &args.xml,
         args.source_root.clone(),
-        &args.backend,
+        args.sqlcmd.as_deref(),
         args.replace_config_save,
         args.allow_non_lab,
         args.script_output.clone(),
@@ -5285,7 +4905,7 @@ pub fn stage_style_item_object(
         &args.database,
         &args.xml,
         args.source_root.clone(),
-        &args.backend,
+        args.sqlcmd.as_deref(),
         args.replace_config_save,
         args.allow_non_lab,
         args.script_output.clone(),
@@ -5301,7 +4921,7 @@ macro_rules! passthrough_metadata_stage {
                 &args.database,
                 &args.xml,
                 args.source_root.clone(),
-                &args.backend,
+                args.sqlcmd.as_deref(),
                 args.replace_config_save,
                 args.allow_non_lab,
                 args.script_output.clone(),
@@ -5330,7 +4950,7 @@ pub fn stage_task_object(args: &MssqlStageTaskObjectArgs) -> Result<StageMetadat
         &args.database,
         &args.xml,
         args.source_root.clone(),
-        &args.backend,
+        args.sqlcmd.as_deref(),
         args.replace_config_save,
         args.allow_non_lab,
         args.script_output.clone(),
@@ -5346,7 +4966,7 @@ pub fn stage_subsystem_object(
         &args.database,
         &args.xml,
         args.source_root.clone(),
-        &args.backend,
+        args.sqlcmd.as_deref(),
         args.replace_config_save,
         args.allow_non_lab,
         args.script_output.clone(),
@@ -5362,7 +4982,7 @@ pub fn stage_command_group_object(
         &args.database,
         &args.xml,
         args.source_root.clone(),
-        &args.backend,
+        args.sqlcmd.as_deref(),
         args.replace_config_save,
         args.allow_non_lab,
         args.script_output.clone(),
@@ -5376,7 +4996,7 @@ pub fn stage_enum_object(args: &MssqlStageEnumObjectArgs) -> Result<StageMetadat
         &args.database,
         &args.xml,
         args.source_root.clone(),
-        &args.backend,
+        args.sqlcmd.as_deref(),
         args.replace_config_save,
         args.allow_non_lab,
         args.script_output.clone(),
@@ -5392,7 +5012,7 @@ pub fn stage_document_object(
         &args.database,
         &args.xml,
         args.source_root.clone(),
-        &args.backend,
+        args.sqlcmd.as_deref(),
         args.replace_config_save,
         args.allow_non_lab,
         args.script_output.clone(),
@@ -5408,7 +5028,7 @@ pub fn stage_filter_criteria_object(
         &args.database,
         &args.xml,
         args.source_root.clone(),
-        &args.backend,
+        args.sqlcmd.as_deref(),
         args.replace_config_save,
         args.allow_non_lab,
         args.script_output.clone(),
@@ -5424,7 +5044,7 @@ pub fn stage_accounting_register_object(
         &args.database,
         &args.xml,
         args.source_root.clone(),
-        &args.backend,
+        args.sqlcmd.as_deref(),
         args.replace_config_save,
         args.allow_non_lab,
         args.script_output.clone(),
@@ -5440,7 +5060,7 @@ pub fn stage_accumulation_register_object(
         &args.database,
         &args.xml,
         args.source_root.clone(),
-        &args.backend,
+        args.sqlcmd.as_deref(),
         args.replace_config_save,
         args.allow_non_lab,
         args.script_output.clone(),
@@ -5456,7 +5076,7 @@ pub fn stage_calculation_register_object(
         &args.database,
         &args.xml,
         args.source_root.clone(),
-        &args.backend,
+        args.sqlcmd.as_deref(),
         args.replace_config_save,
         args.allow_non_lab,
         args.script_output.clone(),
@@ -5472,7 +5092,7 @@ pub fn stage_chart_of_characteristic_types_object(
         &args.database,
         &args.xml,
         args.source_root.clone(),
-        &args.backend,
+        args.sqlcmd.as_deref(),
         args.replace_config_save,
         args.allow_non_lab,
         args.script_output.clone(),
@@ -5488,7 +5108,7 @@ pub fn stage_chart_of_accounts_object(
         &args.database,
         &args.xml,
         args.source_root.clone(),
-        &args.backend,
+        args.sqlcmd.as_deref(),
         args.replace_config_save,
         args.allow_non_lab,
         args.script_output.clone(),
@@ -5504,7 +5124,7 @@ pub fn stage_chart_of_calculation_types_object(
         &args.database,
         &args.xml,
         args.source_root.clone(),
-        &args.backend,
+        args.sqlcmd.as_deref(),
         args.replace_config_save,
         args.allow_non_lab,
         args.script_output.clone(),
@@ -5520,7 +5140,7 @@ pub fn stage_chart_of_calculation_registers_object(
         &args.database,
         &args.xml,
         args.source_root.clone(),
-        &args.backend,
+        args.sqlcmd.as_deref(),
         args.replace_config_save,
         args.allow_non_lab,
         args.script_output.clone(),
@@ -5536,7 +5156,7 @@ pub fn stage_common_command_object(
         &args.database,
         &args.xml,
         args.source_root.clone(),
-        &args.backend,
+        args.sqlcmd.as_deref(),
         args.replace_config_save,
         args.allow_non_lab,
         args.script_output.clone(),
@@ -5552,7 +5172,7 @@ pub fn stage_common_form_object(
         &args.database,
         &args.xml,
         args.source_root.clone(),
-        &args.backend,
+        args.sqlcmd.as_deref(),
         args.replace_config_save,
         args.allow_non_lab,
         args.script_output.clone(),
@@ -5568,7 +5188,7 @@ pub fn stage_common_picture_object(
         &args.database,
         &args.xml,
         args.source_root.clone(),
-        &args.backend,
+        args.sqlcmd.as_deref(),
         args.replace_config_save,
         args.allow_non_lab,
         args.script_output.clone(),
@@ -5584,7 +5204,7 @@ pub fn stage_common_template_object(
         &args.database,
         &args.xml,
         args.source_root.clone(),
-        &args.backend,
+        args.sqlcmd.as_deref(),
         args.replace_config_save,
         args.allow_non_lab,
         args.script_output.clone(),
@@ -5635,7 +5255,8 @@ fn prepare_metadata_object_stage_for_files(
     if template {
         crate::compiler::bodies::mxl_native::inflate_template_patch(&base_metadata_blob)?;
     }
-    let mut packed_metadata = compile_or_patch_descriptor_blob(&base_metadata_blob, &xml, source)?;
+    let mut packed_metadata =
+        pack_simple_metadata_blob_from_xml_with_source(&base_metadata_blob, &xml, source)?;
     if template {
         packed_metadata.blob =
             crate::compiler::bodies::mxl_native::preserve_identical_template_blob(
@@ -5674,7 +5295,6 @@ fn prepare_metadata_object_stage_for_files(
                 root,
                 &files,
                 &properties,
-                &xml,
                 &axes,
                 source,
             )?
@@ -5710,24 +5330,17 @@ fn prepare_measured_selected_module_rows(
     properties: &SimpleMetadataXmlProperties,
     axes: &CompileAxes,
 ) -> Result<Vec<PreparedMetadataBodyStage>> {
-    prepare_measured_selected_module_rows_with_source(root, files, properties, &[], axes, None)
+    prepare_measured_selected_module_rows_with_source(root, files, properties, axes, None)
 }
 
 fn prepare_measured_selected_module_rows_with_source(
     root: &Path,
     files: &[String],
     properties: &SimpleMetadataXmlProperties,
-    descriptor: &[u8],
     axes: &CompileAxes,
     source: Option<&MetadataSourceContext>,
 ) -> Result<Vec<PreparedMetadataBodyStage>> {
     let registry = crate::compiler::families::assets::SourceAssetRegistry;
-    let owner = if properties.kind == "Configuration" {
-        configuration_asset_owner_uuid_in_xml(std::str::from_utf8(descriptor)?)
-            .context("configuration module group is missing or ambiguous")?
-    } else {
-        properties.uuid.clone()
-    };
     files
         .iter()
         .map(|file| {
@@ -5735,22 +5348,23 @@ fn prepare_measured_selected_module_rows_with_source(
                 crate::mssql_source_change::measured_main_source_path(file),
                 "selected module path has no measured lifetime cohort"
             );
-            let relative = if properties.kind == "Configuration" {
-                file.strip_prefix("Ext/")
-            } else {
-                file.split_once("/Ext/").map(|(_, relative)| relative)
-            }
-            .context("selected module has no Ext boundary for its owner")?;
+            let (_, relative) = file
+                .split_once("/Ext/")
+                .ok_or_else(|| anyhow!("selected module has no Ext boundary"))?;
             let asset = format!("Ext/{relative}");
             let route = registry
                 .route_by_relative_path(&properties.kind, &asset)
                 .ok_or_else(|| anyhow!("selected module has no exact owner storage route"))?;
             anyhow::ensure!(
-                route.codec() == crate::compiler::families::assets::SourceAssetCodec::Module,
+                matches!(
+                    route.role(),
+                    crate::compiler::families::assets::SourceAssetRole::ObjectModule
+                        | crate::compiler::families::assets::SourceAssetRole::ManagerModule
+                ),
                 "selected metadata body is not an independently measured module"
             );
             let path = root.join(file.split('/').collect::<PathBuf>());
-            let body_id = format!("{owner}{}", route.suffix());
+            let body_id = format!("{}{}", properties.uuid, route.suffix());
             let packed = pack_module_body_source_with_source(&path, &body_id, axes, source)?;
             Ok(PreparedMetadataBodyStage {
                 body_id,
@@ -5882,6 +5496,14 @@ fn prepare_metadata_kind_body_rows(
             "XDTOPackage body",
             axes,
         ),
+        "Interface" => prepare_raw_deflated_body_row(
+            sql,
+            database,
+            infer_legacy_interface_body_path(xml_path),
+            properties,
+            "legacy Interface body",
+            axes,
+        ),
         "WSReference" => prepare_ws_reference_body_row(xml_path, properties),
         "CommonTemplate" | "Template" => {
             prepare_template_body_row(sql, database, xml_path, xml, properties, source, axes)
@@ -5900,7 +5522,7 @@ fn prepare_metadata_kind_body_rows(
             prepare_exchange_plan_content_body_row(sql, database, xml_path, properties, source)
         }
         "Form" | "CommonForm" => {
-            prepare_form_body_row(sql, database, xml_path, xml, properties, source, axes)
+            prepare_form_body_row(sql, database, xml_path, properties, source, axes)
         }
         "Role" => prepare_role_rights_body_row(sql, database, xml_path, properties, source, axes),
         _ => Ok(Vec::new()),
@@ -5971,7 +5593,7 @@ fn prepare_additional_indexes_body_row(
 }
 
 fn additional_indexes_body_suffix(kind: &str) -> Option<&'static str> {
-    ibcmd_schema::metadata_child_storage_facts::additional_indexes_body_suffix(kind)
+    crate::compiler::families::assets::SourceAssetRegistry.additional_indexes_suffix(kind)
 }
 
 fn prepare_style_body_row(
@@ -6219,36 +5841,6 @@ fn ensure_template_axes(axes: &CompileAxes) -> Result<()> {
     }
 }
 
-pub(crate) fn prepare_dcs_template_source<'a>(
-    body_path: &Path,
-    bytes: &'a [u8],
-    source: Option<&MetadataSourceContext>,
-) -> Result<std::borrow::Cow<'a, [u8]>> {
-    let prepared = ibcmd_compiler::compiler::bodies::dcs_2_21::store_absolute_png_values(
-        std::str::from_utf8(&bytes).context("DCS Template XML is not UTF-8")?,
-        || {
-            let png = body_path
-                .with_extension("")
-                .join(ibcmd_schema::DCS_PICTURE_PNG_FILE);
-            Ok(read_stage_source(source, &png)
-                .with_context(|| format!("failed to read DCS picture companion {}", png.display()))?
-                .into_vec())
-        },
-    )?;
-    Ok(prepared
-        .map(|s| std::borrow::Cow::Owned(s.into_bytes()))
-        .unwrap_or(std::borrow::Cow::Borrowed(bytes)))
-}
-
-pub(crate) fn compile_dcs_template_file(
-    body_path: &Path,
-    bytes: &[u8],
-    source: Option<&MetadataSourceContext>,
-) -> Result<Vec<u8>> {
-    let prepared = prepare_dcs_template_source(body_path, bytes, source)?;
-    Ok(compile_dcs_template_body(&prepared, source)?)
-}
-
 fn prepare_raw_template_body_row(
     body_path: PathBuf,
     properties: &SimpleMetadataXmlProperties,
@@ -6268,19 +5860,17 @@ fn prepare_raw_template_body_row(
     let bytes = if matches!(
         kind,
         TemplateKind::DataCompositionSchema | TemplateKind::DataCompositionAppearanceTemplate
-    ) && crate::module_blob::XML_2_21_TREE_IN_LAYOUT_8_3
-        .load(std::sync::atomic::Ordering::Relaxed)
-    {
+    ) && source.is_some_and(|s| {
+        s.effective_build_route() == Some(crate::format_resolver::BuildCodecRoute::Xml2_21ToV68)
+    }) {
         crate::module_blob::SourceBytes::Owned(palette_namespace_dropped(bytes.into_vec()))
     } else {
         bytes
     };
     let compiled = if kind == TemplateKind::DataCompositionSchema {
-        compile_dcs_template_file(&body_path, &bytes, source)
-    } else if kind == TemplateKind::TextDocument {
-        compile_scalar_source_template(kind, &bytes).map_err(anyhow::Error::from)
+        compile_dcs_template_body(&bytes, source)
     } else {
-        compile_evidenced_template(kind, TemplateSource::Bytes(&bytes)).map_err(anyhow::Error::from)
+        compile_evidenced_template(kind, TemplateSource::Bytes(&bytes))
     };
     let blob = compiled.with_context(|| {
         format!(
@@ -6330,7 +5920,7 @@ fn prepare_spreadsheet_template_body_row(
             body_path.display()
         )
     })?;
-    let packed = spreadsheet_template_for_platform(&xml, packed)?;
+    let packed = spreadsheet_template_for_platform(&xml, packed, source)?;
     let packed = if base_free(sql) {
         packed
     } else {
@@ -6368,7 +5958,11 @@ fn palette_namespace_dropped(bytes: Vec<u8>) -> Vec<u8> {
 /// A spreadsheet written in dialect 2.21 (its root declares the palette
 /// namespace, as every 8.5 spreadsheet template does) is a platform 8.5 one:
 /// 8.5 stores its colours and fonts in its own spelling.
-fn spreadsheet_template_for_platform(xml: &[u8], packed: Vec<u8>) -> Result<Vec<u8>> {
+fn spreadsheet_template_for_platform(
+    xml: &[u8],
+    packed: Vec<u8>,
+    source: Option<&MetadataSourceContext>,
+) -> Result<Vec<u8>> {
     let head = &xml[..xml.len().min(4096)];
     let root_declares_palette = String::from_utf8_lossy(head)
         .split_once("<document")
@@ -6377,8 +5971,9 @@ fn spreadsheet_template_for_platform(xml: &[u8], packed: Vec<u8>) -> Result<Vec<
             open.contains("xmlns:pal=\"http://v8.1c.ru/8.1/data/ui/colors/palette\"")
         });
     if !root_declares_palette
-        || crate::module_blob::XML_2_21_TREE_IN_LAYOUT_8_3
-            .load(std::sync::atomic::Ordering::Relaxed)
+        || source.is_some_and(|s| {
+            s.effective_build_route() == Some(crate::format_resolver::BuildCodecRoute::Xml2_21ToV68)
+        })
     {
         return Ok(packed);
     }
@@ -6394,8 +5989,7 @@ fn spreadsheet_template_for_platform(xml: &[u8], packed: Vec<u8>) -> Result<Vec<
         .context("a compiled spreadsheet template is not UTF-8 text")?;
     let mut converted = plain[..text_start + 3].to_vec();
     let text = crate::mssql_dump::up_convert_primitives_8_5_1_in_place(text);
-    let text =
-        crate::mssql_dump::up_convert_chart_records_8_5_1(&text).map_err(anyhow::Error::msg)?;
+    let text = crate::mssql_dump::up_convert_chart_records_8_5_1(&text)?;
     converted.extend_from_slice(text.as_bytes());
     crate::module_blob::deflate_raw(&converted)
 }
@@ -6464,12 +6058,13 @@ fn prepare_binary_template_body_row(
             body_path.display()
         )
     })?;
-    let blob = compile_scalar_source_template(kind, &bytes).with_context(|| {
-        format!(
-            "failed to pack binary Template body {}",
-            body_path.display()
-        )
-    })?;
+    let blob =
+        compile_evidenced_template(kind, TemplateSource::Bytes(&bytes)).with_context(|| {
+            format!(
+                "failed to pack binary Template body {}",
+                body_path.display()
+            )
+        })?;
     Ok(vec![PreparedMetadataBodyStage {
         body_id,
         path: body_path,
@@ -6512,32 +6107,12 @@ fn prepare_common_picture_body_row(
 /// `f389d417-…` while `Configuration.xml` is `66193438-…`.
 pub(crate) fn configuration_asset_owner_uuid(xml_path: &Path) -> Option<String> {
     let xml = fs::read_to_string(xml_path).ok()?;
-    configuration_asset_owner_uuid_in_xml(&xml)
-}
-
-pub(crate) fn configuration_asset_owner_uuid_in_xml(xml: &str) -> Option<String> {
-    use ibcmd_schema::metadata_record_upgrades::ConfigurationRecordLayout;
-
-    let class = format!(
-        "<xr:ClassId>{}</xr:ClassId>",
-        ConfigurationRecordLayout::PROPERTIES_CLASS_ID
-    );
-    let (_, after_class) = xml.split_once(&class)?;
-    let (contained, remainder) = after_class.split_once("</xr:ContainedObject>")?;
-    if remainder.contains(&class) {
-        return None;
-    }
-    let (_, id) = contained.split_once("<xr:ObjectId>")?;
-    let (id, rest) = id.split_once("</xr:ObjectId>")?;
-    if rest.contains("<xr:ObjectId>") {
-        return None;
-    }
-    Some(
-        uuid::Uuid::parse_str(id.trim())
-            .ok()?
-            .hyphenated()
-            .to_string(),
-    )
+    let class = xml.find("<xr:ClassId>9cd510cd-abfc-11d4-9434-004095e12fc7</xr:ClassId>")?;
+    let rest = &xml[class..];
+    let open = rest.find("<xr:ObjectId>")? + "<xr:ObjectId>".len();
+    let close = rest[open..].find("</xr:ObjectId>")? + open;
+    let uuid = rest[open..close].trim();
+    (uuid.len() == 36).then(|| uuid.to_string())
 }
 
 fn prepare_configuration_asset_body_rows(
@@ -6581,15 +6156,17 @@ fn prepare_configuration_asset_body_rows(
         infer_configuration_ext_body_path(xml_path, logo.file_name()),
         logo.suffix().trim_start_matches('.'),
     )?);
-    rows.extend(prepare_configuration_raw_deflated_body_row(
-        sql,
-        database,
-        properties,
-        infer_configuration_ext_body_path(xml_path, "ParentConfigurations.bin"),
-        "4",
-        "ParentConfigurations",
-        axes,
-    )?);
+    if !skip_parent_configurations() {
+        rows.extend(prepare_configuration_raw_deflated_body_row(
+            sql,
+            database,
+            properties,
+            infer_configuration_ext_body_path(xml_path, "ParentConfigurations.bin"),
+            "4",
+            "ParentConfigurations",
+            axes,
+        )?);
+    }
     rows.extend(prepare_configuration_interface_asset_body_row(
         properties,
         infer_configuration_ext_body_path(xml_path, "HomePageWorkArea.xml"),
@@ -6651,12 +6228,15 @@ fn prepare_configuration_asset_body_rows(
         source,
         axes,
     )?);
-    rows.extend(prepare_parent_configuration_rows(
-        sql,
-        database,
-        &configuration_uuid,
-        xml_path,
-    )?);
+    if !skip_parent_configurations() {
+        rows.extend(prepare_parent_configuration_rows(
+            sql,
+            database,
+            &configuration_uuid,
+            xml_path,
+            source.and_then(|s| s.deferred_vendor_parents.as_deref()),
+        )?);
+    }
     Ok(rows)
 }
 
@@ -6677,11 +6257,34 @@ fn prepare_configuration_asset_body_rows(
 /// itself while it holds this very file
 /// ([`stored_parent_configuration_row`]): a check of the stage against the
 /// target compares the bytes, and reads a re-deflated row as a change.
+static SKIP_PARENT_CONFIGURATIONS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) struct SkipParentConfigurationsGuard(bool);
+
+impl SkipParentConfigurationsGuard {
+    pub(crate) fn enter(skip: bool) -> Self {
+        let prev = SKIP_PARENT_CONFIGURATIONS.swap(skip, std::sync::atomic::Ordering::SeqCst);
+        Self(prev)
+    }
+}
+
+impl Drop for SkipParentConfigurationsGuard {
+    fn drop(&mut self) {
+        SKIP_PARENT_CONFIGURATIONS.store(self.0, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+fn skip_parent_configurations() -> bool {
+    SKIP_PARENT_CONFIGURATIONS.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 fn prepare_parent_configuration_rows(
     sql: &SqlExec,
     database: &str,
     configuration_uuid: &str,
     xml_path: &Path,
+    deferred_vendor_parents: Option<&BTreeSet<String>>,
 ) -> Result<Vec<PreparedMetadataBodyStage>> {
     let dir = infer_configuration_ext_body_path(xml_path, "ParentConfigurations");
     if !dir.is_dir() {
@@ -6728,8 +6331,11 @@ fn prepare_parent_configuration_rows(
                     list_path.display()
                 )
             })?;
-        let cf = fs::read(&path).with_context(|| format!("failed to read {}", path.display()))?;
         let body_id = format!("{configuration_uuid}.{uuid}");
+        if deferred_vendor_parents.is_some_and(|ids| ids.contains(&body_id)) {
+            continue;
+        }
+        let cf = fs::read(&path).with_context(|| format!("failed to read {}", path.display()))?;
         let blob = match stored_parent_configuration_row(sql, database, &body_id, &cf) {
             Some(stored) => stored,
             None => {
@@ -6779,38 +6385,73 @@ fn stored_row_holds_parent_configuration(stored: &[u8], cf: &[u8]) -> bool {
         .is_ok_and(|plain| plain == cf)
 }
 
-/// `(parent uuid, name)` of every parent `Ext/ParentConfigurations.bin`
-/// lists (0 or 1 of them).
-fn parse_parent_configuration_list(bytes: &[u8]) -> Result<Vec<(String, String)>> {
+/// `(parent uuid, name)` of every parent `Ext/ParentConfigurations.bin` lists.
+pub(crate) fn parse_parent_configuration_list(bytes: &[u8]) -> Result<Vec<(String, String)>> {
     let list = crate::metadata_model::brace::parse_row(bytes)?;
     let items = list
         .as_list()
         .ok_or_else(|| anyhow!("the parent configuration list is not a list"))?;
-    let field = |index: usize| items.get(index);
-    if field(0).and_then(|item| item.as_atom()) != Some("6") {
+    let atom = |index: usize| items.get(index).and_then(|item| item.as_atom());
+    let guid = |index: usize| {
+        atom(index).filter(|uuid| uuid::Uuid::parse_str(uuid).is_ok())
+    };
+    if atom(0) != Some("6") {
         bail!("the parent configuration list does not open with 6");
     }
-    let count = field(2)
-        .and_then(|item| item.as_atom())
+    let count = atom(2)
         .and_then(|count| count.parse::<usize>().ok())
         .ok_or_else(|| anyhow!("the parent configuration list has no count"))?;
-    match count {
-        0 => Ok(Vec::new()),
-        1 => {
-            let uuid = field(3)
-                .and_then(|item| item.as_atom())
-                .filter(|uuid| uuid::Uuid::parse_str(uuid).is_ok())
-                .ok_or_else(|| anyhow!("the parent configuration has no uuid"))?;
-            let name = field(8)
-                .and_then(|item| item.as_str())
-                .filter(|name| !name.is_empty() && !name.contains(['/', '\\']))
-                .ok_or_else(|| anyhow!("the parent configuration has no name"))?;
-            Ok(vec![(uuid.to_ascii_lowercase(), name.to_string())])
-        }
-        more => bail!(
-            "{more} parent configurations are listed; where the entry after the first starts is not on record"
-        ),
+    if count == 0 {
+        return Ok(Vec::new());
     }
+    let mut parents: Vec<(String, String)> = Vec::new();
+    let mut head = 3;
+    for position in 0..count {
+        let uuid = guid(head)
+            .ok_or_else(|| anyhow!("parent configuration {} has no row uuid", position + 1))?;
+        let name = items
+            .get(head + 5)
+            .and_then(|item| item.as_str())
+            .filter(|name| !name.is_empty() && !name.contains(['/', '\\']))
+            .ok_or_else(|| anyhow!("parent configuration {} has no safe name", position + 1))?;
+        if count > 1
+            && (atom(head + 1) != Some("0")
+                || guid(head + 2).is_none()
+                || items.get(head + 3).and_then(|item| item.as_str()).is_none()
+                || items.get(head + 4).and_then(|item| item.as_str()).is_none())
+        {
+            bail!(
+                "parent configuration {} has an unsupported header",
+                position + 1
+            );
+        }
+        let uuid = uuid.to_ascii_lowercase();
+        if parents.iter().any(|(id, existing)| id == &uuid || existing == name) {
+            bail!("parent configuration list repeats row uuid or name {name:?}");
+        }
+        parents.push((uuid, name.to_string()));
+        if position + 1 < count {
+            let trailer = atom(head + 6)
+                .and_then(|n| n.parse::<usize>().ok())
+                .and_then(|n| n.checked_mul(4))
+                .and_then(|n| n.checked_add(head + 7))
+                .filter(|&end| end < items.len().saturating_sub(1))
+                .ok_or_else(|| {
+                    anyhow!(
+                        "parent configuration {} has an invalid mapping count",
+                        position + 1
+                    )
+                })?;
+            if atom(trailer) != Some("0") || atom(trailer + 1) != Some("0") {
+                bail!(
+                    "parent configuration {} has unsupported inter-entry flags",
+                    position + 1
+                );
+            }
+            head = trailer + 2;
+        }
+    }
+    Ok(parents)
 }
 
 /// A command interface compiled from the source alone, names resolved
@@ -7151,54 +6792,40 @@ fn prepare_form_body_row(
     sql: &SqlExec,
     database: &str,
     xml_path: &Path,
-    descriptor: &[u8],
     properties: &SimpleMetadataXmlProperties,
     source: Option<&MetadataSourceContext>,
     axes: &CompileAxes,
 ) -> Result<Vec<PreparedMetadataBodyStage>> {
     let form_path = infer_form_body_path(xml_path);
     let module_path = infer_form_module_body_path(xml_path);
-    let ordinary = form_path.with_extension("bin");
-    let preloaded = |path: &Path| source.is_some_and(|ctx| ctx.has_preloaded_input(path));
-    let has_form_layout = source_listing::exists(&form_path) || preloaded(&form_path);
-    let has_module = source_listing::exists(&module_path) || preloaded(&module_path);
-    let has_binary = source_listing::is_file(&ordinary) || preloaded(&ordinary);
-    let form_item_assets_root = form_path.with_extension("").join("Items");
-    if !has_form_layout
-        && source_listing::exists(&form_item_assets_root)
-        && count_form_item_asset_files(&form_item_assets_root)? != 0
-    {
-        bail!("Form/Items contains resources without Form.xml");
-    }
-    let managed = has_form_layout || has_module;
-    if !managed && !has_binary {
+    if !source_listing::exists(&form_path) && !source_listing::exists(&module_path) {
+        // An ordinary form's body is `Ext/Form.bin`, the stored row
+        // inflated (ERP УХ: all 9, byte for byte), staged deflated again.
+        let ordinary = form_path.with_extension("bin");
+        if source_listing::is_file(&ordinary) {
+            let bytes = read_stage_source(source, &ordinary)
+                .with_context(|| format!("failed to read {}", ordinary.display()))?;
+            let blob = crate::module_blob::deflate_raw(&bytes)?;
+            return Ok(vec![PreparedMetadataBodyStage {
+                body_id: format!("{}.0", properties.uuid),
+                path: ordinary,
+                blob_sha256: hex_sha256(&blob),
+                blob,
+            }]);
+        }
         return Ok(Vec::new());
-    }
-
-    form_representation::validate(descriptor, source, managed, has_binary)?;
-    if has_binary {
-        // Form.bin holds the inflated stored row verbatim.
-        let bytes = read_stage_source(source, &ordinary)
-            .with_context(|| format!("failed to read {}", ordinary.display()))?;
-        let blob = crate::module_blob::deflate_raw(&bytes)?;
-        return Ok(vec![PreparedMetadataBodyStage {
-            body_id: format!("{}.0", properties.uuid),
-            path: ordinary,
-            blob_sha256: hex_sha256(&blob),
-            blob,
-        }]);
     }
     if let Some(reason) = crate::compiler::unsupported_axes_reason(axes) {
         return Err(anyhow!("unsupported Form body: {reason}"));
     }
     let body_id = format!("{}.0", properties.uuid);
-    let form_xml = if has_form_layout {
+    let form_xml = if source_listing::exists(&form_path) {
         read_stage_source(source, &form_path)
             .with_context(|| format!("failed to read Form XML {}", form_path.display()))?
     } else {
         crate::module_blob::SourceBytes::Owned(Vec::new())
     };
-    let module_text = if has_module {
+    let module_text = if source_listing::exists(&module_path) {
         Some(
             read_stage_source(source, &module_path)
                 .with_context(|| format!("failed to read Form module {}", module_path.display()))?,
@@ -7206,43 +6833,32 @@ fn prepare_form_body_row(
     } else {
         None
     };
-    let base = if form_xml.is_empty() || base_free(sql) {
-        None
-    } else {
-        read_config_blob(sql, database, &body_id)
-            .with_context(|| format!("failed to read the base body of {}", form_path.display()))?
-    };
-    // Preserve a stored inherited snapshot when patching an adopted form.
-    // A descriptor-only adoption can acquire a body during the update. In
-    // that case the native writer compiles the supplied layout and BaseForm.
+    let form_item_assets_root = form_path.with_extension("").join("Items");
+    // An extension's adopted form, compiled offline against its base row
+    // (`cf load`): the form, its interceptors' call types, the base form.
     if CF_LOAD_COMPILE.load(std::sync::atomic::Ordering::Relaxed)
         && !base_free(sql)
-        && !form_xml.is_empty()
-        && offline_compile::requires_adoption_adapter(&form_xml, descriptor)?
+        && offline_compile::requires_adoption_adapter(
+            &form_xml,
+            &read_stage_source(source, xml_path)?,
+        )?
     {
-        if let Some(base_body) = base.as_deref() {
-            let items_root = form_path.with_file_name("Form").join("Items");
-            let blob = offline_compile::adopted_form_body(
-                &form_xml,
-                module_text.as_deref(),
-                source.map(|source| source as &dyn MetadataSource),
-                Some(items_root.as_path()),
-                base_body,
-            )
-            .with_context(|| {
-                format!("failed to compile the adopted form {}", form_path.display())
-            })?;
-            return Ok(vec![PreparedMetadataBodyStage {
-                body_id,
-                path: form_path,
-                blob_sha256: hex_sha256(&blob),
-                blob,
-            }]);
-        }
-        anyhow::ensure!(
-            crate::extension::inherited_form_body::adopted_form_base_uuid(descriptor)?.is_some(),
-            "Config row not found: {body_id}; the form has no valid inherited form reference"
-        );
+        let base_body = fetch_config_blob(sql, database, &body_id)?;
+        let items_root = form_path.with_file_name("Form").join("Items");
+        let blob = offline_compile::adopted_form_body(
+            &form_xml,
+            module_text.as_deref(),
+            source,
+            Some(items_root.as_path()),
+            &base_body,
+        )
+        .with_context(|| format!("failed to compile the adopted form {}", form_path.display()))?;
+        return Ok(vec![PreparedMetadataBodyStage {
+            body_id,
+            path: form_path,
+            blob_sha256: hex_sha256(&blob),
+            blob,
+        }]);
     }
     // The native writer compiles a Form.xml from the source alone and is the
     // first choice for every form: every verified load-and-export cycle
@@ -7252,70 +6868,26 @@ fn prepare_form_body_row(
     // restores the older order, in which a form with item assets first tries
     // to keep the target's own row unchanged.
     let native_items_root = form_path.with_file_name("Form").join("Items");
-    let edt_stage = source.is_some_and(MetadataSourceContext::uses_edt_form_projection);
-    let (inherited_form, adopted_extended) = if let Some(source) =
-        source.filter(|source| source.has_external_form_sources())
-        && !form_xml.is_empty()
-    {
-        let xml = read_stage_source(Some(source), xml_path)?;
-        let inherited = crate::extension::inherited_form_body::adopted_form_base_uuid(&xml)?
-            .map(|uuid| source.external_form_source(&uuid))
-            .transpose()?
-            .flatten();
-        let adopted_extended = edt_stage
-            && inherited.is_some()
-            && crate::extension::inherited_form_body::is_adopted_extended_managed_form(&xml)?;
-        (inherited, adopted_extended)
-    } else {
-        (None, false)
-    };
-    let pack_from_source = || {
-        if let Some(inherited) = inherited_form.as_deref() {
-            ibcmd_form_writer::pack_native_adopted_form_with_bindings_options(
-                &form_xml,
-                module_text.as_deref(),
-                source.map(|source| source as &dyn MetadataSource),
-                Some(native_items_root.as_path()),
-                inherited,
-                edt_stage,
-                adopted_extended,
-            )
-        } else {
-            ibcmd_form_writer::pack_native_form_body_blob_for_patch(
-                &form_xml,
-                module_text.as_deref(),
-                source.map(|source| source as &dyn MetadataSource),
-                Some(native_items_root.as_path()),
-                base.as_deref(),
-            )
-        }
-    };
-    let mut admission_refusal = None;
-    let mut native = || {
-        if form_xml.is_empty() || admission_refusal.is_some() {
-            return None;
-        }
-        match pack_from_source() {
-            Ok(packed) => Some(packed),
-            Err(error) => {
-                if std::env::var_os("IBCMD_RS_NATIVE_FORM_DEBUG").is_some() {
-                    eprintln!(
-                        "native form writer refused {}: {error:#}",
-                        form_path.display()
-                    );
-                }
-                if error
-                    .downcast_ref::<ibcmd_form_writer::StoredFormRootAdmissionError>()
-                    .is_some()
-                {
-                    // A known stored root cannot be rewritten by another
-                    // writer. The exact unchanged-row proof below may still
-                    // retain its original bytes.
-                    admission_refusal = Some(error);
-                }
-                None
-            }
-        }
+    let native = || {
+        (!form_xml.is_empty())
+            .then(|| {
+                pack_native_form_body_blob(
+                    &form_xml,
+                    module_text.as_deref(),
+                    source,
+                    Some(native_items_root.as_path()),
+                )
+                .inspect_err(|error| {
+                    if std::env::var_os("IBCMD_RS_NATIVE_FORM_DEBUG").is_some() {
+                        eprintln!(
+                            "native form writer refused {}: {error:#}",
+                            form_path.display()
+                        );
+                    }
+                })
+                .ok()
+            })
+            .flatten()
     };
     let force_native =
         std::env::var("IBCMD_RS_NATIVE_FORM_WRITER").map_or(true, |value| value != "never");
@@ -7342,8 +6914,7 @@ fn prepare_form_body_row(
             0,
             source.is_some(),
         )?;
-        // A stored body may have settings the source cannot express.
-        if blockers.is_empty() && base.is_none() {
+        if blockers.is_empty() {
             let packed = pack_form_body_blob_from_form_xml_base_free(
                 &form_xml,
                 module_text.as_deref(),
@@ -7379,7 +6950,12 @@ fn prepare_form_body_row(
         let refusal = if form_xml.is_empty() {
             "the form has a module but no Form.xml".to_string()
         } else {
-            match pack_from_source() {
+            match pack_native_form_body_blob(
+                &form_xml,
+                module_text.as_deref(),
+                source,
+                Some(native_items_root.as_path()),
+            ) {
                 Ok(_) => "the native writer accepted it on a second run".to_string(),
                 Err(error) => format!("{error:#}"),
             }
@@ -7398,7 +6974,7 @@ fn prepare_form_body_row(
         let native_form_matches = if form_xml.is_empty() {
             true
         } else {
-            crate::mssql_dump::extract_form_body_xml_strict(&base_body, &BTreeMap::new())
+            crate::mssql_dump::extract_form_body_xml(&base_body, &BTreeMap::new())
                 .is_some_and(|native_xml| native_xml == String::from_utf8_lossy(&form_xml))
         };
         let native_module_matches = match module_text.as_deref() {
@@ -7429,14 +7005,6 @@ fn prepare_form_body_row(
             blob_sha256: packed.output_sha256,
         }]);
     }
-    if let Some(error) = admission_refusal {
-        return Err(error).with_context(|| {
-            format!(
-                "cannot safely patch stored Form body {}",
-                form_path.display()
-            )
-        });
-    }
     let packed = pack_form_body_blob_from_form_xml_with_source_and_assets(
         &base_body,
         &form_xml,
@@ -7448,7 +7016,12 @@ fn prepare_form_body_row(
         // The patch of the target's layout is the last resort after the native
         // writer; its own refusal (a binding to a removed attribute, ...) is
         // the reason worth naming.
-        let refusal = match pack_from_source() {
+        let refusal = match pack_native_form_body_blob(
+            &form_xml,
+            module_text.as_deref(),
+            source,
+            Some(native_items_root.as_path()),
+        ) {
             Err(error) => format!("{error:#}"),
             Ok(_) => "it accepts the form on a second run".to_string(),
         };
@@ -7486,22 +7059,24 @@ fn prepare_role_rights_body_row(
         .with_context(|| format!("failed to read Role rights XML {}", body_path.display()))?;
     // The base-free writer compiles the row from the source alone and is the
     // first choice; a role it refuses falls back to patching the active row.
-    let refusal = if let Some(source) = source {
-        match pack_role_rights_blob_base_free(&xml, source) {
-            Ok(packed) => {
-                return Ok(vec![PreparedMetadataBodyStage {
-                    body_id,
-                    path: body_path,
-                    blob: packed.blob,
-                    blob_sha256: packed.output_sha256,
-                }]);
-            }
-            Err(error) => format!("{error:#}"),
-        }
-    } else {
-        "no source tree to resolve names against".to_owned()
-    };
+    if let Some(source) = source
+        && let Ok(packed) = pack_role_rights_blob_base_free(&xml, source)
+    {
+        return Ok(vec![PreparedMetadataBodyStage {
+            body_id,
+            path: body_path,
+            blob: packed.blob,
+            blob_sha256: packed.output_sha256,
+        }]);
+    }
     if base_free(sql) {
+        let refusal = match source {
+            Some(source) => match pack_role_rights_blob_base_free(&xml, source) {
+                Ok(_) => "the writer accepted it on a second run".to_string(),
+                Err(error) => format!("{error:#}"),
+            },
+            None => "no source tree to resolve names against".to_string(),
+        };
         bail!(
             "{BASE_FREE_MISSING_ROW} {body_id}: the base-free rights writer refuses it: {refusal}"
         );
@@ -7510,12 +7085,7 @@ fn prepare_role_rights_body_row(
     let required = classify_required_base(axes, &body_id, &body_path, &reason, "Role Rights")?;
     let base_body = fetch_config_blob(sql, database, required.as_str())?;
     let packed = pack_role_rights_blob_from_xml_with_source(&base_body, &xml, source)
-        .with_context(|| {
-            format!(
-                "failed to pack Role rights {} ({refusal})",
-                body_path.display()
-            )
-        })?;
+        .with_context(|| format!("failed to pack Role rights {}", body_path.display()))?;
     Ok(vec![PreparedMetadataBodyStage {
         body_id,
         path: body_path,
@@ -7672,6 +7242,18 @@ fn read_help_source_parts(
     let page_names = parse_help_pages_from_xml(&xml)
         .with_context(|| format!("failed to parse {label} XML {}", body_path.display()))?;
     let help_dir = body_path.with_extension("");
+    let mut pages = Vec::with_capacity(page_names.len());
+    for page in page_names {
+        if page.contains('/') || page.contains('\\') || page == "." || page == ".." {
+            return Err(anyhow!("unsupported {label} page name: {page}"));
+        }
+        let page_path = help_dir.join(format!("{page}.html"));
+        let content = read_stage_source(source, &page_path)
+            .with_context(|| format!("failed to read {label} page {}", page_path.display()))?;
+        let content = html_page_storage_bytes(&content, owner, source)
+            .with_context(|| format!("failed to store {label} page {}", page_path.display()))?;
+        pages.push((page, content));
+    }
     let mut files = Vec::<(String, Vec<u8>)>::new();
     let files_dir = help_dir.join("_files");
     if source_listing::exists(&files_dir) {
@@ -7702,21 +7284,6 @@ fn read_help_source_parts(
                 .cmp(&right.0.to_lowercase())
                 .then_with(|| left.0.cmp(&right.0))
         });
-    }
-    let mut pages = Vec::with_capacity(page_names.len());
-    for page in page_names {
-        if page.contains('/') || page.contains('\\') || page == "." || page == ".." {
-            return Err(anyhow!("unsupported {label} page name: {page}"));
-        }
-        let page_path = help_dir.join(format!("{page}.html"));
-        let content = read_stage_source(source, &page_path)
-            .with_context(|| format!("failed to read {label} page {}", page_path.display()))?;
-        let content =
-            html_page_storage_bytes_with_attachments(&content, owner, source, |attachment| {
-                files.iter().any(|(name, _)| name == attachment)
-            })
-            .with_context(|| format!("failed to store {label} page {}", page_path.display()))?;
-        pages.push((page, content));
     }
     Ok((pages, files))
 }
@@ -7787,13 +7354,10 @@ fn prepare_object_module_body_rows_with_source(
     let mut rows = Vec::new();
     // The configuration's own modules live under its managed-application
     // module group, like its other asset rows.
-    let owner = if properties.kind == "Configuration" {
-        let descriptor = read_stage_source(source, xml_path)?;
-        configuration_asset_owner_uuid_in_xml(std::str::from_utf8(&descriptor)?)
-            .unwrap_or_else(|| properties.uuid.clone())
-    } else {
-        properties.uuid.clone()
-    };
+    let owner = (properties.kind == "Configuration")
+        .then(|| configuration_asset_owner_uuid(xml_path))
+        .flatten()
+        .unwrap_or_else(|| properties.uuid.clone());
     for (suffix, _) in object_module_body_suffixes(&properties.kind) {
         let body_path = infer_object_module_body_path(xml_path, &properties.kind, suffix);
         let Some(body_path) = source_module_body_path(body_path) else {
@@ -7828,37 +7392,16 @@ fn pack_module_body_source_with_source(
 ) -> Result<PreparedModuleBody> {
     let bytes = read_stage_source(source, path)
         .with_context(|| format!("failed to read module body source {}", path.display()))?;
-    pack_module_body_bytes(path, body_id, axes, &bytes)
-}
-
-/// A selected module uses precisely the same compiler as the MSSQL stage,
-/// but consumes the bytes already held by the selected import operation.
-pub(crate) fn pack_selected_module_body(
-    path: &Path,
-    body_id: &str,
-    metadata_xml: &[u8],
-    bytes: &[u8],
-) -> Result<Vec<u8>> {
-    let axes = mssql_compile_axes_from_metadata_xml(metadata_xml)?;
-    Ok(pack_module_body_bytes(path, body_id, &axes, bytes)?.blob)
-}
-
-fn pack_module_body_bytes(
-    path: &Path,
-    body_id: &str,
-    axes: &CompileAxes,
-    bytes: &[u8],
-) -> Result<PreparedModuleBody> {
     let is_container = path.extension().and_then(|extension| extension.to_str()) == Some("bin");
     let classification = compile_mssql_source(
         axes,
         body_id,
         &path.to_string_lossy(),
         if is_container {
-            SourcePayload::ModuleContainer { container: bytes }
+            SourcePayload::ModuleContainer { container: &bytes }
         } else {
             SourcePayload::ModuleText {
-                text: bytes,
+                text: &bytes,
                 info: None,
             }
         },
@@ -7875,7 +7418,7 @@ fn pack_module_body_bytes(
         }
     };
     let text_bytes = if is_container {
-        pack_module_blob_container_bytes(bytes)?.text_bytes
+        pack_module_blob_container_bytes(&bytes)?.text_bytes
     } else {
         bytes.len()
     };
@@ -8123,7 +7666,7 @@ fn source_xml_version(path: &Path) -> Result<Option<String>> {
         .with_context(|| format!("failed to read source XML version from {}", path.display()))
 }
 
-pub(crate) fn source_xml_version_from_bytes(xml: &[u8]) -> Result<Option<String>> {
+fn source_xml_version_from_bytes(xml: &[u8]) -> Result<Option<String>> {
     let mut reader = Reader::from_reader(xml);
     let mut buffer = Vec::new();
 
@@ -8132,11 +7675,7 @@ pub(crate) fn source_xml_version_from_bytes(xml: &[u8]) -> Result<Option<String>
             Ok(Event::Start(event)) | Ok(Event::Empty(event)) => {
                 let local = xml_local_name_for_stage(event.local_name().as_ref());
                 if local == "MetaDataObject" {
-                    let version = xml_attr_value_for_stage(&event, "version");
-                    if let Some(version @ ("2.17" | "2.18" | "2.19")) = version.as_deref() {
-                        bail!("SQL staging does not support XML dialect {version}");
-                    }
-                    return Ok(version);
+                    return Ok(xml_attr_value_for_stage(&event, "version"));
                 }
                 return Ok(None);
             }
@@ -8180,7 +7719,7 @@ fn prepare_common_module_object_stage_with_source(
     let xml = read_stage_source(source, &xml_path)
         .with_context(|| format!("failed to read XML {}", xml_path.display()))?;
     let axes = mssql_compile_axes_from_metadata_xml(&xml)?;
-    let properties = parse_common_module_properties(&xml)?;
+    let properties = parse_common_module_xml_properties(&xml)?;
     let module_id = properties.uuid.clone();
     let (text_path, has_module_body) = match text_path {
         Some(path) => (path, true),
@@ -8198,7 +7737,7 @@ fn prepare_common_module_object_stage_with_source(
     )?;
     let required = required_base_key(&dependency, "CommonModule metadata XML")?;
     let base_metadata_blob = fetch_config_blob(sql, database, required.as_str())?;
-    let packed_metadata = compile_common_module_descriptor_blob(&base_metadata_blob, &xml)?;
+    let packed_metadata = pack_common_module_metadata_blob_from_xml(&base_metadata_blob, &xml)?;
     let module_body_id = format!("{module_id}.0");
     let (text_bytes, module_blob, module_blob_sha256) = if has_module_body {
         let packed_module =
@@ -9136,12 +8675,6 @@ fn fetch_config_blob(sql: &SqlExec, database: &str, file_name: &str) -> Result<V
     if base_free(sql) {
         bail!("{BASE_FREE_MISSING_ROW} {file_name}");
     }
-    read_config_blob(sql, database, file_name)?
-        .ok_or_else(|| anyhow!("Config row not found: {file_name}"))
-}
-
-/// A missing row is allowed when compiling a new object; read failures still abort the stage.
-fn read_config_blob(sql: &SqlExec, database: &str, file_name: &str) -> Result<Option<Vec<u8>>> {
     if let Some((prefetched_database, rows)) = PREFETCHED_BASE_ROWS.get()
         && prefetched_database == database
     {
@@ -9152,7 +8685,10 @@ fn read_config_blob(sql: &SqlExec, database: &str, file_name: &str) -> Result<Op
             .filter(|(aliased_database, _)| aliased_database == database)
             .and_then(|(_, aliases)| aliases.get(file_name))
             .map_or(file_name, String::as_str);
-        return Ok(rows.get(stored).map(|bytes| bytes.as_ref().clone()));
+        return rows
+            .get(stored)
+            .map(|bytes| bytes.as_ref().clone())
+            .ok_or_else(|| anyhow!("Config row not found: {file_name}"));
     }
     // A dry run over a large tree fetches thousands of base rows one query
     // at a time (ERP УХ: over an hour through sqlcmd).
@@ -9161,20 +8697,19 @@ fn read_config_blob(sql: &SqlExec, database: &str, file_name: &str) -> Result<Op
     // in place of the query.
     if let Some(dir) = std::env::var_os("IBCMD_RS_BASE_ROWS_DIR") {
         let path = PathBuf::from(dir).join(format!("{file_name}__part0.bin"));
-        match fs::read(&path) {
-            Ok(bytes) => return Ok(Some(bytes)),
-            // Offline, the directory is the whole table.
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                if OFFLINE_STAGE.load(std::sync::atomic::Ordering::Relaxed) {
-                    return Ok(None);
-                }
-            }
-            Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
+        if let Ok(bytes) = fs::read(&path) {
+            return Ok(bytes);
+        }
+        // Offline, the directory is the whole table: what it lacks, the
+        // database lacks.
+        if OFFLINE_STAGE.load(std::sync::atomic::Ordering::Relaxed) {
+            bail!("Config row not found: {file_name}");
         }
     }
     let history = active_generation_history(sql, database)?;
     if !history.is_empty() {
-        return fetch_effective_row(sql, database, file_name, &history);
+        return fetch_effective_row(sql, database, file_name, &history)?
+            .ok_or_else(|| anyhow!("Config row not found: {file_name}"));
     }
     if let SqlBackend::Client(client) = sql.backend() {
         ensure_online("run a query")?;
@@ -9189,16 +8724,14 @@ fn read_config_blob(sql: &SqlExec, database: &str, file_name: &str) -> Result<Op
             }
             Ok(())
         })?;
-        let Some((data_size, bytes)) = row else {
-            return Ok(None);
-        };
+        let (data_size, bytes) = row.ok_or_else(|| anyhow!("Config row not found: {file_name}"))?;
         if bytes.len() as i64 != data_size {
             bail!(
                 "Config row {file_name} DataSize {data_size} does not match BinaryData length {}",
                 bytes.len()
             );
         }
-        return Ok(Some(bytes));
+        return Ok(bytes);
     }
     let query = format!(
         "SET NOCOUNT ON; USE {db};\n\
@@ -9216,9 +8749,9 @@ fn read_config_blob(sql: &SqlExec, database: &str, file_name: &str) -> Result<Op
     let json = query_json_required(sql, &query, &format!("fetch_config_blob({file_name})"))?;
     let mut rows: Vec<BinaryBlobRow> = serde_json::from_str(&json)
         .with_context(|| format!("failed to parse Config blob JSON for {file_name}"))?;
-    let Some(row) = rows.pop() else {
-        return Ok(None);
-    };
+    let row = rows
+        .pop()
+        .ok_or_else(|| anyhow!("Config row not found: {file_name}"))?;
     let bytes = decode_hex(&row.binary_hex)?;
     if bytes.len() != row.data_size as usize {
         return Err(anyhow!(
@@ -9228,7 +8761,7 @@ fn read_config_blob(sql: &SqlExec, database: &str, file_name: &str) -> Result<Op
             bytes.len()
         ));
     }
-    Ok(Some(bytes))
+    Ok(bytes)
 }
 
 fn database_exists(sql: &SqlExec, database: &str) -> Result<bool> {
@@ -9262,39 +8795,18 @@ fn resolve_sqlcmd_password(
         .or_else(|| std::env::var(password_env).ok())
 }
 
-/// Preserve the import certificate policy for target inspection and either
-/// staging mode, through both the built-in client and sqlcmd.
-pub(crate) fn source_stage_sql(args: &MssqlStageSourceObjectsArgs) -> Result<SqlExec> {
-    let password = resolve_sqlcmd_password(
-        args.sql_user.as_deref(),
-        args.sql_pwd.as_deref(),
-        &args.sql_pwd_env,
-    );
-    stage_sql_with_certificate_policy(
-        args.sqlcmd.as_deref(),
-        args.bcp_executable.as_deref(),
-        &args.server,
-        args.sql_user.as_deref(),
-        password.as_deref(),
-        &args.sql_pwd_env,
-        args.trust_server_certificate,
-    )
-}
-
-pub(crate) fn guarded_online_undo_sql(
+/// The SQL handle of a staging command: the built-in client, or sqlcmd (and
+/// bcp) when `--sqlcmd` names them. The certificate is trusted, as the
+/// `sqlcmd -C` of the 0.2 path did.
+fn stage_sql(
+    sqlcmd: Option<&Path>,
+    bcp: Option<&Path>,
     server: &str,
     user: Option<&str>,
     password: Option<&str>,
-    trust_server_certificate: bool,
+    password_env: &str,
 ) -> Result<SqlExec> {
-    // Pooled connections return to their login database. Keep idle connections
-    // out of the database whose session census must be empty during undo.
-    SqlExec::sql_server(SqlTarget {
-        server: server.to_owned(),
-        database: Some("master".to_owned()),
-        login: SqlLogin::from_user(user, password),
-        trust_server_certificate,
-    })
+    stage_sql_with_certificate_policy(sqlcmd, bcp, server, user, password, password_env, true)
 }
 
 fn stage_sql_with_certificate_policy(
@@ -10064,30 +9576,21 @@ fn push_insert_metadata_body_row_sql(
     ));
 }
 
-#[derive(Clone, Copy)]
-enum StableStageRows<'a> {
-    Skip,
-    Copy,
-    CopyAndCapture(&'a str),
-}
-
 fn build_stage_source_objects_sql(
     database: &str,
     metadata_objects: &[PreparedMetadataObjectStage],
     common_modules: &[PreparedCommonModuleObjectStage],
     versions_blob: &[u8],
-    stable_rows: StableStageRows<'_>,
+    include_stable_rows: bool,
     include_versions_row: bool,
     expected_total_rows: usize,
 ) -> String {
-    let capture_exact_stage = matches!(stable_rows, StableStageRows::CopyAndCapture(_));
     let versions_blob_hex = sql_hex(versions_blob);
     let mut sql = format!(
         "SET NOCOUNT ON;\n\
          SET XACT_ABORT ON;\n\
          USE {db};\n\
          BEGIN TRAN;\n\
-         {require_empty}{owner_guard}\
          DELETE FROM ConfigSave;\n\
          INSERT INTO ConfigSave (FileName, Creation, Modified, Attributes, DataSize, BinaryData, PartNo)\n\
          SELECT FileName, DATEADD(year, 2000, SYSUTCDATETIME()), DATEADD(year, 2000, SYSUTCDATETIME()), Attributes, DataSize, BinaryData, PartNo\n\
@@ -10095,17 +9598,8 @@ fn build_stage_source_objects_sql(
          WHERE FileName IN (N'root', N'version') AND PartNo = 0;\n\
          IF @@ROWCOUNT <> 2 THROW 55000, 'Unexpected number of stable Config rows copied into ConfigSave', 1;\n",
         db = quote_ident(database),
-        require_empty = if capture_exact_stage {
-            "IF EXISTS (SELECT 1 FROM dbo.ConfigSave WITH (TABLOCKX, HOLDLOCK)) THROW 56996, 'Configuration module source requires empty ConfigSave', 1;\n"
-        } else {
-            ""
-        },
-        owner_guard = match stable_rows {
-            StableStageRows::CopyAndCapture(guard) => guard,
-            _ => "",
-        },
     );
-    if matches!(stable_rows, StableStageRows::Skip) {
+    if !include_stable_rows {
         sql.clear();
         sql.push_str(&format!(
             "SET NOCOUNT ON;\n\
@@ -10117,21 +9611,19 @@ fn build_stage_source_objects_sql(
     }
 
     for (index, object) in metadata_objects.iter().enumerate() {
-        if !object.metadata_blob.is_empty() {
-            let metadata_blob_hex = sql_hex(&object.metadata_blob);
-            let error_number = 55001 + index;
-            sql.push_str(&format!(
-                "INSERT INTO ConfigSave (FileName, Creation, Modified, Attributes, DataSize, BinaryData, PartNo)\n\
+        let metadata_blob_hex = sql_hex(&object.metadata_blob);
+        let error_number = 55001 + index;
+        sql.push_str(&format!(
+            "INSERT INTO ConfigSave (FileName, Creation, Modified, Attributes, DataSize, BinaryData, PartNo)\n\
              SELECT N'{object_id}', DATEADD(year, 2000, SYSUTCDATETIME()), DATEADD(year, 2000, SYSUTCDATETIME()), Attributes, {metadata_blob_len}, 0x{metadata_blob_hex}, PartNo\n\
              FROM Config\n\
              WHERE FileName = N'{object_id}' AND PartNo = 0;\n\
              IF @@ROWCOUNT <> 1 THROW {error_number}, 'Expected to insert metadata object row into ConfigSave', 1;\n",
-                object_id = quote_string(&object.object_id),
-                metadata_blob_len = object.metadata_blob.len(),
-                metadata_blob_hex = metadata_blob_hex,
-                error_number = error_number,
-            ));
-        }
+            object_id = quote_string(&object.object_id),
+            metadata_blob_len = object.metadata_blob.len(),
+            metadata_blob_hex = metadata_blob_hex,
+            error_number = error_number,
+        ));
         for (body_index, body) in object.body_rows.iter().enumerate() {
             let body_error_number = 55501 + index * 10 + body_index;
             push_insert_metadata_body_row_sql(&mut sql, body, body_error_number, index, body_index);
@@ -10139,24 +9631,22 @@ fn build_stage_source_objects_sql(
     }
 
     for (index, module) in common_modules.iter().enumerate() {
+        let metadata_blob_hex = sql_hex(&module.metadata_blob);
+        let module_blob_hex = sql_hex(&module.module_blob);
         let metadata_error = 56001 + index * 2;
-        if module.stages_metadata_row() {
-            let metadata_blob_hex = sql_hex(&module.metadata_blob);
-            sql.push_str(&format!(
-                "INSERT INTO ConfigSave (FileName, Creation, Modified, Attributes, DataSize, BinaryData, PartNo)\n\
+        let body_error = metadata_error + 1;
+        sql.push_str(&format!(
+            "INSERT INTO ConfigSave (FileName, Creation, Modified, Attributes, DataSize, BinaryData, PartNo)\n\
              SELECT N'{module_id}', DATEADD(year, 2000, SYSUTCDATETIME()), DATEADD(year, 2000, SYSUTCDATETIME()), Attributes, {metadata_blob_len}, 0x{metadata_blob_hex}, PartNo\n\
              FROM Config\n\
              WHERE FileName = N'{module_id}' AND PartNo = 0;\n\
              IF @@ROWCOUNT <> 1 THROW {metadata_error}, 'Expected to insert common module metadata row into ConfigSave', 1;\n",
-                module_id = quote_string(&module.module_id),
-                metadata_blob_len = module.metadata_blob.len(),
-                metadata_blob_hex = metadata_blob_hex,
-                metadata_error = metadata_error,
-            ));
-        }
+            module_id = quote_string(&module.module_id),
+            metadata_blob_len = module.metadata_blob.len(),
+            metadata_blob_hex = metadata_blob_hex,
+            metadata_error = metadata_error,
+        ));
         if module.has_module_body {
-            let module_blob_hex = sql_hex(&module.module_blob);
-            let body_error = metadata_error + 1;
             sql.push_str(&format!(
                 "INSERT INTO ConfigSave (FileName, Creation, Modified, Attributes, DataSize, BinaryData, PartNo)\n\
                  SELECT N'{module_body_id}', DATEADD(year, 2000, SYSUTCDATETIME()), DATEADD(year, 2000, SYSUTCDATETIME()), Attributes, {module_blob_len}, 0x{module_blob_hex}, PartNo\n\
@@ -10183,22 +9673,10 @@ fn build_stage_source_objects_sql(
         ));
     }
     sql.push_str(&format!(
-        "IF (SELECT COUNT_BIG(*) FROM ConfigSave) <> {expected_total_rows} THROW 56999, 'Unexpected ConfigSave row count after source tree staging', 1;\n",
+        "IF (SELECT COUNT_BIG(*) FROM ConfigSave) <> {expected_total_rows} THROW 56999, 'Unexpected ConfigSave row count after source tree staging', 1;\n\
+         COMMIT;\n",
         expected_total_rows = expected_total_rows,
     ));
-    if capture_exact_stage {
-        sql.push_str(&format!(
-            "IF EXISTS (SELECT 1 FROM dbo.ConfigSave WHERE CONVERT(bigint,DataSize) <> DATALENGTH(BinaryData) OR DATALENGTH(BinaryData) > {max_row}) OR (SELECT SUM(CONVERT(bigint,DATALENGTH(BinaryData))) FROM dbo.ConfigSave) > {max_stage} THROW 56995, 'Configuration module stage body exceeds the exact receipt bound', 1;\n\
-             SELECT FileName, PartNo, CONVERT(int,Attributes) AS Attributes, CONVERT(varchar(27),Creation,121) AS Creation, CONVERT(varchar(27),Modified,121) AS Modified, CONVERT(bigint,DataSize) AS DataSize, CONVERT(varbinary(max),BinaryData) AS BinaryData INTO #ibcmd_exact_source_stage FROM dbo.ConfigSave;\n\
-             COMMIT;\n\
-             SELECT FileName, PartNo, Attributes, Creation, Modified, DataSize, BinaryData, @@SPID AS SessionId FROM #ibcmd_exact_source_stage ORDER BY FileName,PartNo;\n\
-             DROP TABLE #ibcmd_exact_source_stage;\n",
-            max_row = crate::mssql_main_activation::MAX_ROW_BYTES,
-            max_stage = crate::mssql_main_activation::MAX_PLAN_BYTES,
-        ));
-    } else {
-        sql.push_str("COMMIT;\n");
-    }
 
     crate::mssql_live_continue::guard_pending_live(database, &sql)
 }
@@ -10305,17 +9783,6 @@ fn bulk_stage_part_count(rows: &[BulkStageRow<'_>]) -> usize {
         .sum()
 }
 
-/// A base-free stage writes all source parts with attributes zero. Derive
-/// its receipt from the very same bulk parts sent to the SQL writer.
-fn base_free_stage_identity(
-    rows: &[BulkStageRow<'_>],
-) -> Result<ibcmd_config_apply::snapshot::StageIdentity> {
-    ibcmd_config_apply::snapshot::StageIdentity::from_parts(rows.iter().flat_map(|row| {
-        bulk_stage_parts(row.blob, CONFIG_ROW_PART_BYTES)
-            .map(move |(part, bytes)| (row.file_name, part as u32, 0, row.blob.len() as u64, bytes))
-    }))
-}
-
 fn write_bulk_stage_rows_in_parts(
     path: &Path,
     rows: &[BulkStageRow<'_>],
@@ -10358,14 +9825,11 @@ fn bulk_stage_table_name(database: &str) -> String {
 }
 
 fn build_bulk_stage_prepare_sql(table: &str) -> String {
-    // Native storage file names are exact identifiers. tempdb can have a
-    // different collation from the actual infobase; keep the stage's grouping
-    // and both Config joins independent of either database's default.
     format!(
         "SET NOCOUNT ON;\n\
          USE tempdb;\n\
          IF OBJECT_ID(N'tempdb.dbo.{name}', N'U') IS NOT NULL DROP TABLE dbo.{table};\n\
-         CREATE TABLE dbo.{table} (FileName nvarchar(128) COLLATE Latin1_General_100_BIN2 NOT NULL, Kind tinyint NOT NULL, DataSize bigint NOT NULL, PartNo int NOT NULL, BinaryData varbinary(max) NOT NULL);\n",
+         CREATE TABLE dbo.{table} (FileName nvarchar(128) NOT NULL, Kind tinyint NOT NULL, DataSize bigint NOT NULL, PartNo int NOT NULL, BinaryData varbinary(max) NOT NULL);\n",
         name = quote_string(&quote_ident(table)),
         table = quote_ident(table),
     )
@@ -10374,39 +9838,14 @@ fn build_bulk_stage_prepare_sql(table: &str) -> String {
 /// The per-row batches' semantics in one statement: `root` and `version`
 /// copied from Config, every staged row taking its Attributes from the Config
 /// row of the same name (required for Kind 1, else 0), PartNo 0, and the
-/// same final row count. SQL Server also pads text equality with spaces, even
-/// under BIN2; compare the actual UTF-16 byte lengths as part of the identity.
+/// same final row count.
 fn build_bulk_stage_apply_sql(
     database: &str,
     table: &str,
     staged_rows: usize,
     expected_total_rows: usize,
-    require_empty_config_save: bool,
-) -> String {
-    let sql = build_bulk_stage_apply_body(
-        database,
-        table,
-        staged_rows,
-        expected_total_rows,
-        require_empty_config_save,
-    );
-    crate::mssql_live_continue::guard_pending_live(database, &sql)
-}
-
-fn build_bulk_stage_apply_body(
-    database: &str,
-    table: &str,
-    staged_rows: usize,
-    expected_total_rows: usize,
-    require_empty_config_save: bool,
 ) -> String {
     let stage = format!("tempdb.dbo.{}", quote_ident(table));
-    let empty_stage_guard = if require_empty_config_save {
-        "IF EXISTS (SELECT 1 FROM dbo.ConfigSave WITH (UPDLOCK, HOLDLOCK))\n    THROW 55006, 'import files cannot replace an existing ConfigSave stage', 1;\n"
-    } else {
-        ""
-    };
-    let timestamps = crate::mssql_config_apply::sqlgen::timestamp_declarations();
     let sql = format!(
         "SET NOCOUNT ON;\n\
          SET XACT_ABORT ON;\n\
@@ -10416,26 +9855,26 @@ fn build_bulk_stage_apply_body(
          IF EXISTS (SELECT 1 FROM {stage} GROUP BY FileName, DataSize HAVING SUM(DATALENGTH(BinaryData)) <> DataSize)\n\
              THROW 55003, 'A staged row lost bytes on its way in', 1;\n\
          IF EXISTS (SELECT 1 FROM {stage} s WHERE s.Kind = 1 AND NOT EXISTS\n\
-                    (SELECT 1 FROM dbo.Config c WHERE c.FileName COLLATE Latin1_General_100_BIN2 = s.FileName AND DATALENGTH(c.FileName) = DATALENGTH(s.FileName) AND c.PartNo = 0))\n\
+                    (SELECT 1 FROM dbo.Config c WHERE c.FileName = s.FileName AND c.PartNo = 0))\n\
              THROW 55001, 'A staged metadata row has no Config row to take its attributes from', 1;\n\
          BEGIN TRAN;\n\
-         {timestamps}{empty_stage_guard}DELETE FROM dbo.ConfigSave;\n\
+         DELETE FROM dbo.ConfigSave;\n\
          INSERT INTO dbo.ConfigSave (FileName, Creation, Modified, Attributes, DataSize, BinaryData, PartNo)\n\
-         SELECT FileName, @now, @now, Attributes, DataSize, BinaryData, PartNo\n\
+         SELECT FileName, DATEADD(year, 2000, SYSUTCDATETIME()), DATEADD(year, 2000, SYSUTCDATETIME()), Attributes, DataSize, BinaryData, PartNo\n\
          FROM dbo.Config\n\
          WHERE FileName IN (N'root', N'version') AND PartNo = 0;\n\
          IF @@ROWCOUNT <> 2 THROW 55000, 'Unexpected number of stable Config rows copied into ConfigSave', 1;\n\
          INSERT INTO dbo.ConfigSave (FileName, Creation, Modified, Attributes, DataSize, BinaryData, PartNo)\n\
-         SELECT s.FileName, @now, @now, ISNULL(c.Attributes, 0), s.DataSize, s.BinaryData, s.PartNo\n\
+         SELECT s.FileName, DATEADD(year, 2000, SYSUTCDATETIME()), DATEADD(year, 2000, SYSUTCDATETIME()), ISNULL(c.Attributes, 0), s.DataSize, s.BinaryData, s.PartNo\n\
          FROM {stage} s\n\
-         LEFT JOIN dbo.Config c ON c.FileName COLLATE Latin1_General_100_BIN2 = s.FileName AND DATALENGTH(c.FileName) = DATALENGTH(s.FileName) AND c.PartNo = 0;\n\
+         LEFT JOIN dbo.Config c ON c.FileName = s.FileName AND c.PartNo = 0;\n\
          IF (SELECT COUNT_BIG(*) FROM dbo.ConfigSave) <> {expected_total_rows}\n\
              THROW 56999, 'Unexpected ConfigSave row count after source tree staging', 1;\n\
          COMMIT;\n\
          DROP TABLE {stage};\n",
         db = quote_ident(database),
     );
-    sql
+    crate::mssql_live_continue::guard_pending_live(database, &sql)
 }
 
 fn bulk_stage_paths(base: Option<&PathBuf>, database: &str) -> (PathBuf, PathBuf, PathBuf) {
@@ -10456,7 +9895,7 @@ fn bulk_stage_paths(base: Option<&PathBuf>, database: &str) -> (PathBuf, PathBuf
 
 /// `bcp in` of a native-format rows file into the tempdb staging table (the
 /// `--sqlcmd` path).
-fn bcp_in_stage_command(sql: &SqlExec, bcp: &Path, table: &str, file: &Path) -> Command {
+fn bcp_in_stage_rows(sql: &SqlExec, bcp: &Path, table: &str, file: &Path) -> Result<()> {
     let mut command = Command::new(bcp);
     command
         .arg(table)
@@ -10464,11 +9903,8 @@ fn bcp_in_stage_command(sql: &SqlExec, bcp: &Path, table: &str, file: &Path) -> 
         .arg(file)
         .arg("-S")
         .arg(sql.server())
-        .arg("-n");
-    if sql.trust_server_certificate() {
-        command.arg("-u");
-    }
-    command
+        .arg("-n")
+        .arg("-u")
         .arg("-a")
         .arg("65535")
         .arg("-b")
@@ -10486,11 +9922,7 @@ fn bcp_in_stage_command(sql: &SqlExec, bcp: &Path, table: &str, file: &Path) -> 
             command.arg("-T");
         }
     }
-    command
-}
-
-fn bcp_in_stage_rows(sql: &SqlExec, bcp: &Path, table: &str, file: &Path) -> Result<()> {
-    run_bcp(bcp_in_stage_command(sql, bcp, table, file))
+    run_bcp(command)
 }
 
 /// Whether a bulk stage writes its rows as a bcp native-format file: the
@@ -10604,7 +10036,6 @@ fn stage_source_rows_bulk(
     common_modules: &[PreparedCommonModuleObjectStage],
     versions_blob: &[u8],
     additions: &StageAdditions,
-    snapshot: Option<&ibcmd_sql::mssql_import::ImportSnapshot>,
 ) -> Result<Vec<PathBuf>> {
     let rows = bulk_stage_rows(
         metadata_objects,
@@ -10628,21 +10059,9 @@ fn stage_source_rows_bulk(
     // `root` and `version` join the staged rows in ConfigSave.
     let staged_parts = bulk_stage_part_count(&rows);
     let expected_total_rows = staged_parts + 2;
-    let build = if snapshot.is_some() {
-        build_bulk_stage_apply_body
-    } else {
-        build_bulk_stage_apply_sql
-    };
-    let statements = build(
-        &args.database,
-        &table,
-        staged_parts,
-        expected_total_rows,
-        args.native_files.is_some(),
-    );
     fs::write(
         &apply_path,
-        import_guard::protect(snapshot, &args.database, &table, &rows, statements)?,
+        build_bulk_stage_apply_sql(&args.database, &table, staged_parts, expected_total_rows),
     )
     .with_context(|| format!("failed to write {}", apply_path.display()))?;
     if !args.script_only {
@@ -10727,8 +10146,7 @@ fn build_source_stage_batches_within(
         current_bytes += item_bytes;
         match item {
             SourceStageItem::Metadata(object) => {
-                current.row_count +=
-                    usize::from(!object.metadata_blob.is_empty()) + object.body_rows.len();
+                current.row_count += 1 + object.body_rows.len();
                 current.metadata_objects.push(object);
             }
             SourceStageItem::CommonModule(module) => {
@@ -11213,6 +10631,12 @@ fn infer_business_process_flowchart_body_path(xml: &Path) -> PathBuf {
     xml.with_extension("").join("Ext").join("Flowchart.xml")
 }
 
+fn infer_legacy_interface_body_path(xml: &Path) -> PathBuf {
+    SourceAssetRegistry
+        .source_path(xml, "Interface", SourceAssetRole::LegacyInterface)
+        .expect("legacy Interface body route")
+}
+
 fn infer_xdto_package_body_path(xml: &Path) -> PathBuf {
     SourceAssetRegistry
         .source_path(xml, "XDTOPackage", SourceAssetRole::Package)
@@ -11334,7 +10758,7 @@ mod tests {
     #[cfg(feature = "mssql-live-tests")]
     use crate::module_blob::parse_simple_metadata_xml_properties;
     use crate::module_blob::{
-        CommonModuleProperties, MetadataSourceContext, ReturnValuesReuse,
+        CommonModuleXmlProperties, MetadataSourceContext, ReturnValuesReuse,
         SimpleMetadataXmlProperties, hex_sha256, module_blob_text_sha256,
         pack_help_blob_from_parts, pack_moxel_spreadsheet_blob_from_xml_with_source,
         pack_raw_deflated_blob_from_bytes, pack_style_body_blob_from_xml,
@@ -11346,8 +10770,6 @@ mod tests {
     fn runtime_profile_verification_fails_before_main_stage_read() {
         let args = MssqlActivateStagedMainArgs {
             managed_worker: Default::default(),
-            managed_observe_thin_client: false,
-            retain_for_undo: false,
             live_checkpoint: false,
             live_compact_recovery: false,
             platform_profile: MssqlNativePlatformProfile::Platform8_5_1_1150,
@@ -11467,8 +10889,8 @@ mod tests {
         }
     }
 
-    fn test_common_module_properties(uuid: &str, name: &str) -> CommonModuleProperties {
-        CommonModuleProperties {
+    fn test_common_module_properties(uuid: &str, name: &str) -> CommonModuleXmlProperties {
+        CommonModuleXmlProperties {
             uuid: uuid.to_string(),
             name: name.to_string(),
             synonyms: Vec::new(),
@@ -11939,22 +11361,6 @@ mod tests {
             ["u1.0"]
         );
 
-        let batches = build_source_stage_batches(vec![staged], vec![], 500);
-        let batch = &batches[0];
-        let report = &source_stage_batch_reports(&batches)[0];
-        assert_eq!(report.expected_total_rows, 4);
-        let script = super::build_stage_source_objects_sql(
-            "test",
-            &batch.metadata_objects,
-            &[],
-            b"versions",
-            super::StableStageRows::Copy,
-            true,
-            report.expected_total_rows,
-        );
-        assert!(!script.contains("SELECT N'u1'"));
-        assert!(script.contains("u1.0"));
-
         // Nothing differs: nothing is left.
         let mut delta = delta_stage::Delta::for_test(&[], &[], &[]);
         let mut unchanged = object();
@@ -11992,17 +11398,6 @@ mod tests {
         assert!(delta.trim_module(root, &mut edited, &HashSet::new(), &none));
         assert_eq!(edited.row_ids(), ["m1.0"]);
         assert_eq!(edited.row_count(), 1);
-        let script = super::build_stage_source_objects_sql(
-            "test",
-            &[],
-            &[edited],
-            b"versions",
-            super::StableStageRows::Copy,
-            true,
-            4,
-        );
-        assert!(!script.contains("SELECT N'm1'"));
-        assert!(script.contains("SELECT N'm1.0'"));
 
         let mut delta = delta_stage::Delta::for_test(&["commonmodules/m.xml"], &[], &[]);
         let mut renamed = module();
@@ -12196,13 +11591,12 @@ mod tests {
             "ibcmd-rs-unsupported-dialect-{}",
             uuid::Uuid::new_v4().hyphenated()
         ));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
         let xml_path = root.join("Documents").join("Order.xml");
         fs::create_dir_all(xml_path.parent().unwrap()).unwrap();
         fs::write(
             &xml_path,
             br#"<?xml version="1.0" encoding="UTF-8"?>
-<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.23">
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.22">
   <Document uuid="aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa">
     <Properties><Name>Order</Name></Properties>
   </Document>
@@ -12215,10 +11609,9 @@ mod tests {
                 .unwrap_err();
 
         assert!(error.to_string().contains("unsupported metadata XML"));
-        assert!(error.to_string().contains("XML dialect 2.23"));
+        assert!(error.to_string().contains("XML dialect 2.22"));
+        let _ = fs::remove_dir_all(root);
     }
-
-    const MANAGED_FORM_DESCRIPTOR: &[u8] = b"<MetaDataObject><CommonForm><Properties><FormType>Managed</FormType></Properties></CommonForm></MetaDataObject>";
 
     #[test]
     fn unsupported_form_dialect_blocks_before_base_fetch() {
@@ -12226,7 +11619,6 @@ mod tests {
             "ibcmd-rs-unsupported-form-dialect-{}",
             uuid::Uuid::new_v4().hyphenated()
         ));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
         let metadata_xml = root.join("CommonForms").join("Item.xml");
         let body_path = root
             .join("CommonForms")
@@ -12245,13 +11637,12 @@ mod tests {
             "Item",
         );
         let axes =
-            super::mssql_compile_axes(ibcmd_core::version::XmlDialect::parse("2.23").unwrap());
+            super::mssql_compile_axes(ibcmd_core::version::XmlDialect::parse("2.22").unwrap());
 
         let error = super::prepare_form_body_row(
             &test_sql(),
             "missing-database",
             &metadata_xml,
-            MANAGED_FORM_DESCRIPTOR,
             &properties,
             None,
             &axes,
@@ -12259,22 +11650,22 @@ mod tests {
         .unwrap_err();
 
         assert!(error.to_string().contains("unsupported Form body"));
-        assert!(error.to_string().contains("XML dialect 2.23"));
+        assert!(error.to_string().contains("XML dialect 2.22"));
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
-    fn prepares_evidenced_marker_50_form_in_base_free_import() {
+    fn prepares_evidenced_marker_50_form_without_fetching_base_blob() {
         let root = std::env::temp_dir().join(format!(
-            "ibcmd-rs-form-base-free-{}",
+            "ibcmd-rs-form-no-fetch-{}",
             uuid::Uuid::new_v4().hyphenated()
         ));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
         let metadata_xml = root.join("CommonForms").join("Item.xml");
         let ext = root.join("CommonForms").join("Item").join("Ext");
         let form_path = ext.join("Form.xml");
         let module_path = ext.join("Form").join("Module.bsl");
         fs::create_dir_all(module_path.parent().unwrap()).unwrap();
-        fs::write(&metadata_xml, MANAGED_FORM_DESCRIPTOR).unwrap();
+        fs::write(&metadata_xml, b"<CommonForm/>").unwrap();
         fs::write(
             &form_path,
             br#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20"><ChildItems><Button name="Run" id="1"/></ChildItems></Form>"#,
@@ -12288,10 +11679,9 @@ mod tests {
         );
 
         let rows = super::prepare_form_body_row(
-            &crate::sql::SqlExec::detached(super::BASE_FREE_MISSING_ROW),
+            &test_sql(),
             "missing-database",
             &metadata_xml,
-            MANAGED_FORM_DESCRIPTOR,
             &properties,
             None,
             &test_compile_axes(),
@@ -12312,6 +11702,8 @@ mod tests {
             crate::compiler::bodies::form::decode_managed_form(&profile, &rows[0].blob).unwrap();
         assert_eq!(decoded.module_text(), "Procedure Run()\r\nEndProcedure");
         assert!(decoded.parsed().layout.starts_with("{50,"));
+
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -12320,7 +11712,6 @@ mod tests {
             "ibcmd-rs-form-external-command-base-{}",
             uuid::Uuid::new_v4().hyphenated()
         ));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
         let metadata_xml = root.join("CommonForms").join("Item.xml");
         let form_path = root
             .join("CommonForms")
@@ -12328,7 +11719,7 @@ mod tests {
             .join("Ext")
             .join("Form.xml");
         fs::create_dir_all(form_path.parent().unwrap()).unwrap();
-        fs::write(&metadata_xml, MANAGED_FORM_DESCRIPTOR).unwrap();
+        fs::write(&metadata_xml, b"<CommonForm/>").unwrap();
         fs::write(
             &form_path,
             br#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20"><ChildItems><Button name="Run" id="1"><CommandName>CommonCommand.Run</CommandName></Button></ChildItems></Form>"#,
@@ -12344,7 +11735,6 @@ mod tests {
             &test_sql(),
             "missing-database",
             &metadata_xml,
-            MANAGED_FORM_DESCRIPTOR,
             &properties,
             None,
             &test_compile_axes(),
@@ -12355,6 +11745,7 @@ mod tests {
             format!("{error:#}").contains("a unit test must not reach SQL Server"),
             "unexpected error: {error:#}"
         );
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -12363,7 +11754,6 @@ mod tests {
             "ibcmd-rs-readable-command-interface-fetch-{}",
             uuid::Uuid::new_v4().hyphenated()
         ));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
         let owner_xml = root.join("Subsystems").join("Sales.xml");
         let body_path = root
             .join("Subsystems")
@@ -12403,6 +11793,7 @@ mod tests {
             format!("{error:#}").contains("a unit test must not reach SQL Server"),
             "unexpected error: {error:#}"
         );
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -12415,7 +11806,6 @@ mod tests {
     fn bulk_stage_rows_are_written_in_bcp_native_layout() {
         let path =
             std::env::temp_dir().join(format!("ibcmd-rs-bulk-layout-{}.bcp", std::process::id()));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&path);
         let rows = [
             BulkStageRow {
                 file_name: "ab",
@@ -12447,7 +11837,6 @@ mod tests {
     fn a_large_row_is_written_in_parts_that_each_carry_the_whole_size() {
         let path =
             std::env::temp_dir().join(format!("ibcmd-rs-bulk-parts-{}.bcp", std::process::id()));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&path);
         let blob = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10];
         let rows = [BulkStageRow {
             file_name: "a",
@@ -12473,26 +11862,9 @@ mod tests {
     }
 
     #[test]
-    fn files_stage_bulk_refuses_a_stage_created_after_the_early_check() {
-        let sql = build_bulk_stage_apply_sql("Db", "ibcmd_rs_stage_Db_1", 10, 12, true);
-        let transaction = sql.find("BEGIN TRAN;").unwrap();
-        let refusal = sql.find("FROM dbo.ConfigSave WITH (UPDLOCK, HOLDLOCK)")
-            .expect("native import must check ConfigSave again while holding the write transaction lock");
-        let delete = sql.find("DELETE FROM dbo.ConfigSave;").unwrap();
-        assert!(transaction < refusal && refusal < delete);
-        let ordinary = build_bulk_stage_apply_sql("Db", "ibcmd_rs_stage_Db_1", 10, 12, false);
-        assert!(!ordinary.contains("FROM dbo.ConfigSave WITH (UPDLOCK, HOLDLOCK)"));
-    }
-
-    #[test]
     fn bulk_stage_apply_sql_keeps_the_per_row_guards() {
-        let sql = build_bulk_stage_apply_sql("Db", "ibcmd_rs_stage_Db_1", 10, 12, false);
+        let sql = build_bulk_stage_apply_sql("Db", "ibcmd_rs_stage_Db_1", 10, 12);
         assert!(sql.contains("USE [Db];"));
-        assert!(sql.contains(&crate::mssql_config_apply::sqlgen::timestamp_declarations()));
-        assert!(
-            sql.contains("SELECT FileName, @now, @now, Attributes, DataSize, BinaryData, PartNo")
-        );
-        assert!(sql.contains("SELECT s.FileName, @now, @now, ISNULL(c.Attributes, 0)"));
         assert!(sql.contains("FROM tempdb.dbo.[ibcmd_rs_stage_Db_1]) <> 10"));
         assert!(sql.contains("WHERE FileName IN (N'root', N'version') AND PartNo = 0;"));
         assert!(sql.contains("ISNULL(c.Attributes, 0)"));
@@ -12504,32 +11876,6 @@ mod tests {
         assert!(sql.find("COMMIT;").unwrap() < drop);
         assert!(drop < sql.find("sp_releaseapplock").unwrap());
         assert!(sql.find("THROW 57269").unwrap() < sql.find("DELETE FROM dbo.ConfigSave").unwrap());
-    }
-
-    #[test]
-    fn bulk_stage_uses_exact_file_name_identity_across_database_collations() {
-        // An actual local SQL Server uses Latin1_General_CI_AS in tempdb
-        // and Cyrillic_General_CI_AS in the newly created infobase. Neither
-        // setting may dictate the identity of a staged native file name.
-        let prepare = super::build_bulk_stage_prepare_sql("ibcmd_rs_stage_Db_1");
-        assert!(
-            prepare.contains("FileName nvarchar(128) COLLATE Latin1_General_100_BIN2 NOT NULL")
-        );
-        let apply = build_bulk_stage_apply_sql("Db", "ibcmd_rs_stage_Db_1", 10, 12, true);
-        assert_eq!(
-            apply
-                .matches("c.FileName COLLATE Latin1_General_100_BIN2 = s.FileName")
-                .count(),
-            2,
-            "both existence and attribute joins must use the same exact identity"
-        );
-        assert!(!apply.contains("c.FileName = s.FileName"));
-        assert_eq!(
-            apply
-                .matches("DATALENGTH(c.FileName) = DATALENGTH(s.FileName)")
-                .count(),
-            2
-        );
     }
 
     #[test]
@@ -12578,18 +11924,6 @@ mod tests {
     }
 
     #[test]
-    fn staging_rejects_observed_legacy_xml_dialects() {
-        for version in ["2.17", "2.18", "2.19"] {
-            let xml = format!(r#"<MetaDataObject version="{version}"/>"#);
-            let error = super::mssql_compile_axes_from_metadata_xml(xml.as_bytes()).unwrap_err();
-            assert_eq!(
-                error.to_string(),
-                format!("SQL staging does not support XML dialect {version}")
-            );
-        }
-    }
-
-    #[test]
     fn validates_selected_source_xml_version_before_staging() {
         let dir = std::env::temp_dir().join(format!(
             "ibcmd-rs-source-version-test-{}",
@@ -12598,7 +11932,6 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&dir);
         fs::create_dir_all(&dir).unwrap();
         let xml = dir.join("CommonModule.xml");
         fs::write(
@@ -12624,6 +11957,7 @@ mod tests {
         .unwrap_err();
 
         assert!(error.to_string().contains("source XML version mismatch"));
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -12741,15 +12075,6 @@ mod tests {
             "Catalogs/Products/Forms/ItemForm/Ext/Form.xml"
         ));
         assert!(is_stage_metadata_xml("Configuration.xml"));
-        assert!(is_stage_metadata_xml(
-            "CalculationRegisters/Payroll/Recalculations/Result.xml"
-        ));
-        assert!(!is_stage_metadata_xml(
-            "CalculationRegisters/Payroll/Recalculations/Result/Ext/Help.xml"
-        ));
-        assert!(!is_stage_metadata_xml(
-            "AccountingRegisters/Payroll/Recalculations/Result.xml"
-        ));
         assert_eq!(modules, vec!["CommonModules/Foo.xml"]);
     }
 
@@ -13074,7 +12399,6 @@ mod tests {
     #[test]
     fn recovery_artifacts_are_written_once_and_whole() {
         let root = std::env::temp_dir().join(format!("ibcmd-rs-artifact-{}", uuid::Uuid::new_v4()));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
         let path = root.join("nested").join("recovery.json");
         super::write_new_or_identical(&path, b"{\"rows\":1}").unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"{\"rows\":1}");
@@ -13091,6 +12415,7 @@ mod tests {
             .map(|entry| entry.unwrap().file_name())
             .collect::<Vec<_>>();
         assert_eq!(left, [std::ffi::OsString::from("recovery.json")]);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -13098,7 +12423,6 @@ mod tests {
         for _ in 0..4 {
             let root = std::env::temp_dir()
                 .join(format!("ibcmd-rs-artifact-race-{}", uuid::Uuid::new_v4()));
-            let _scratch = crate::test_scratch::TestScratch::adopt(&root);
             std::fs::create_dir_all(&root).unwrap();
             let path = root.join("recovery.json");
             let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
@@ -13129,6 +12453,7 @@ mod tests {
                 "the published bytes must belong to the successful writer"
             );
             assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+            std::fs::remove_dir_all(root).unwrap();
         }
     }
 
@@ -13836,7 +13161,7 @@ mod tests {
             &batches[0].metadata_objects,
             &batches[0].common_modules,
             &versions_blob,
-            super::StableStageRows::Copy,
+            reports[0].include_stable_rows,
             reports[0].include_versions_row,
             reports[0].expected_total_rows,
         );
@@ -13845,7 +13170,7 @@ mod tests {
             &batches[1].metadata_objects,
             &batches[1].common_modules,
             &versions_blob,
-            super::StableStageRows::Skip,
+            reports[1].include_stable_rows,
             reports[1].include_versions_row,
             reports[1].expected_total_rows,
         );
@@ -13854,7 +13179,7 @@ mod tests {
             &batches[2].metadata_objects,
             &batches[2].common_modules,
             &versions_blob,
-            super::StableStageRows::Skip,
+            reports[2].include_stable_rows,
             reports[2].include_versions_row,
             reports[2].expected_total_rows,
         );
@@ -13994,7 +13319,6 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
         let catalog_xml = root.join("Catalogs").join("Products.xml");
         let catalog_ext = root.join("Catalogs").join("Products").join("Ext");
         let module_xml = root.join("CommonModules").join("Utils.xml");
@@ -14071,9 +13395,8 @@ mod tests {
                 .contains("metadata XML requires active base blob")
         );
         assert!(
-            row.reason.contains(
-                "incremental staging compiles or patches against the active metadata blob"
-            )
+            row.reason
+                .contains("pack_simple_metadata_blob_from_xml_with_source")
         );
         assert!(row.reason.contains("full Catalog metadata compiler"));
 
@@ -14090,7 +13413,7 @@ mod tests {
         );
         assert!(
             row.reason
-                .contains("compiles CommonModule metadata through ibcmd-metadata-model")
+                .contains("pack_common_module_metadata_blob_from_xml")
         );
 
         let row = report
@@ -14152,6 +13475,8 @@ mod tests {
         assert!(row.reason.contains("FileName-to-generation-UUID map"));
         assert!(row.reason.contains("unchanged row set"));
         assert!(row.reason.contains("database-specific GUIDs"));
+
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -14160,7 +13485,6 @@ mod tests {
             "ibcmd-rs-metadata-xml-readiness-{}",
             uuid::Uuid::new_v4().hyphenated()
         ));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
         let processor_xml = root.join("DataProcessors").join("Loader.xml");
         fs::create_dir_all(processor_xml.parent().unwrap()).unwrap();
         fs::write(
@@ -14202,6 +13526,8 @@ mod tests {
         assert!(row.reason.contains("Command=1"));
         assert!(row.reason.contains("Form=1"));
         assert!(row.reason.contains("serialized child-object indexes"));
+
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -14210,7 +13536,6 @@ mod tests {
             "ibcmd-rs-exchange-content-readiness-{}",
             uuid::Uuid::new_v4().hyphenated()
         ));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
         let exchange_xml = root.join("ExchangePlans").join("Sync.xml");
         let content_path = root
             .join("ExchangePlans")
@@ -14250,6 +13575,8 @@ mod tests {
         assert_eq!(row.source_path, "ExchangePlans/Sync/Ext/Content.xml");
         assert!(!row.current_staging_fetches_base_blob);
         assert!(row.reason.contains("without reading the active Config row"));
+
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -14258,7 +13585,6 @@ mod tests {
             "ibcmd-rs-predefined-readiness-{}",
             uuid::Uuid::new_v4().hyphenated()
         ));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
         let catalog_xml = root.join("Catalogs").join("Products.xml");
         let predefined_path = root
             .join("Catalogs")
@@ -14328,6 +13654,8 @@ mod tests {
         assert!(row.reason.contains("8 editable value fields"));
         assert!(row.reason.contains("child table counts"));
         assert!(row.reason.contains("type UUID slots"));
+
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -14336,7 +13664,6 @@ mod tests {
             "ibcmd-rs-form-module-readiness-{}",
             uuid::Uuid::new_v4().hyphenated()
         ));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
         let form_xml = root.join("CommonForms").join("Item.xml");
         let module_path = root
             .join("CommonForms")
@@ -14371,6 +13698,8 @@ mod tests {
         assert_eq!(row.source_path, "CommonForms/Item/Ext/Form/Module.bsl");
         assert!(row.reason.contains("Form body source is absent"));
         assert!(row.reason.contains("marker-50 source model"));
+
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -14379,7 +13708,6 @@ mod tests {
             "ibcmd-rs-form-empty-readiness-{}",
             uuid::Uuid::new_v4().hyphenated()
         ));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
         let metadata_xml = root.join("CommonForms").join("Item.xml");
         let body_path = root
             .join("CommonForms")
@@ -14420,6 +13748,8 @@ mod tests {
         assert_eq!(row.source_path, "CommonForms/Item/Ext/Form.xml");
         assert!(row.reason.contains("marker-50 body codec"));
         assert!(row.reason.contains("without reading an active Config row"));
+
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -14428,7 +13758,6 @@ mod tests {
             "ibcmd-rs-form-section-readiness-{}",
             uuid::Uuid::new_v4().hyphenated()
         ));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
         let metadata_xml = root.join("CommonForms").join("Item.xml");
         let body_path = root
             .join("CommonForms")
@@ -14487,6 +13816,8 @@ mod tests {
         assert_eq!(row.source_path, "CommonForms/Item/Ext/Form.xml");
         assert!(row.reason.contains("1 source asset file"));
         assert!(row.reason.contains("embedded Form item assets"));
+
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -14495,7 +13826,6 @@ mod tests {
             "ibcmd-rs-role-rights-readiness-{}",
             uuid::Uuid::new_v4().hyphenated()
         ));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
         let role_xml = root.join("Roles").join("Editor.xml");
         let rights_path = root
             .join("Roles")
@@ -14556,6 +13886,8 @@ mod tests {
         assert!(row.reason.contains("platform right UUID slots"));
         assert!(row.reason.contains("restricted-right payload shape"));
         assert!(row.reason.contains("restriction templates"));
+
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -14564,7 +13896,6 @@ mod tests {
             "ibcmd-rs-flowchart-readiness-{}",
             uuid::Uuid::new_v4().hyphenated()
         ));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
         let process_xml = root.join("BusinessProcesses").join("Approval.xml");
         let flowchart_path = root
             .join("BusinessProcesses")
@@ -14635,6 +13966,8 @@ mod tests {
         assert!(row.reason.contains("serialized item table order"));
         assert!(row.reason.contains("event handlers"));
         assert!(row.reason.contains("task descriptions"));
+
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -14643,7 +13976,6 @@ mod tests {
             "ibcmd-rs-help-no-fetch-{}",
             uuid::Uuid::new_v4().hyphenated()
         ));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
         let catalog_xml = root.join("Catalogs").join("Products.xml");
         let body_path = root
             .join("Catalogs")
@@ -14682,6 +14014,8 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].body_id, "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa.1");
         assert_eq!(rows[0].path, body_path);
+
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -14690,7 +14024,6 @@ mod tests {
             "ibcmd-rs-filter-criterion-readiness-{}",
             uuid::Uuid::new_v4().hyphenated()
         ));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
         let filter_xml = root.join("FilterCriteria").join("Important.xml");
         let filter_ext = root.join("FilterCriteria").join("Important").join("Ext");
         fs::create_dir_all(&filter_ext).unwrap();
@@ -14730,6 +14063,8 @@ mod tests {
         );
         assert!(!row.current_staging_fetches_base_blob);
         assert!(row.reason.contains("without reading the active Config row"));
+
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -14738,7 +14073,6 @@ mod tests {
             "ibcmd-rs-web-service-module-readiness-{}",
             uuid::Uuid::new_v4().hyphenated()
         ));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
         let service_xml = root.join("WebServices").join("Orders.xml");
         let service_ext = root.join("WebServices").join("Orders").join("Ext");
         fs::create_dir_all(&service_ext).unwrap();
@@ -14779,6 +14113,8 @@ mod tests {
         assert!(!row.current_staging_fetches_base_blob);
         assert!(row.reason.contains("V8 container from source BSL"));
         assert!(row.reason.contains("without reading the active Config row"));
+
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -14787,7 +14123,6 @@ mod tests {
             "ibcmd-rs-configuration-module-readiness-{}",
             uuid::Uuid::new_v4().hyphenated()
         ));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
         let configuration_xml = root.join("Configuration.xml");
         let ext = root.join("Ext");
         fs::create_dir_all(&ext).unwrap();
@@ -14826,6 +14161,8 @@ mod tests {
         assert!(row.reason.contains("configuration application module"));
         assert!(row.reason.contains("root Ext/*.bsl"));
         assert!(row.reason.contains("without reading active Config rows"));
+
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -14834,7 +14171,6 @@ mod tests {
             "ibcmd-rs-family345-selected-{}",
             uuid::Uuid::new_v4()
         ));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
         let ext = root.join("Catalogs/Products/Ext");
         fs::create_dir_all(&ext).unwrap();
         let text = b"Procedure OnWrite()\nEndProcedure";
@@ -14882,81 +14218,7 @@ mod tests {
             )
             .is_err()
         );
-    }
-
-    #[test]
-    fn measured_configuration_modules_compile_only_the_selected_physical_body() {
-        let root = std::env::temp_dir().join(format!(
-            "ibcmd-rs-config-module-body-{}",
-            uuid::Uuid::new_v4()
-        ));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
-        let ext = root.join("Ext");
-        fs::create_dir_all(&ext).unwrap();
-        fs::create_dir(ext.join("SessionModule.bsl")).unwrap();
-        let properties = test_simple_metadata_properties(
-            "Configuration",
-            "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa",
-            "Test",
-        );
-        let group = "bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb";
-        let descriptor = format!(
-            "<xr:ContainedObject><xr:ClassId>{}</xr:ClassId><xr:ObjectId>{group}</xr:ObjectId></xr:ContainedObject>",
-            ibcmd_schema::metadata_record_upgrades::ConfigurationRecordLayout::PROPERTIES_CLASS_ID
-        );
-        for (file, suffix) in [
-            ("ManagedApplicationModule.bsl", ".6"),
-            ("ExternalConnectionModule.bsl", ".5"),
-        ] {
-            let content = "Procedure Selected()\nEndProcedure";
-            fs::write(ext.join(file), content).unwrap();
-            let selected = [format!("Ext/{file}")];
-            let rows = super::prepare_measured_selected_module_rows_with_source(
-                &root,
-                &selected,
-                &properties,
-                descriptor.as_bytes(),
-                &test_compile_axes(),
-                None,
-            )
-            .unwrap();
-            assert_eq!(rows.len(), 1);
-            assert_eq!(rows[0].body_id, format!("{group}{suffix}"));
-            assert_eq!(
-                module_blob_text_sha256(&rows[0].blob).unwrap(),
-                hex_sha256(content.as_bytes())
-            );
-        }
-    }
-
-    #[test]
-    fn configuration_module_source_locks_an_empty_stage_and_returns_the_committed_image() {
-        let script = super::build_stage_source_objects_sql(
-            "TestDb",
-            &[],
-            &[],
-            b"versions",
-            super::StableStageRows::CopyAndCapture("-- initial source dependency preimages\n"),
-            true,
-            4,
-        );
-        let lock = script.find("WITH (TABLOCKX, HOLDLOCK)").unwrap();
-        let delete = script.find("DELETE FROM ConfigSave").unwrap();
-        let snapshot = script.find("INTO #ibcmd_exact_source_stage").unwrap();
-        let commit = script.find("COMMIT;").unwrap();
-        let result = script
-            .find("FROM #ibcmd_exact_source_stage ORDER BY")
-            .unwrap();
-        let owner = script
-            .find("-- initial source dependency preimages")
-            .unwrap();
-        assert!(
-            lock < owner
-                && owner < delete
-                && delete < snapshot
-                && snapshot < commit
-                && commit < result
-        );
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -14965,7 +14227,6 @@ mod tests {
             "ibcmd-rs-object-module-no-fetch-{}",
             uuid::Uuid::new_v4().hyphenated()
         ));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
         let catalog_xml = root.join("Catalogs").join("Products.xml");
         let body_path = root
             .join("Catalogs")
@@ -14998,34 +14259,8 @@ mod tests {
             module_blob_text_sha256(&rows[0].blob).unwrap(),
             hex_sha256(text)
         );
-    }
 
-    #[test]
-    fn packs_recalculation_record_set_module_under_its_own_uuid() {
-        let root =
-            std::env::temp_dir().join(format!("ibcmd-recalculation-{}", uuid::Uuid::new_v4()));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
-        let owner = root.join("CalculationRegisters/Payroll/Recalculations/BaseData");
-        let body = owner.join("Ext/RecordSetModule.bsl");
-        fs::create_dir_all(body.parent().unwrap()).unwrap();
-        let text = b"Function Marker() Export\nReturn 1;\nEndFunction";
-        fs::write(&body, text).unwrap();
-        let uuid = "22222222-2222-4222-8222-222222222222";
-        let rows = super::prepare_object_module_body_rows(
-            &test_sql(),
-            "missing-database",
-            &owner.with_extension("xml"),
-            &test_simple_metadata_properties("Recalculation", uuid, "BaseData"),
-            &test_compile_axes(),
-        )
-        .unwrap();
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].body_id, format!("{uuid}.0"));
-        assert_eq!(rows[0].path, body);
-        assert_eq!(
-            module_blob_text_sha256(&rows[0].blob).unwrap(),
-            hex_sha256(text)
-        );
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -15034,7 +14269,6 @@ mod tests {
             "ibcmd-rs-configuration-module-no-fetch-{}",
             uuid::Uuid::new_v4().hyphenated()
         ));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
         let configuration_xml = root.join("Configuration.xml");
         let body_path = root.join("Ext").join("ManagedApplicationModule.bsl");
         fs::create_dir_all(body_path.parent().unwrap()).unwrap();
@@ -15063,6 +14297,8 @@ mod tests {
             module_blob_text_sha256(&rows[0].blob).unwrap(),
             hex_sha256(text)
         );
+
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -15071,7 +14307,6 @@ mod tests {
             "ibcmd-rs-common-module-bin-readiness-{}",
             uuid::Uuid::new_v4().hyphenated()
         ));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
         let module_xml = root.join("CommonModules").join("BinaryModule.xml");
         let module_ext = root.join("CommonModules").join("BinaryModule").join("Ext");
         fs::create_dir_all(&module_ext).unwrap();
@@ -15114,6 +14349,8 @@ mod tests {
         assert_eq!(row.source_path, "CommonModules/BinaryModule/Ext/Module.bin");
         assert!(!row.current_staging_fetches_base_blob);
         assert!(row.reason.contains(".bin V8 container"));
+
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -15122,7 +14359,6 @@ mod tests {
             "ibcmd-rs-object-module-bin-no-fetch-{}",
             uuid::Uuid::new_v4().hyphenated()
         ));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
         let processor_xml = root.join("DataProcessors").join("BinaryProcessor.xml");
         let body_path = root
             .join("DataProcessors")
@@ -15155,6 +14391,8 @@ mod tests {
             raw_deflated_plain_sha256(&rows[0].blob).unwrap(),
             hex_sha256(&container)
         );
+
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -15163,7 +14401,6 @@ mod tests {
             "ibcmd-rs-web-service-module-no-fetch-{}",
             uuid::Uuid::new_v4().hyphenated()
         ));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
         let service_xml = root.join("WebServices").join("Orders.xml");
         let body_path = root
             .join("WebServices")
@@ -15196,6 +14433,8 @@ mod tests {
             module_blob_text_sha256(&rows[0].blob).unwrap(),
             hex_sha256(text)
         );
+
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -15204,7 +14443,6 @@ mod tests {
             "ibcmd-rs-filter-criterion-module-no-fetch-{}",
             uuid::Uuid::new_v4().hyphenated()
         ));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
         let filter_xml = root.join("FilterCriteria").join("Important.xml");
         let body_path = root
             .join("FilterCriteria")
@@ -15237,6 +14475,8 @@ mod tests {
             module_blob_text_sha256(&rows[0].blob).unwrap(),
             hex_sha256(text)
         );
+
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -15245,7 +14485,6 @@ mod tests {
             "ibcmd-rs-nested-command-module-no-fetch-{}",
             uuid::Uuid::new_v4().hyphenated()
         ));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
         let xml_path = root.join("DataProcessors").join("Loader.xml");
         let body_path = root
             .join("DataProcessors")
@@ -15292,6 +14531,8 @@ mod tests {
             module_blob_text_sha256(&rows[0].blob).unwrap(),
             hex_sha256(text)
         );
+
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -15300,7 +14541,6 @@ mod tests {
             "ibcmd-rs-raw-bootstrap-readiness-{}",
             uuid::Uuid::new_v4().hyphenated()
         ));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
         let package_xml = root.join("XDTOPackages").join("Exchange.xml");
         let package_ext = root.join("XDTOPackages").join("Exchange").join("Ext");
         fs::create_dir_all(&package_ext).unwrap();
@@ -15341,6 +14581,8 @@ mod tests {
         assert_eq!(row.source_path, "XDTOPackages/Exchange/Ext/Package.bin");
         assert!(!row.current_staging_fetches_base_blob);
         assert!(row.reason.contains("without reading the active Config row"));
+
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -15349,7 +14591,6 @@ mod tests {
             "ibcmd-rs-ws-reference-readiness-{}",
             uuid::Uuid::new_v4().hyphenated()
         ));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
         let reference_xml = root.join("WSReferences").join("UpdateFiles.xml");
         let reference_ext = root.join("WSReferences").join("UpdateFiles").join("Ext");
         fs::create_dir_all(&reference_ext).unwrap();
@@ -15393,6 +14634,8 @@ mod tests {
         );
         assert!(!row.current_staging_fetches_base_blob);
         assert!(row.reason.contains("without reading the active Config row"));
+
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -15401,7 +14644,6 @@ mod tests {
             "ibcmd-rs-raw-template-readiness-{}",
             uuid::Uuid::new_v4().hyphenated()
         ));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
         let template_xml = root.join("CommonTemplates").join("SharedText.xml");
         let template_ext = root.join("CommonTemplates").join("SharedText").join("Ext");
         fs::create_dir_all(&template_ext).unwrap();
@@ -15443,6 +14685,8 @@ mod tests {
         );
         assert!(!row.current_staging_fetches_base_blob);
         assert!(row.reason.contains("without reading the active Config row"));
+
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -15451,7 +14695,6 @@ mod tests {
             "ibcmd-rs-spreadsheet-template-readiness-{}",
             uuid::Uuid::new_v4().hyphenated()
         ));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
         let template_xml = root.join("CommonTemplates").join("Table.xml");
         let template_ext = root.join("CommonTemplates").join("Table").join("Ext");
         fs::create_dir_all(&template_ext).unwrap();
@@ -15494,6 +14737,8 @@ mod tests {
         assert_eq!(row.source_path, "CommonTemplates/Table/Ext/Template.xml");
         assert!(!row.current_staging_fetches_base_blob);
         assert!(row.reason.contains("without reading the active Config row"));
+
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -15502,7 +14747,6 @@ mod tests {
             "ibcmd-rs-html-template-readiness-{}",
             uuid::Uuid::new_v4().hyphenated()
         ));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
         let template_xml = root.join("CommonTemplates").join("Web.xml");
         let template_ext = root.join("CommonTemplates").join("Web").join("Ext");
         fs::create_dir_all(&template_ext).unwrap();
@@ -15545,6 +14789,8 @@ mod tests {
         assert_eq!(row.source_path, "CommonTemplates/Web/Ext/Template.xml");
         assert!(!row.current_staging_fetches_base_blob);
         assert!(row.reason.contains("without reading an active base blob"));
+
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -15553,7 +14799,6 @@ mod tests {
             "ibcmd-rs-style-body-readiness-{}",
             uuid::Uuid::new_v4().hyphenated()
         ));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
         let style_xml = root.join("Styles").join("Main.xml");
         let style_ext = root.join("Styles").join("Main").join("Ext");
         fs::create_dir_all(&style_ext).unwrap();
@@ -15586,6 +14831,8 @@ mod tests {
         assert_eq!(row.source_path, "Styles/Main/Ext/Style.xml");
         assert!(!row.current_staging_fetches_base_blob);
         assert!(row.reason.contains("without reading the active Config row"));
+
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -15594,7 +14841,6 @@ mod tests {
             "ibcmd-rs-binary-template-readiness-{}",
             uuid::Uuid::new_v4().hyphenated()
         ));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
         let template_xml = root.join("CommonTemplates").join("Archive.xml");
         let template_ext = root.join("CommonTemplates").join("Archive").join("Ext");
         fs::create_dir_all(&template_ext).unwrap();
@@ -15633,6 +14879,8 @@ mod tests {
         assert_eq!(row.source_path, "CommonTemplates/Archive/Ext/Template.bin");
         assert!(!row.current_staging_fetches_base_blob);
         assert!(row.reason.contains("without reading the active Config row"));
+
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -15641,7 +14889,6 @@ mod tests {
             "ibcmd-rs-common-picture-readiness-{}",
             uuid::Uuid::new_v4().hyphenated()
         ));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
         let picture_xml = root.join("CommonPictures").join("Logo.xml");
         let picture_ext = root.join("CommonPictures").join("Logo").join("Ext");
         let picture_body = picture_ext.join("Picture.xml");
@@ -15680,6 +14927,8 @@ mod tests {
         assert_eq!(row.source_path, "CommonPictures/Logo/Ext/Picture.xml");
         assert!(!row.current_staging_fetches_base_blob);
         assert!(row.reason.contains("without reading the active Config row"));
+
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -15688,7 +14937,6 @@ mod tests {
             "ibcmd-rs-additional-indexes-readiness-{}",
             uuid::Uuid::new_v4().hyphenated()
         ));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
         let document_xml = root.join("Documents").join("Order.xml");
         let document_ext = root.join("Documents").join("Order").join("Ext");
         fs::create_dir_all(&document_ext).unwrap();
@@ -15728,6 +14976,8 @@ mod tests {
         assert_eq!(row.source_path, "Documents/Order/Ext/AdditionalIndexes.xml");
         assert!(!row.current_staging_fetches_base_blob);
         assert!(row.reason.contains("without reading the active Config row"));
+
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -15736,7 +14986,6 @@ mod tests {
             "ibcmd-rs-additional-indexes-unmapped-readiness-{}",
             uuid::Uuid::new_v4().hyphenated()
         ));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
         let register_xml = root.join("InformationRegisters").join("Prices.xml");
         let register_ext = root.join("InformationRegisters").join("Prices").join("Ext");
         fs::create_dir_all(&register_ext).unwrap();
@@ -15781,6 +15030,8 @@ mod tests {
         assert!(row.reason.contains("InformationRegister"));
         assert!(row.reason.contains("confirmed Config.FileName suffix"));
         assert!(row.reason.contains("current staging skips"));
+
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -15789,7 +15040,6 @@ mod tests {
             "ibcmd-rs-command-interface-readiness-{}",
             uuid::Uuid::new_v4().hyphenated()
         ));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
         let subsystem_xml = root.join("Subsystems").join("Sales.xml");
         let command_interface_path = root
             .join("Subsystems")
@@ -15853,6 +15103,8 @@ mod tests {
             row.reason
                 .contains("Catalog.Products.StandardCommand.OpenList")
         );
+
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -15861,7 +15113,6 @@ mod tests {
             "ibcmd-rs-common-command-interface-readiness-{}",
             uuid::Uuid::new_v4().hyphenated()
         ));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
         let command_xml = root.join("CommonCommands").join("Offline.xml");
         let command_interface_path = root
             .join("CommonCommands")
@@ -15904,6 +15155,8 @@ mod tests {
         );
         assert!(!row.current_staging_fetches_base_blob);
         assert!(row.reason.contains("raw command references"));
+
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -15912,7 +15165,6 @@ mod tests {
             "ibcmd-rs-scheduled-job-readiness-{}",
             uuid::Uuid::new_v4().hyphenated()
         ));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
         let job_xml = root.join("ScheduledJobs").join("LoadRates.xml");
         let job_ext = root.join("ScheduledJobs").join("LoadRates").join("Ext");
         fs::create_dir_all(&job_ext).unwrap();
@@ -15945,6 +15197,8 @@ mod tests {
         assert_eq!(row.source_path, "ScheduledJobs/LoadRates/Ext/Schedule.xml");
         assert!(!row.current_staging_fetches_base_blob);
         assert!(row.reason.contains("without reading the active Config row"));
+
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -15953,7 +15207,6 @@ mod tests {
             "ibcmd-rs-raw-body-no-fetch-{}",
             uuid::Uuid::new_v4().hyphenated()
         ));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
         let body_path = root
             .join("XDTOPackages")
             .join("Exchange")
@@ -15985,6 +15238,8 @@ mod tests {
             raw_deflated_plain_sha256(&rows[0].blob).unwrap(),
             hex_sha256(body)
         );
+
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -15993,7 +15248,6 @@ mod tests {
             "ibcmd-rs-xdto-package-no-fetch-{}",
             uuid::Uuid::new_v4().hyphenated()
         ));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
         let xml_path = root.join("XDTOPackages").join("Exchange.xml");
         let body_path = root
             .join("XDTOPackages")
@@ -16034,6 +15288,8 @@ mod tests {
             raw_deflated_plain_sha256(&rows[0].blob).unwrap(),
             hex_sha256(body)
         );
+
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -16042,7 +15298,6 @@ mod tests {
             "ibcmd-rs-ws-reference-no-fetch-{}",
             uuid::Uuid::new_v4().hyphenated()
         ));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
         let body_path = root
             .join("WSReferences")
             .join("UpdateFiles")
@@ -16074,6 +15329,8 @@ mod tests {
             raw_deflated_plain_sha256(&rows[0].blob).unwrap(),
             hex_sha256(body)
         );
+
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -16082,7 +15339,6 @@ mod tests {
             "ibcmd-rs-additional-indexes-no-fetch-{}",
             uuid::Uuid::new_v4().hyphenated()
         ));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
         let document_xml = root.join("Documents").join("Order.xml");
         let body_path = root
             .join("Documents")
@@ -16117,6 +15373,8 @@ mod tests {
             hex_sha256("\u{feff}{1,\r\n{0}\r\n}".as_bytes())
         );
         let _ = body;
+
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -16125,7 +15383,6 @@ mod tests {
             "ibcmd-rs-additional-indexes-unmapped-no-fetch-{}",
             uuid::Uuid::new_v4().hyphenated()
         ));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
         let register_xml = root.join("InformationRegisters").join("Prices.xml");
         let body_path = root
             .join("InformationRegisters")
@@ -16151,6 +15408,8 @@ mod tests {
         .unwrap_err();
 
         assert!(error.to_string().contains("unsupported AdditionalIndexes"));
+
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -16159,7 +15418,6 @@ mod tests {
             "ibcmd-rs-binary-template-no-fetch-{}",
             uuid::Uuid::new_v4().hyphenated()
         ));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
         let template_xml = root.join("CommonTemplates").join("Archive.xml");
         let body_path = root
             .join("CommonTemplates")
@@ -16201,168 +15459,8 @@ mod tests {
             .exact_bytes(),
             Some(b"PK\x03\x04".as_slice())
         );
-    }
 
-    #[test]
-    fn dcs_picture_import_refuses_a_standard_picture_shadowed_by_configuration() {
-        let root = std::env::temp_dir().join(format!(
-            "ibcmd-rs-dcs-picture-kind-{}",
-            uuid::Uuid::new_v4()
-        ));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
-        fs::create_dir_all(root.join("CommonPictures")).unwrap();
-        fs::write(root.join("CommonPictures/Information.xml"), br#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.21"><CommonPicture uuid="11111111-2222-4333-8444-555555555555"><Properties><Name>Information</Name></Properties></CommonPicture></MetaDataObject>"#).unwrap();
-        let source = decode_base64_fixture(include_str!(concat!(
-            "../tests/fixtures/native-evidence/8.3.27.2214/",
-            "dcs-output-parameters/native-template.xml.b64"
-        )));
-        let stored = String::from_utf8(source).unwrap().replace(
-            "<dcscor:value xsi:type=\"xs:string\">Probe Title</dcscor:value>",
-            "<dcscor:value xsi:type=\"v8ui:Picture\" ref=\"v8ui:Information\"/>",
-        );
-        let source = stored.replace(
-            "<dcscor:value xsi:type=\"v8ui:Picture\" ref=\"v8ui:Information\"/>",
-            "<dcscor:value xmlns:d6p1=\"http://v8.1c.ru/8.3/xcf/readable\" xsi:type=\"d6p1:Picture\">\r\n\t\t\t\t\t\t<d6p1:Ref>StdPicture.Information</d6p1:Ref>\r\n\t\t\t\t\t\t<d6p1:LoadTransparent>true</d6p1:LoadTransparent>\r\n\t\t\t\t\t</dcscor:value>",
-        );
-        let context = MetadataSourceContext::new(root.clone());
-        assert!(super::compile_dcs_template_body(stored.as_bytes(), Some(&context)).is_ok());
-        assert!(
-            super::compile_dcs_template_body(source.as_bytes(), Some(&context)).is_err(),
-            "the single StdPicture must not become the external CommonPicture of the same name"
-        );
-        let common = source.replace("StdPicture.Information", "CommonPicture.Information");
-        assert!(super::compile_dcs_template_body(common.as_bytes(), Some(&context)).is_ok());
-        assert!(super::compile_dcs_template_body(source.as_bytes(), None).is_err());
-        fs::remove_file(root.join("CommonPictures/Information.xml")).unwrap();
-        let context = MetadataSourceContext::new(root.clone());
-        assert!(super::compile_dcs_template_body(source.as_bytes(), Some(&context)).is_ok());
-        assert!(super::compile_dcs_template_body(common.as_bytes(), Some(&context)).is_err());
-    }
-
-    #[test]
-    fn review_distinct_dcs_pngs_compile_export_and_compile_without_a_sidecar() {
-        let native = String::from_utf8(decode_base64_fixture(include_str!(concat!(
-            "../tests/fixtures/native-evidence/8.3.27.2214/",
-            "dcs-output-parameters/native-template.xml.b64"
-        ))))
-        .unwrap();
-        let marker = "<dcscor:value xsi:type=\"xs:string\">Probe Title</dcscor:value>";
-        let at = native.find(marker).unwrap();
-        let start = native[..at].rfind("<dcscor:item ").unwrap();
-        let end = at + native[at..].find("</dcscor:item>").unwrap() + "</dcscor:item>".len();
-        let item = &native[start..end];
-        let png = ibcmd_1c_text::decode_base64_mime("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a5tUAAAAASUVORK5CYII=").unwrap();
-        let mut other = png.clone();
-        other.push(0);
-        let payloads = [
-            ibcmd_1c_text::encode_base64(&png),
-            ibcmd_1c_text::encode_base64(&other),
-        ];
-        let mut items = String::new();
-        for encoded in &payloads {
-            let value = ibcmd_schema::dcs_inline_picture_xml("dcscor:value", encoded);
-            items.push_str(&item.replace(marker, value.trim_end_matches(['\r', '\n'])));
-            items.push_str("\r\n\t\t\t\t");
-        }
-        let source = format!(
-            "{}{}{}",
-            &native[..start],
-            items.trim_end_matches(['\r', '\n', '\t']),
-            &native[end..]
-        );
-        let compiled = super::compile_dcs_template_body(source.as_bytes(), None).unwrap();
-        let body = crate::compiler::bodies::dcs::decode_compatible_dcs(
-            crate::compiler::bodies::dcs::DcsTemplateKind::Schema,
-            &compiled,
-        )
-        .unwrap();
-        let exported =
-            crate::mssql_dump::normalize_data_composition_schema_template_documents_with_profiles(
-                &body.documents(),
-                &BTreeMap::new(),
-                &BTreeMap::new(),
-                &ibcmd_core::artifact::ProfileId::parse("provider:mssql-legacy").unwrap(),
-                &ibcmd_core::artifact::ProfileId::parse("xml-2.21").unwrap(),
-            )
-            .unwrap();
-        let xml = String::from_utf8(exported).unwrap();
-        for payload in &payloads {
-            assert_eq!(xml.matches(payload).count(), 1);
-        }
-        assert_eq!(
-            ibcmd_compiler::compiler::bodies::dcs_2_21::extract_absolute_png_values(&xml).unwrap(),
-            None
-        );
-        assert_eq!(
-            super::compile_dcs_template_body(xml.as_bytes(), None).unwrap(),
-            compiled
-        );
-    }
-
-    #[test]
-    fn review_dcs_audit_and_import_share_companion_validation() {
-        let root = crate::test_scratch::TestScratch::new("ibcmd-review-dcs-companion");
-        let owner_path = root.join("CommonTemplates/Schema.xml");
-        let body_path = root.join("CommonTemplates/Schema/Ext/Template.xml");
-        let png_path = body_path
-            .with_extension("")
-            .join(ibcmd_schema::DCS_PICTURE_PNG_FILE);
-        fs::create_dir_all(png_path.parent().unwrap()).unwrap();
-        let owner = br#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.21"><CommonTemplate uuid="dddddddd-dddd-4ddd-dddd-dddddddddddd"><Properties><Name>Schema</Name><TemplateType>DataCompositionSchema</TemplateType></Properties></CommonTemplate></MetaDataObject>"#;
-        fs::write(&owner_path, owner).unwrap();
-        let native = String::from_utf8(decode_base64_fixture(include_str!(concat!(
-            "../tests/fixtures/native-evidence/8.3.27.2214/",
-            "dcs-output-parameters/native-template.xml.b64"
-        ))))
-        .unwrap();
-        let value = ibcmd_schema::dcs_absolute_picture_xml(
-            "dcscor:value",
-            "d6p1",
-            "http://v8.1c.ru/8.3/xcf/readable",
-        );
-        let value = value
-            .trim_end_matches(['\r', '\n'])
-            .replace("\r\n", "\r\n\t\t\t\t\t");
-        let xml = native.replace(
-            "<dcscor:value xsi:type=\"xs:string\">Probe Title</dcscor:value>",
-            &value,
-        );
-        fs::write(&body_path, &xml).unwrap();
-        let properties = test_simple_metadata_properties(
-            "CommonTemplate",
-            "dddddddd-dddd-4ddd-dddd-dddddddddddd",
-            "Schema",
-        );
-        let png = ibcmd_1c_text::decode_base64_mime("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a5tUAAAAASUVORK5CYII=").unwrap();
-        for companion in [None, Some(b"invalid PNG".as_slice()), Some(png.as_slice())] {
-            if let Some(bytes) = companion {
-                fs::write(&png_path, bytes).unwrap();
-            } else if png_path.exists() {
-                fs::remove_file(&png_path).unwrap();
-            }
-            let context = MetadataSourceContext::new(root.to_path_buf());
-            let production =
-                super::compile_dcs_template_file(&body_path, xml.as_bytes(), Some(&context));
-            assert_eq!(
-                production.is_ok(),
-                companion == Some(png.as_slice()),
-                "{production:?}"
-            );
-            let rows = super::template_bootstrap_rows(
-                &root,
-                &context,
-                &owner_path,
-                owner,
-                &properties,
-                "CommonTemplate.Schema",
-            )
-            .unwrap();
-            assert_eq!(
-                rows.iter().all(|r| r.generation != "requires_base_blob"),
-                production.is_ok(),
-                "{rows:?}"
-            );
-        }
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -16371,7 +15469,6 @@ mod tests {
             "ibcmd-rs-dcs-template-no-fetch-{}",
             uuid::Uuid::new_v4().hyphenated()
         ));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
         let template_xml = root.join("CommonTemplates").join("Schema.xml");
         let body_path = root
             .join("CommonTemplates")
@@ -16429,6 +15526,8 @@ mod tests {
                 .unwrap()
                 .contains("<name>Source1</name>")
         );
+
+        let _ = fs::remove_dir_all(root);
     }
 
     fn decode_base64_fixture(encoded: &str) -> Vec<u8> {
@@ -16475,7 +15574,6 @@ mod tests {
             "ibcmd-rs-dcs-style-item-bootstrap-{}",
             uuid::Uuid::new_v4().hyphenated()
         ));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
         let template_xml = root.join("CommonTemplates").join("AreaProbe.xml");
         let body_path = root
             .join("CommonTemplates")
@@ -16575,6 +15673,8 @@ mod tests {
                 .all(|row| !row.reason.contains("DCS bootstrap is blocked")),
             "resolver built from StyleItems/CorpusAccent.xml must unblock the DCS bootstrap row: {rows_with_style_item:?}"
         );
+
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -16583,11 +15683,10 @@ mod tests {
             "ibcmd-rs-style-reference-scan-{}",
             uuid::Uuid::new_v4().hyphenated()
         ));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
 
         // No StyleItems directory at all: empty map, not an error.
         assert_eq!(
-            crate::module_blob::style_reference_types_from_source_root(&root),
+            super::style_reference_types_from_source_root(&root),
             BTreeMap::new()
         );
 
@@ -16625,7 +15724,7 @@ mod tests {
         .unwrap();
         fs::write(root.join("StyleItems").join("readme.txt"), b"ignored").unwrap();
 
-        let map = crate::module_blob::style_reference_types_from_source_root(&root);
+        let map = super::style_reference_types_from_source_root(&root);
         assert_eq!(map.len(), 2);
         assert_eq!(
             map.get("4a9d8536-ff59-4a90-a1cf-646d241dc53c")
@@ -16637,6 +15736,8 @@ mod tests {
                 .map(String::as_str),
             Some("Secondary")
         );
+
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -16645,7 +15746,6 @@ mod tests {
             "ibcmd-rs-unknown-template-kind-{}",
             uuid::Uuid::new_v4().hyphenated()
         ));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
         let template_xml = root.join("CommonTemplates").join("Future.xml");
         fs::create_dir_all(template_xml.parent().unwrap()).unwrap();
         let owner = br#"<?xml version="1.0" encoding="UTF-8"?>
@@ -16687,6 +15787,8 @@ mod tests {
         assert_eq!(row.generation, "requires_base_blob");
         assert!(!row.current_staging_fetches_base_blob);
         assert!(row.reason.contains("FutureTemplate"));
+
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -16695,7 +15797,6 @@ mod tests {
             "ibcmd-rs-spreadsheet-template-no-fetch-{}",
             uuid::Uuid::new_v4().hyphenated()
         ));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
         let template_xml = root.join("CommonTemplates").join("Table.xml");
         let body_path = root
             .join("CommonTemplates")
@@ -16731,6 +15832,8 @@ mod tests {
         .unwrap();
         assert_eq!(rows[0].blob, expected.blob);
         assert_eq!(rows[0].blob_sha256, hex_sha256(&rows[0].blob));
+
+        let _ = fs::remove_dir_all(root);
     }
 
     #[cfg(feature = "mssql-live-tests")]
@@ -16809,7 +15912,6 @@ mod tests {
             "ibcmd-rs-html-template-no-fetch-{}",
             uuid::Uuid::new_v4().hyphenated()
         ));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
         let template_xml = root.join("CommonTemplates").join("Web.xml");
         let body_path = root
             .join("CommonTemplates")
@@ -16850,6 +15952,8 @@ mod tests {
         .unwrap();
         assert_eq!(rows[0].blob, expected.blob);
         assert_eq!(rows[0].blob_sha256, hex_sha256(&rows[0].blob));
+
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -16858,7 +15962,6 @@ mod tests {
             "ibcmd-rs-style-body-no-fetch-{}",
             uuid::Uuid::new_v4().hyphenated()
         ));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
         let style_xml = root.join("Styles").join("Main.xml");
         let body_path = root
             .join("Styles")
@@ -16891,6 +15994,8 @@ mod tests {
             pack_style_body_blob_from_xml(sample_style_body_xml(), Some(&source)).unwrap();
         assert_eq!(rows[0].blob, expected.blob);
         assert_eq!(rows[0].blob_sha256, hex_sha256(&rows[0].blob));
+
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -16899,7 +16004,6 @@ mod tests {
             "ibcmd-rs-common-picture-no-fetch-{}",
             uuid::Uuid::new_v4().hyphenated()
         ));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
         let picture_xml = root.join("CommonPictures").join("Logo.xml");
         let picture_body = root
             .join("CommonPictures")
@@ -16932,6 +16036,8 @@ mod tests {
             raw_deflated_first_base64_payload_sha256(&rows[0].blob).unwrap(),
             hex_sha256(b"PNG")
         );
+
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -16940,7 +16046,6 @@ mod tests {
             "ibcmd-rs-exchange-plan-content-no-fetch-{}",
             uuid::Uuid::new_v4().hyphenated()
         ));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
         let exchange_xml = root.join("ExchangePlans").join("Sync.xml");
         let content_path = root
             .join("ExchangePlans")
@@ -17002,6 +16107,8 @@ mod tests {
                     .as_bytes()
             )
         );
+
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -17010,7 +16117,6 @@ mod tests {
             "ibcmd-rs-scheduled-job-no-fetch-{}",
             uuid::Uuid::new_v4().hyphenated()
         ));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
         let job_xml = root.join("ScheduledJobs").join("LoadRates.xml");
         let body_path = root
             .join("ScheduledJobs")
@@ -17044,6 +16150,8 @@ mod tests {
                     .as_bytes(),
             )
         );
+
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -17052,7 +16160,6 @@ mod tests {
             "ibcmd-rs-configuration-picture-readiness-{}",
             uuid::Uuid::new_v4().hyphenated()
         ));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
         let configuration_xml = root.join("Configuration.xml");
         let splash_xml = root.join("Ext").join("Splash.xml");
         let splash_file = root.join("Ext").join("Splash").join("splash.png");
@@ -17089,6 +16196,8 @@ mod tests {
         assert_eq!(row.source_path, "Ext/Splash.xml");
         assert!(!row.current_staging_fetches_base_blob);
         assert!(row.reason.contains("without reading the active Config row"));
+
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -17097,7 +16206,6 @@ mod tests {
             "ibcmd-rs-configuration-picture-no-fetch-{}",
             uuid::Uuid::new_v4().hyphenated()
         ));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
         let body_path = root.join("Ext").join("Splash.xml");
         let picture_file = body_path.with_extension("").join("splash.png");
         fs::create_dir_all(picture_file.parent().unwrap()).unwrap();
@@ -17125,6 +16233,8 @@ mod tests {
             raw_deflated_first_base64_payload_sha256(&rows[0].blob).unwrap(),
             hex_sha256(b"SPLASH")
         );
+
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -17133,7 +16243,6 @@ mod tests {
             "ibcmd-rs-main-section-picture-readiness-{}",
             uuid::Uuid::new_v4().hyphenated()
         ));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
         let configuration_xml = root.join("Configuration.xml");
         let body_path = root.join("Ext").join("MainSectionPicture.xml");
         let picture_file = body_path.with_extension("").join("main.png");
@@ -17170,6 +16279,8 @@ mod tests {
         assert_eq!(row.source_path, "Ext/MainSectionPicture.xml");
         assert!(!row.current_staging_fetches_base_blob);
         assert!(row.reason.contains("without reading the active Config row"));
+
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -17178,7 +16289,6 @@ mod tests {
             "ibcmd-extension-logo-no-base-{}",
             uuid::Uuid::new_v4()
         ));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
         let body_path = root.join("Ext/Logo.xml");
         let picture_file = body_path.with_extension("").join("Picture.zip");
         fs::create_dir_all(picture_file.parent().unwrap()).unwrap();
@@ -17206,6 +16316,7 @@ mod tests {
             raw_deflated_first_base64_payload_sha256(&rows[0].blob).unwrap(),
             hex_sha256(b"ZIP-SOURCE-PAYLOAD")
         );
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -17214,7 +16325,6 @@ mod tests {
             "ibcmd-rs-main-section-picture-no-fetch-{}",
             uuid::Uuid::new_v4().hyphenated()
         ));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
         let body_path = root.join("Ext").join("MainSectionPicture.xml");
         let picture_file = body_path.with_extension("").join("main.png");
         fs::create_dir_all(picture_file.parent().unwrap()).unwrap();
@@ -17243,6 +16353,8 @@ mod tests {
             raw_deflated_first_base64_payload_sha256(&rows[0].blob).unwrap(),
             hex_sha256(b"MAIN-SECTION")
         );
+
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -17251,7 +16363,6 @@ mod tests {
             "ibcmd-rs-configuration-binary-readiness-{}",
             uuid::Uuid::new_v4().hyphenated()
         ));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
         let configuration_xml = root.join("Configuration.xml");
         let ext = root.join("Ext");
         fs::create_dir_all(&ext).unwrap();
@@ -17288,6 +16399,8 @@ mod tests {
         assert!(!row.current_staging_fetches_base_blob);
         assert!(row.reason.contains("inflated raw-deflated source bytes"));
         assert!(row.reason.contains("without reading the active Config row"));
+
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -17296,7 +16409,6 @@ mod tests {
             "ibcmd-rs-parent-configurations-no-fetch-{}",
             uuid::Uuid::new_v4().hyphenated()
         ));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
         let configuration_xml = root.join("Configuration.xml");
         let body_path = root.join("Ext").join("ParentConfigurations.bin");
         fs::create_dir_all(body_path.parent().unwrap()).unwrap();
@@ -17326,6 +16438,8 @@ mod tests {
             raw_deflated_plain_sha256(&rows[0].blob).unwrap(),
             hex_sha256(body)
         );
+
+        let _ = fs::remove_dir_all(root);
     }
 
     const HOME_PAGE_WORK_AREA_XML: &[u8] = b"\xef\xbb\xbf<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<HomePageWorkArea xmlns=\"http://v8.1c.ru/8.3/xcf/extrnprops\" xmlns:xr=\"http://v8.1c.ru/8.3/xcf/readable\" xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" version=\"2.20\">\r\n\t<WorkingAreaTemplate>TwoColumnsVariableWidth</WorkingAreaTemplate>\r\n\t<LeftColumn>\r\n\t\t<Item>\r\n\t\t\t<Form>0c03f54c-e251-4dc9-85cb-f1c23b377597</Form>\r\n\t\t\t<Height>10</Height>\r\n\t\t\t<Visibility>\r\n\t\t\t\t<xr:Common>true</xr:Common>\r\n\t\t\t</Visibility>\r\n\t\t</Item>\r\n\t</LeftColumn>\r\n\t<RightColumn>\r\n\t</RightColumn>\r\n</HomePageWorkArea>";
@@ -17336,7 +16450,6 @@ mod tests {
             "ibcmd-rs-home-page-work-area-readiness-{}",
             uuid::Uuid::new_v4().hyphenated()
         ));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
         let configuration_xml = root.join("Configuration.xml");
         let ext = root.join("Ext");
         fs::create_dir_all(&ext).unwrap();
@@ -17373,6 +16486,8 @@ mod tests {
         assert!(!row.current_staging_fetches_base_blob);
         assert!(row.reason.contains("HomePageWorkArea.xml"));
         assert!(row.reason.contains("without reading the active Config row"));
+
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -17381,7 +16496,6 @@ mod tests {
             "ibcmd-rs-home-page-work-area-no-fetch-{}",
             uuid::Uuid::new_v4().hyphenated()
         ));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
         let body_path = root.join("Ext").join("HomePageWorkArea.xml");
         fs::create_dir_all(body_path.parent().unwrap()).unwrap();
         fs::write(&body_path, HOME_PAGE_WORK_AREA_XML).unwrap();
@@ -17411,6 +16525,8 @@ mod tests {
                 b"\xef\xbb\xbf{1,2,1,\r\n{0,\r\n{0,0c03f54c-e251-4dc9-85cb-f1c23b377597},10,\r\n{0,\r\n{0,\r\n{\"B\",1},0}\r\n}\r\n},0,2}"
             )
         );
+
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -17419,7 +16535,6 @@ mod tests {
             "ibcmd-rs-command-interface-readiness-{}",
             uuid::Uuid::new_v4().hyphenated()
         ));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
         let subsystem_xml = root.join("Subsystems").join("Admin.xml");
         let subsystem_ext = root.join("Subsystems").join("Admin").join("Ext");
         fs::create_dir_all(&subsystem_ext).unwrap();
@@ -17459,6 +16574,8 @@ mod tests {
         assert_eq!(row.source_path, "Subsystems/Admin/Ext/CommandInterface.xml");
         assert!(!row.current_staging_fetches_base_blob);
         assert!(row.reason.contains("raw command references"));
+
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -17467,7 +16584,6 @@ mod tests {
             "ibcmd-rs-command-interface-no-fetch-{}",
             uuid::Uuid::new_v4().hyphenated()
         ));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
         let subsystem_xml = root.join("Subsystems").join("Admin.xml");
         let body_path = root
             .join("Subsystems")
@@ -17502,6 +16618,8 @@ mod tests {
                 b"\xef\xbb\xbf{7,1,1,\r\n{100,aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa},\r\n{0,\r\n{0,\r\n{\"B\",1},0}\r\n},0,0,0,0,0}"
             )
         );
+
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -17510,7 +16628,6 @@ mod tests {
             "ibcmd-rs-common-command-interface-no-fetch-{}",
             uuid::Uuid::new_v4().hyphenated()
         ));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
         let common_command_xml = root.join("CommonCommands").join("Offline.xml");
         let body_path = root
             .join("CommonCommands")
@@ -17545,6 +16662,8 @@ mod tests {
                 b"\xef\xbb\xbf{7,1,1,\r\n{100,aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa},\r\n{0,\r\n{0,\r\n{\"B\",1},0}\r\n},0,0,0,0,0}"
             )
         );
+
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -17553,7 +16672,6 @@ mod tests {
             "ibcmd-rs-configuration-command-interface-readiness-{}",
             uuid::Uuid::new_v4().hyphenated()
         ));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
         let configuration_xml = root.join("Configuration.xml");
         let ext = root.join("Ext");
         fs::create_dir_all(&ext).unwrap();
@@ -17593,6 +16711,8 @@ mod tests {
         assert_eq!(row.source_path, "Ext/CommandInterface.xml");
         assert!(!row.current_staging_fetches_base_blob);
         assert!(row.reason.contains("raw command references"));
+
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -17601,7 +16721,6 @@ mod tests {
             "ibcmd-rs-configuration-command-interface-no-fetch-{}",
             uuid::Uuid::new_v4().hyphenated()
         ));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
         let body_path = root.join("Ext").join("CommandInterface.xml");
         fs::create_dir_all(body_path.parent().unwrap()).unwrap();
         fs::write(&body_path, sample_raw_command_interface_xml()).unwrap();
@@ -17631,6 +16750,8 @@ mod tests {
                 b"\xef\xbb\xbf{7,1,1,\r\n{100,aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa},\r\n{0,\r\n{0,\r\n{\"B\",1},0}\r\n},0,0,0,0,0}"
             )
         );
+
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -17639,7 +16760,6 @@ mod tests {
             "ibcmd-rs-configuration-main-section-command-interface-readiness-{}",
             uuid::Uuid::new_v4().hyphenated()
         ));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
         let configuration_xml = root.join("Configuration.xml");
         let ext = root.join("Ext");
         fs::create_dir_all(&ext).unwrap();
@@ -17681,6 +16801,8 @@ mod tests {
         );
         assert!(!row.current_staging_fetches_base_blob);
         assert!(row.reason.contains("raw command references"));
+
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -17689,7 +16811,6 @@ mod tests {
             "ibcmd-rs-configuration-main-section-command-interface-no-fetch-{}",
             uuid::Uuid::new_v4().hyphenated()
         ));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
         let body_path = root.join("Ext").join("MainSectionCommandInterface.xml");
         fs::create_dir_all(body_path.parent().unwrap()).unwrap();
         fs::write(&body_path, sample_raw_command_interface_xml()).unwrap();
@@ -17719,6 +16840,8 @@ mod tests {
                 b"\xef\xbb\xbf{7,1,1,\r\n{100,aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa},\r\n{0,\r\n{0,\r\n{\"B\",1},0}\r\n},0,0,0,0,0}"
             )
         );
+
+        let _ = fs::remove_dir_all(root);
     }
 
     const CLIENT_APPLICATION_INTERFACE_XML: &[u8] = b"\xef\xbb\xbf<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<ClientApplicationInterface xmlns=\"http://v8.1c.ru/8.2/managed-application/core\" xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xsi:type=\"InterfaceLayouter\">\r\n\t<panelDef id=\"b553047f-c9aa-4157-978d-448ecad24248\"/>\r\n\t<panelDef id=\"8e10648b-f52d-4ec2-b4dd-87de33778d95\"/>\r\n</ClientApplicationInterface>";
@@ -17729,7 +16852,6 @@ mod tests {
             "ibcmd-rs-configuration-client-interface-readiness-{}",
             uuid::Uuid::new_v4().hyphenated()
         ));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
         let configuration_xml = root.join("Configuration.xml");
         let ext = root.join("Ext");
         fs::create_dir_all(&ext).unwrap();
@@ -17768,6 +16890,8 @@ mod tests {
         assert_eq!(row.source_path, "Ext/ClientApplicationInterface.xml");
         assert!(!row.current_staging_fetches_base_blob);
         assert!(row.reason.contains("without reading the active Config row"));
+
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -17776,7 +16900,6 @@ mod tests {
             "ibcmd-rs-configuration-client-interface-no-fetch-{}",
             uuid::Uuid::new_v4().hyphenated()
         ));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
         let body_path = root.join("Ext").join("ClientApplicationInterface.xml");
         fs::create_dir_all(body_path.parent().unwrap()).unwrap();
         fs::write(&body_path, CLIENT_APPLICATION_INTERFACE_XML).unwrap();
@@ -17805,6 +16928,8 @@ mod tests {
                 b"\xef\xbb\xbf{1,\r\n{0,1,\r\n{0,0}\r\n},\r\n{0,2,\r\n{0,0}\r\n},\r\n{0,3,\r\n{0,0}\r\n},\r\n{0,4,\r\n{0,0}\r\n},2,\r\n{b553047f-c9aa-4157-978d-448ecad24248,0},1,\r\n{8e10648b-f52d-4ec2-b4dd-87de33778d95,1,\"\"},0}"
             )
         );
+
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -17813,7 +16938,6 @@ mod tests {
             "ibcmd-rs-mobile-client-signature-readiness-{}",
             uuid::Uuid::new_v4().hyphenated()
         ));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
         let configuration_xml = root.join("Configuration.xml");
         let ext = root.join("Ext");
         fs::create_dir_all(&ext).unwrap();
@@ -17852,6 +16976,8 @@ mod tests {
         assert_eq!(row.source_path, "Ext/MobileClientSignature.bin");
         assert!(!row.current_staging_fetches_base_blob);
         assert!(row.reason.contains("without reading the active Config row"));
+
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -17860,7 +16986,6 @@ mod tests {
             "ibcmd-rs-mobile-client-signature-no-fetch-{}",
             uuid::Uuid::new_v4().hyphenated()
         ));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
         let body_path = root.join("Ext").join("MobileClientSignature.bin");
         fs::create_dir_all(body_path.parent().unwrap()).unwrap();
         let body = b"{2,\"\",\"\",{0},0}";
@@ -17889,6 +17014,8 @@ mod tests {
             raw_deflated_plain_sha256(&rows[0].blob).unwrap(),
             hex_sha256(body)
         );
+
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -17897,7 +17024,6 @@ mod tests {
             "ibcmd-rs-standalone-content-readiness-{}",
             uuid::Uuid::new_v4().hyphenated()
         ));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
         let configuration_xml = root.join("Configuration.xml");
         let ext = root.join("Ext");
         fs::create_dir_all(&ext).unwrap();
@@ -17937,6 +17063,8 @@ mod tests {
         assert_eq!(row.source_path, "Ext/StandaloneConfigurationContent.bin");
         assert!(!row.current_staging_fetches_base_blob);
         assert!(row.reason.contains("without reading the active Config row"));
+
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -17945,7 +17073,6 @@ mod tests {
             "ibcmd-rs-standalone-content-no-fetch-{}",
             uuid::Uuid::new_v4().hyphenated()
         ));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
         let body_path = root.join("Ext").join("StandaloneConfigurationContent.bin");
         fs::create_dir_all(body_path.parent().unwrap()).unwrap();
         // What the exporter writes for a record with no sections beyond the
@@ -17976,6 +17103,8 @@ mod tests {
             raw_deflated_plain_sha256(&rows[0].blob).unwrap(),
             hex_sha256(b"\xef\xbb\xbf{2,0}")
         );
+
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -18035,7 +17164,6 @@ mod tests {
             "ibcmd-rs-nested-command-{}",
             uuid::Uuid::new_v4().hyphenated()
         ));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
         let xml_path = root.join("DataProcessors/Scanning.xml");
         let module_path =
             root.join("DataProcessors/Scanning/Commands/ScanSheet/Ext/CommandModule.bsl");
@@ -18078,6 +17206,8 @@ mod tests {
                 body_path: module_path,
             }]
         );
+
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
@@ -18313,7 +17443,7 @@ mod tests {
             &metadata,
             &[],
             &[0xDD, 0xEE],
-            super::StableStageRows::Copy,
+            true,
             true,
             5,
         );
@@ -18355,7 +17485,7 @@ mod tests {
             &metadata,
             &[],
             &[0xDD, 0xEE],
-            super::StableStageRows::Copy,
+            true,
             true,
             5,
         );
@@ -18585,7 +17715,7 @@ mod tests {
             has_module_body: true,
             xml: PathBuf::from("CommonModules/TestModule.xml"),
             text: PathBuf::from("CommonModules/TestModule/Ext/Module.bsl"),
-            properties: CommonModuleProperties {
+            properties: CommonModuleXmlProperties {
                 uuid: "bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb".to_string(),
                 name: "TestModule".to_string(),
                 synonyms: Vec::new(),
@@ -18628,7 +17758,7 @@ mod tests {
                 has_module_body: true,
                 xml: PathBuf::from("CommonModules/TestModule.xml"),
                 text: PathBuf::from("CommonModules/TestModule/Ext/Module.bsl"),
-                properties: CommonModuleProperties {
+                properties: CommonModuleXmlProperties {
                     uuid: "bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb".to_string(),
                     name: "TestModule".to_string(),
                     synonyms: Vec::new(),
@@ -18655,7 +17785,7 @@ mod tests {
                 has_module_body: true,
                 xml: PathBuf::from("CommonModules/Batch.xml"),
                 text: PathBuf::from("CommonModules/Batch/Ext/Module.bsl"),
-                properties: CommonModuleProperties {
+                properties: CommonModuleXmlProperties {
                     uuid: "cccccccc-cccc-4ccc-cccc-cccccccccccc".to_string(),
                     name: "Batch".to_string(),
                     synonyms: Vec::new(),
@@ -18772,52 +17902,6 @@ mod tests {
     }
 
     #[test]
-    fn review_bulk_stage_command_keeps_certificate_policy() {
-        for trust in [false, true] {
-            let sql = super::stage_sql_with_certificate_policy(
-                Some(Path::new("must-not-run")),
-                None,
-                "must-not-connect",
-                None,
-                None,
-                "MUST_NOT_READ",
-                trust,
-            )
-            .unwrap();
-            let command = super::bcp_in_stage_command(
-                &sql,
-                Path::new("must-not-run-bcp"),
-                "scratch",
-                Path::new("rows.bcp"),
-            );
-            let args = command
-                .get_args()
-                .map(|s| s.to_string_lossy().into_owned())
-                .collect::<Vec<_>>();
-            let mut expected = vec!["scratch", "in", "rows.bcp", "-S", "must-not-connect", "-n"];
-            if trust {
-                expected.push("-u");
-            }
-            expected.extend(["-a", "65535", "-b", "2000", "-h", "TABLOCK", "-T"]);
-            assert_eq!(args, expected);
-        }
-    }
-
-    #[test]
-    fn guarded_online_undo_leaves_idle_pool_connections_outside_the_target() {
-        let sql = super::guarded_online_undo_sql(
-            "tcp:127.0.0.1,14409",
-            Some("test-login"),
-            Some("test-password"),
-            false,
-        )
-        .unwrap();
-        assert_eq!(sql.target().database.as_deref(), Some("master"));
-        assert!(!sql.target().trust_server_certificate);
-        assert!(sql.client().is_some());
-    }
-
-    #[test]
     fn activation_certificate_policy_reaches_clients_and_both_sqlcmd_builders() {
         for trust in [false, true] {
             for executable in [None, Some(Path::new("must-not-run-sqlcmd.exe"))] {
@@ -18842,6 +17926,12 @@ mod tests {
                 }
             }
         }
+        // Other staging commands retain their explicit legacy trust policy.
+        assert!(
+            super::stage_sql(None, None, "must-not-connect", None, None, "MUST_NOT_READ")
+                .unwrap()
+                .trust_server_certificate()
+        );
     }
 
     #[test]

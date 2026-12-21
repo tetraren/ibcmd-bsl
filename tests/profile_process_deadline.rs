@@ -1,11 +1,10 @@
 //! Real original-process boundary controls for the actual private production
 //! profile/LIVE owners. Every unknown scenario has a fresh process. No native
-//! platform, SQL, PID lookup, signals, waits or joins.
+//! platform, SQL, PID lookup, signals, waits, joins or recursive cleanup.
 
-mod common;
-#[path = "../crates/ibcmd-mssql-live/src/profile_process.rs"]
+#[path = "../src/profile_process.rs"]
 mod profile_process;
-#[path = "../crates/ibcmd-mssql-live/src/rac_process.rs"]
+#[path = "../src/rac_process.rs"]
 mod rac_process;
 
 use std::io::Write;
@@ -48,11 +47,11 @@ fn main() {
         Some("helper") => helper(&arguments[2..]),
         Some("scenario") => scenario(&arguments[2], Path::new(&arguments[3])),
         None => {
-            let directory = common::Scratch::adopt(std::env::temp_dir().join(format!(
+            let directory = std::env::temp_dir().join(format!(
                 "ibcmd-profile-deadline-{}-{}",
                 std::process::id(),
                 uuid::Uuid::new_v4()
-            )));
+            ));
             std::fs::create_dir(&directory).unwrap();
             for name in SCENARIOS {
                 let marker = directory.join(name);
@@ -71,9 +70,7 @@ fn main() {
                 "{} actual profile/LIVE original-process scenarios PASS",
                 SCENARIOS.len()
             );
-            // Finite original holders expire naturally; one the collector
-            // abandoned may still write its marker for a few seconds.
-            directory.remove_within(Duration::from_secs(10));
+            // Keep evidence and let finite original holders expire naturally.
         }
         _ => panic!("unrecognized test role"),
     }
@@ -371,13 +368,9 @@ fn helper(arguments: &[String]) -> ! {
             hold_stream(&marker, stdout, 4000);
         }
         "shared-deadline" => {
-            // Keep the direct helper alive for two seconds in total. Adding
-            // both spawn latencies to that budget can exhaust the caller's
-            // three seconds before it gets to observe the inherited streams.
-            let started = Instant::now();
             hold_stream(&marker, true, 2600);
             hold_stream(&marker, false, 4000);
-            std::thread::sleep(Duration::from_secs(2).saturating_sub(started.elapsed()));
+            std::thread::sleep(Duration::from_secs(2));
         }
         "launch-marker" => std::fs::write(&marker, b"unexpected launch").unwrap(),
         _ => panic!("unrecognized helper role"),

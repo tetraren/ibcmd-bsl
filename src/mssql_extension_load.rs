@@ -1,6 +1,6 @@
 //! Compile extension XML sources and stage an overlay in `ConfigCASSave`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -8,15 +8,8 @@ use std::process::Command;
 
 use anyhow::{Context, Result, anyhow, bail};
 use ibcmd_core::artifact::ProfileId;
-use ibcmd_core::identity::ObjectUuid;
-use ibcmd_core::storage::{
-    MultipartIdentity, StorageImage, StorageKey, StoragePatch, StoragePatchEntry,
-    StoragePatchOutcome, StoragePatchTarget, StorageProvenance,
-};
-use ibcmd_xml::{
-    AttributeKind, XmlDocument, XmlNode, XmlReader,
-    source_tree::{SourceEntry, SourceTree},
-};
+use ibcmd_core::storage::{MultipartIdentity, StorageImage, StoragePatch, StoragePatchOutcome};
+use ibcmd_xml::source_tree::{SourceEntry, SourceTree};
 use serde::Serialize;
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
@@ -24,21 +17,15 @@ use uuid::Uuid;
 
 use crate::cli::{
     MssqlActivateStagedExtensionArgs, MssqlExtensionListArgs, MssqlExtensionListFormat,
-    MssqlLoadExtensionArgs, MssqlMainActivationModeArg,
+    MssqlLoadExtensionArgs,
 };
-use crate::compiler::families::assets::{
-    SourceAssetCodec, SourceAssetRegistry, SourceAssetRoute, encode_source_module,
-};
+use crate::compiler::bootstrap::{BootstrapCompileError, compile_extension_module_overlay};
 use crate::mssql_dump::cas::{CasHash, MssqlStorageTable, fetch_cas_storage_image_with_manifest};
-use crate::mssql_extension_activation::ExtensionActivationMode;
 use crate::mssql_extension_stage::{
     ConfigInfoIdentity, ExtensionRegistrySnapshot, ExtensionStagePlan, ExtensionStageRow,
     extension_namespace_prefix, prepare_extension_stage,
 };
 use crate::mssql_extensions::{MssqlExtensionInfo, list_extensions};
-use crate::mssql_platform_profile::{
-    MssqlNativePlatformProfile, verify_mssql_native_profile_for_extension_write,
-};
 use crate::profile_registry::load_bundled_profile_registry;
 use crate::sql::{ScriptVariables, SqlBackend, SqlExec, SqlOptions};
 
@@ -52,8 +39,6 @@ pub struct MssqlExtensionLoadReport {
     pub claimed_platform_profile: String,
     pub verified_platform_profile: String,
     pub storage_schema_sha256: String,
-    pub identity_source: &'static str,
-    pub physical_database_binding_verified: bool,
     pub all_extensions: bool,
     pub activation_required: bool,
     pub dry_run: bool,
@@ -92,16 +77,12 @@ pub struct MssqlExtensionActivationReport {
     pub claimed_platform_profile: String,
     pub verified_platform_profile: String,
     pub storage_schema_sha256: String,
-    pub identity_source: &'static str,
-    pub physical_database_binding_verified: bool,
     pub extension: String,
     pub dry_run: bool,
     pub executed: bool,
     pub activation: crate::mssql_extension_activation::ExtensionActivationDryRun,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub script: Option<PathBuf>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub recovery: Option<PathBuf>,
+    pub script: PathBuf,
+    pub recovery: PathBuf,
 }
 
 struct PreparedLoad {
@@ -152,16 +133,8 @@ pub fn require_publishable_extension_registry(args: &MssqlLoadExtensionArgs) -> 
 }
 
 pub fn load_extensions(args: &MssqlLoadExtensionArgs) -> Result<MssqlExtensionLoadReport> {
-    if args.dry_run {
-        args.platform_profile
-            .require_extension_preview_supported()?;
-    } else {
-        args.platform_profile.require_extension_write_supported()?;
-        if !args.allow_non_lab {
-            bail!("direct extension writes require explicit --allow-non-lab");
-        }
-    }
-    let profile_verification = verify_mssql_native_profile_for_extension_write(
+    args.platform_profile.require_extension_write_supported()?;
+    let profile_verification = crate::mssql_platform_profile::verify_mssql_native_profile(
         args.platform_profile,
         crate::mssql_platform_profile::MssqlNativeProfileVerificationOptions {
             sqlcmd: args.sqlcmd.as_deref(),
@@ -179,6 +152,9 @@ pub fn load_extensions(args: &MssqlLoadExtensionArgs) -> Result<MssqlExtensionLo
             sqlcmd_trust_cert: args.sqlcmd_trust_cert,
         },
     )?;
+    if !args.allow_non_lab {
+        bail!("direct extension writes require explicit --allow-non-lab");
+    }
     let password = resolve_password(args)?;
     let sql = SqlExec::from_options(SqlOptions {
         sqlcmd: args.sqlcmd.as_deref(),
@@ -229,14 +205,6 @@ pub fn load_extensions(args: &MssqlLoadExtensionArgs) -> Result<MssqlExtensionLo
             root,
         )
         .with_context(|| format!("failed to fetch active extension {:?}", extension.name))?;
-        let format = manifest.identity().storage_format;
-        if args.dry_run {
-            args.platform_profile
-                .require_extension_preview_storage_format(format)?;
-        } else {
-            args.platform_profile
-                .require_extension_storage_format(format)?;
-        }
         // A bounded selection of module bodies (`--path-prefix`, which
         // `mssql-apply-source-change --extension` always passes) is overlaid
         // on the active rows without comparing anything. Anything else -- or
@@ -269,7 +237,7 @@ pub fn load_extensions(args: &MssqlLoadExtensionArgs) -> Result<MssqlExtensionLo
         // The whole tree, or a selection of more than module bodies: compared
         // with the export of the active image, only the objects of changed
         // files are compiled.
-        let Some(edit) = crate::mssql_extension_tree_load::compile_tree_edit_for_restructure(
+        let Some(edit) = crate::mssql_extension_tree_load::compile_tree_edit(
             &sql,
             &args.database,
             args.source_version,
@@ -296,41 +264,6 @@ pub fn load_extensions(args: &MssqlLoadExtensionArgs) -> Result<MssqlExtensionLo
             edit.rows,
         )
         .with_context(|| format!("failed to prepare extension {:?}", extension.name))?;
-        // Compilation is only a proposal. Prove every structural transition
-        // before the first ConfigCASSave write, including --all-extensions.
-        let schema = extension_transition_fallback(
-            crate::mssql_extension_tree_load::require_nonstructural_stage(
-                &sql,
-                &args.database,
-                args.source_version,
-                &active,
-                &plan,
-            ),
-            || {
-                crate::mssql_extension_restructure::prepare(
-                    &sql,
-                    &args.database,
-                    args.platform_profile,
-                    extension.physical_registry_id,
-                    &active,
-                    &plan,
-                )
-            },
-        )
-        .with_context(|| {
-            format!(
-                "unsupported schema transition of extension {:?}; nothing was staged",
-                extension.name
-            )
-        })?;
-        if schema.is_some() {
-            require_restructure_scope(extension.scope)?;
-            require_restructure_formats(
-                args.platform_profile,
-                manifest.identity().storage_format,
-                manifest.identity().storage_format,
-            )?;
-        }
         prepared.push(PreparedLoad {
             extension: extension.clone(),
             input_dir,
@@ -402,8 +335,6 @@ pub fn load_extensions(args: &MssqlLoadExtensionArgs) -> Result<MssqlExtensionLo
         claimed_platform_profile: profile_verification.claimed_platform_profile,
         verified_platform_profile: profile_verification.verified_platform_profile,
         storage_schema_sha256: profile_verification.storage_schema_sha256,
-        identity_source: profile_verification.identity_source,
-        physical_database_binding_verified: profile_verification.physical_database_binding_verified,
         all_extensions: args.all_extensions,
         activation_required: true,
         dry_run: args.dry_run,
@@ -416,14 +347,13 @@ pub fn load_extensions(args: &MssqlLoadExtensionArgs) -> Result<MssqlExtensionLo
 pub fn activate_staged_extension(
     args: &MssqlActivateStagedExtensionArgs,
 ) -> Result<MssqlExtensionActivationReport> {
-    extension_activation_mode(args.platform_profile, args.mode)?;
+    args.platform_profile.require_extension_write_supported()?;
     // An argument check costs nothing; the verification costs two rac calls
-    // and a SQL probe (#409 F-6). Dry-run only renders a preview without
-    // executing SQL writes, so it does not require --allow-non-lab.
-    if !args.dry_run && !args.allow_non_lab {
+    // and a SQL probe (#409 F-6).
+    if !args.allow_non_lab {
         bail!("direct extension writes require explicit --allow-non-lab");
     }
-    let profile_verification = verify_mssql_native_profile_for_extension_write(
+    let profile_verification = crate::mssql_platform_profile::verify_mssql_native_profile(
         args.platform_profile,
         crate::mssql_platform_profile::MssqlNativeProfileVerificationOptions {
             sqlcmd: args.sqlcmd.as_deref(),
@@ -444,43 +374,14 @@ pub fn activate_staged_extension(
     activate_staged_extension_verified(args, profile_verification)
 }
 
-pub(crate) fn extension_activation_mode(
-    profile: MssqlNativePlatformProfile,
-    mode: MssqlMainActivationModeArg,
-) -> Result<ExtensionActivationMode> {
-    profile.require_extension_write_supported()?;
-    match (profile, mode) {
-        (MssqlNativePlatformProfile::Platform8_3_27_2342, mode)
-            if mode != MssqlMainActivationModeArg::Online =>
-        {
-            bail!("8.3.27.2342 extension publication is measured only in online mode")
-        }
-        (MssqlNativePlatformProfile::Platform8_5_1_1150, mode)
-            if mode != MssqlMainActivationModeArg::Exclusive =>
-        {
-            bail!("8.5.1.1150 extension publication is measured only in exclusive mode")
-        }
-        (_, MssqlMainActivationModeArg::Exclusive) => Ok(ExtensionActivationMode::Exclusive),
-        (_, MssqlMainActivationModeArg::Online) => Ok(ExtensionActivationMode::Online),
-        (_, MssqlMainActivationModeArg::Live | MssqlMainActivationModeArg::Worker) => {
-            bail!("live/worker activation is not supported for extensions; use online or exclusive")
-        }
-    }
-}
-
 /// [`activate_staged_extension`] for a caller that has verified the platform
 /// profile of this same target already (`apply_source_change`, #409 F-6).
 pub(crate) fn activate_staged_extension_verified(
     args: &MssqlActivateStagedExtensionArgs,
     profile_verification: crate::mssql_platform_profile::MssqlNativeProfileVerification,
 ) -> Result<MssqlExtensionActivationReport> {
-    let mode = extension_activation_mode(args.platform_profile, args.mode)?;
-    if args.platform_profile == MssqlNativePlatformProfile::Platform8_3_27_2342
-        && !profile_verification.physical_database_binding_verified
-    {
-        bail!("8.3.27.2342 extension publication requires physical registration verification");
-    }
-    if !args.dry_run && !args.allow_non_lab {
+    args.platform_profile.require_extension_write_supported()?;
+    if !args.allow_non_lab {
         bail!("direct extension writes require explicit --allow-non-lab");
     }
     let password = if args.sql_user.is_some() {
@@ -535,37 +436,6 @@ pub(crate) fn activate_staged_extension_verified(
         MAX_ACTIVATION_STAGE_ROWS,
         MAX_ACTIVATION_STAGE_BYTES,
     )?;
-    if selected_stage.is_empty() {
-        return Ok(MssqlExtensionActivationReport {
-            database: args.database.clone(),
-            claimed_platform_profile: profile_verification.claimed_platform_profile,
-            verified_platform_profile: profile_verification.verified_platform_profile,
-            storage_schema_sha256: profile_verification.storage_schema_sha256,
-            identity_source: profile_verification.identity_source,
-            physical_database_binding_verified: profile_verification
-                .physical_database_binding_verified,
-            extension: args.extension.clone(),
-            dry_run: args.dry_run,
-            executed: false,
-            activation: crate::mssql_extension_activation::ExtensionActivationDryRun {
-                mode,
-                namespace_prefix: namespace,
-                prior_root_sha1: extension.active_cas_root.clone(),
-                published_root_sha1: extension.active_cas_root.clone(),
-                staged_rows: 0,
-                staged_bytes: 0,
-                immutable_cas_rows: 0,
-                touched_tables: Vec::new(),
-                no_op: true,
-                live_cache_invalidation_verified: false,
-                existing_sessions_retain_generation: false,
-                recovery_token: String::new(),
-                restructured_objects: Vec::new(),
-            },
-            script: None,
-            recovery: None,
-        });
-    }
     let rows = selected_stage
         .into_iter()
         .map(|row| {
@@ -608,66 +478,29 @@ pub(crate) fn activate_staged_extension_verified(
         version: extension.registry_version,
         zipped_info: extension.zipped_info.clone(),
     };
-    let plan = crate::mssql_extension_activation::prepare_extension_activation_for_profile(
-        args.platform_profile,
+    let mode = match args.mode {
+        crate::cli::MssqlMainActivationModeArg::Exclusive => {
+            crate::mssql_extension_activation::ExtensionActivationMode::Exclusive
+        }
+        crate::cli::MssqlMainActivationModeArg::Online => {
+            crate::mssql_extension_activation::ExtensionActivationMode::Online
+        }
+        crate::cli::MssqlMainActivationModeArg::Live => {
+            bail!("live activation is not supported for extensions; use online or exclusive")
+        }
+        crate::cli::MssqlMainActivationModeArg::Worker => {
+            bail!("worker activation is not supported for extensions; use online or exclusive")
+        }
+    };
+    let plan = crate::mssql_extension_activation::prepare_extension_activation(
         mode,
         snapshot,
         &stage,
         crate::mssql_extension_activation::ExtensionServiceMarkerSnapshot {
             present: marker_rows.len() == 1,
         },
-        args.allow_non_lab || args.dry_run,
+        args.allow_non_lab,
     )?;
-    let schema = if !plan.is_no_op() {
-        let root = CasHash::parse_hex(&extension.active_cas_root)?;
-        let (active, active_manifest) = fetch_cas_storage_image_with_manifest(
-            &sql,
-            &args.database,
-            MssqlStorageTable::ConfigCas,
-            root,
-        )?;
-        args.platform_profile
-            .require_extension_storage_format(active_manifest.identity().storage_format)
-            .context("active extension storage does not match the verified profile")?;
-        let source_version =
-            crate::platform::for_native_profile(args.platform_profile)?.xml_version();
-        let schema = extension_transition_fallback(
-            crate::mssql_extension_tree_load::require_nonstructural_stage(
-                &sql,
-                &args.database,
-                source_version,
-                &active,
-                &stage,
-            ),
-            || {
-                crate::mssql_extension_restructure::prepare(
-                    &sql,
-                    &args.database,
-                    args.platform_profile,
-                    extension.physical_registry_id,
-                    &active,
-                    &stage,
-                )
-            },
-        )
-        .context("extension schema transition is not publishable; nothing was published")?;
-        if schema.is_some() {
-            require_restructure_formats(
-                args.platform_profile,
-                active_manifest.identity().storage_format,
-                plan.storage_format(),
-            )?;
-        }
-        schema
-    } else {
-        None
-    };
-    let plan = if let Some(schema) = &schema {
-        require_restructure_scope(extension.scope)?;
-        plan.with_restructuring(schema)?
-    } else {
-        plan
-    };
     // The tool's own RAS verification made the cluster open idle SQL sessions on
     // this database; the session gate of an exclusive activation must not count
     // them (#409 F-3), and an infobase that has clients is refused before any
@@ -676,10 +509,11 @@ pub(crate) fn activate_staged_extension_verified(
         && !plan.is_no_op()
     {
         plan.with_own_ras_processes(
-            crate::mssql_platform_profile::own_ras_processes_for_verified_exclusive(
+            crate::mssql_platform_profile::own_ras_processes_for_exclusive(
                 &args.rac,
                 &args.ras_endpoint,
-                &profile_verification,
+                profile_verification.verified_cluster_id,
+                profile_verification.verified_infobase_id,
             )?,
         )
     } else {
@@ -689,16 +523,23 @@ pub(crate) fn activate_staged_extension_verified(
         crate::mssql_extension_activation::render_extension_activation_sql(&args.database, &plan)?;
     let artifact_root = std::env::temp_dir().join("ibcmd-rs");
     fs::create_dir_all(&artifact_root)?;
-    let (default_script, default_recovery) = activation_artifact_paths(
-        &artifact_root,
-        &args.server,
-        &args.database,
-        &namespace,
-        &rendered.report.published_root_sha1,
-        rendered.sql().as_bytes(),
-    );
-    let script = args.script_output.clone().unwrap_or(default_script);
-    let recovery = args.recovery_output.clone().unwrap_or(default_recovery);
+    let root_token = &rendered.report.published_root_sha1[..16];
+    let endpoint_digest = Sha256::digest(format!("{}\0{}", args.server, args.database).as_bytes());
+    let endpoint_token = endpoint_digest[..6]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    let endpoint_token = &endpoint_token[..12];
+    let script = args.script_output.clone().unwrap_or_else(|| {
+        artifact_root.join(format!(
+            "activate_extension_{endpoint_token}_{namespace}_{root_token}.sql"
+        ))
+    });
+    let recovery = args.recovery_output.clone().unwrap_or_else(|| {
+        artifact_root.join(format!(
+            "recovery_extension_{endpoint_token}_{namespace}_{root_token}.json"
+        ))
+    });
     publish_activation_artifacts(
         &script,
         rendered.sql().as_bytes(),
@@ -713,85 +554,13 @@ pub(crate) fn activate_staged_extension_verified(
         claimed_platform_profile: profile_verification.claimed_platform_profile,
         verified_platform_profile: profile_verification.verified_platform_profile,
         storage_schema_sha256: profile_verification.storage_schema_sha256,
-        identity_source: profile_verification.identity_source,
-        physical_database_binding_verified: profile_verification.physical_database_binding_verified,
         extension: args.extension.clone(),
         dry_run: args.dry_run,
         executed: !args.dry_run && !rendered.sql().is_empty(),
         activation: rendered.report,
-        script: Some(script),
-        recovery: Some(recovery),
+        script,
+        recovery,
     })
-}
-
-/// Legacy body overlays retain their existing format support. New metadata
-/// records need an independently measured writer/storage-format pairing.
-fn require_restructure_formats(
-    profile: crate::mssql_platform_profile::MssqlNativePlatformProfile,
-    active: u32,
-    proposed: u32,
-) -> Result<()> {
-    let expected = crate::mssql_extension_restructure::measured_storage_format(profile)?;
-    if active != expected || proposed != expected {
-        bail!(
-            "extension restructuring on {} requires the measured configinfo format {expected}; active={active}, staged={proposed}; no format upgrade was performed and nothing was changed",
-            profile.id()
-        );
-    }
-    Ok(())
-}
-
-// A fallback is a second proof, never permission to discard the first refusal.
-fn extension_transition_fallback<T>(
-    nonstructural: Result<()>,
-    prepare: impl FnOnce() -> Result<Option<T>>,
-) -> Result<Option<T>> {
-    match nonstructural {
-        Ok(()) => Ok(None),
-        Err(refusal) => match prepare()? {
-            Some(plan) => Ok(Some(plan)),
-            None => Err(refusal),
-        },
-    }
-}
-
-/// Base data separation is supported. The installation scope of the
-/// extension is a distinct protocol and is admitted only where measured.
-fn require_restructure_scope(scope: crate::mssql_extensions::MssqlExtensionScope) -> Result<()> {
-    if scope != crate::mssql_extensions::MssqlExtensionScope::Infobase {
-        bail!(
-            "structural publication is measured for extensions installed for the whole infobase; a data-separation-scoped extension needs a separately verified protocol; nothing was changed"
-        );
-    }
-    Ok(())
-}
-
-/// Replanning creates fresh DBNames version identifiers. Keep each exact
-/// plan immutable without making a dry run block the subsequent real apply.
-fn activation_artifact_paths(
-    root: &Path,
-    server: &str,
-    database: &str,
-    namespace: &str,
-    cas_root: &str,
-    script: &[u8],
-) -> (PathBuf, PathBuf) {
-    let endpoint = Sha256::digest(format!("{server}\0{database}").as_bytes());
-    let endpoint = endpoint[..6]
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect::<String>();
-    let plan = Sha256::digest(script);
-    let plan = plan[..8]
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect::<String>();
-    let root_token = &cas_root[..16];
-    let identity = format!("{endpoint}_{namespace}_{root_token}_{plan}");
-    (
-        root.join(format!("activate_extension_{identity}.sql")),
-        root.join(format!("recovery_extension_{identity}.json")),
-    )
 }
 
 fn publish_activation_artifacts(
@@ -1042,232 +811,30 @@ fn module_overlay_patch(
     target_profile: &ibcmd_core::profile::EffectiveProfile,
     active: &StorageImage,
 ) -> Result<Option<StoragePatch>> {
-    let Some(patch) = compile_extension_module_overlay(tree, target_profile)? else {
-        return Ok(None);
-    };
-    let existing = active
-        .entries()
-        .iter()
-        .map(|entry| entry.logical_key().as_str())
-        .collect::<BTreeSet<_>>();
-    for entry in patch.entries() {
-        let key = entry.target().key().as_str();
-        if !existing.contains(key) {
-            bail!(
-                "module body {key:?} has no row in the active extension; adding a body to an object that has none is a structural change"
-            );
-        }
-    }
-    Ok(Some(patch))
-}
-
-const EXPORT_MANIFEST_PATH: &str = "ConfigDumpInfo.xml";
-const EXPORT_MANIFEST_ROOT: &str = "ConfigDumpInfo";
-const EXPORT_MANIFEST_NAMESPACE: &str = "http://v8.1c.ru/8.3/xcf/dumpinfo";
-const OVERLAY_PATCH_RETENTION_FACTOR: usize = 64;
-
-struct OverlayMetadataSource {
-    owner_directory: String,
-    family: String,
-    uuid: ObjectUuid,
-}
-
-struct OverlayAssetSource {
-    source_index: usize,
-    owner_uuid: ObjectUuid,
-    route: &'static SourceAssetRoute,
-}
-
-/// Compiles a `.bsl`-only extension module overlay without decoding adopted
-/// metadata XML documents. Returns `Ok(None)` when the selection contains
-/// non-module assets or unconsumed files that require the full tree loader.
-fn compile_extension_module_overlay(
-    tree: &SourceTree,
-    target_profile: &ibcmd_core::profile::EffectiveProfile,
-) -> Result<Option<StoragePatch>> {
-    tree.validate()
-        .map_err(|source| anyhow!("source tree validation failed: {source}"))?;
-    if target_profile.storage_profile.is_none() {
-        bail!("target profile is missing storage_profile coordinate");
-    }
-
-    let mut metadata_sources = Vec::<OverlayMetadataSource>::new();
-    let mut consumed_indexes = BTreeSet::<usize>::new();
-    for (source_index, source) in tree.entries().iter().enumerate() {
-        let path = source.path().as_str();
-        if !path.to_ascii_lowercase().ends_with(".xml") {
-            continue;
-        }
-        let document = XmlReader::from_slice(source.bytes())
-            .map_err(|error| anyhow!("invalid XML in `{path}`: {error}"))?;
-        if classify_overlay_export_manifest(&document, path)? {
-            consumed_indexes.insert(source_index);
-            continue;
-        }
-        if document.root().name().local() != "MetaDataObject" {
-            continue;
-        }
-        let (family, uuid) = overlay_metadata_family_and_uuid(&document).ok_or_else(|| {
-            anyhow!(
-                "invalid metadata envelope in `{path}`: MetaDataObject must contain exactly one metadata element with a uuid"
-            )
-        })?;
-        consumed_indexes.insert(source_index);
-        if family == "Configuration" {
-            continue;
-        }
-        let owner_directory = path.strip_suffix(".xml").unwrap_or(path).to_owned();
-        metadata_sources.push(OverlayMetadataSource {
-            owner_directory,
-            family,
-            uuid,
-        });
-    }
-
-    let registry = SourceAssetRegistry;
-    let mut assets = Vec::<OverlayAssetSource>::new();
-    for (source_index, source) in tree.entries().iter().enumerate() {
-        if consumed_indexes.contains(&source_index) {
-            continue;
-        }
-        let path = source.path().as_str();
-        let mut matches = Vec::<(ObjectUuid, &'static SourceAssetRoute)>::new();
-        for owner in &metadata_sources {
-            let Some(relative) = path
-                .strip_prefix(&owner.owner_directory)
-                .and_then(|rest| rest.strip_prefix('/'))
-            else {
-                continue;
-            };
-            if let Some(route) = registry.route_by_relative_path(&owner.family, relative) {
-                matches.push((owner.uuid, route));
+    match compile_extension_module_overlay(tree, target_profile) {
+        Ok(compilation) => {
+            let patch = compilation.into_patch();
+            let existing = active
+                .entries()
+                .iter()
+                .map(|entry| entry.logical_key().as_str())
+                .collect::<std::collections::BTreeSet<_>>();
+            for entry in patch.entries() {
+                let key = entry.target().key().as_str();
+                if !existing.contains(key) {
+                    bail!(
+                        "module body {key:?} has no row in the active extension; adding a body to an object that has none is a structural change"
+                    );
+                }
             }
+            Ok(Some(patch))
         }
-        matches.sort_by_key(|(uuid, route)| (*uuid, route.suffix()));
-        matches.dedup();
-        match matches.as_slice() {
-            [] => return Ok(None),
-            [(owner_uuid, route)] => assets.push(OverlayAssetSource {
-                source_index,
-                owner_uuid: *owner_uuid,
-                route,
-            }),
-            _ => {
-                let candidates = matches
-                    .iter()
-                    .map(|(uuid, route)| format!("{uuid}{}", route.suffix()))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                bail!("ambiguous source route for `{path}`: {candidates}");
-            }
-        }
-    }
-    assets.sort_by(|left, right| {
-        let left_key = format!("{}{}", left.owner_uuid, left.route.suffix());
-        let right_key = format!("{}{}", right.owner_uuid, right.route.suffix());
-        left_key.cmp(&right_key)
-    });
-
-    let mut compiled = BTreeMap::<String, StoragePatchEntry>::new();
-    for asset in &assets {
-        let source = &tree.entries()[asset.source_index];
-        if !matches!(asset.route.codec(), SourceAssetCodec::Module) {
-            return Ok(None);
-        }
-        let bytes = encode_source_module(source.bytes()).map_err(|error| {
-            anyhow!(
-                "failed to encode module asset `{}`: {error}",
-                source.path().as_str()
-            )
-        })?;
-        let key = StorageKey::new(&format!("{}{}", asset.owner_uuid, asset.route.suffix()))
-            .map_err(|error| anyhow!("invalid storage key: {error}"))?;
-        let provenance = StorageProvenance::new(&format!(
-            "extension-overlay:module:{}:{}",
-            asset.route.owner_family(),
-            asset.route.relative_path()
-        ))
-        .map_err(|error| anyhow!("invalid storage provenance: {error}"))?;
-        let entry = StoragePatchEntry::new(
-            StoragePatchTarget::new(key, MultipartIdentity::single(), provenance),
-            StoragePatchOutcome::compiled(bytes)
-                .map_err(|error| anyhow!("invalid patch outcome: {error}"))?,
-        );
-        let entry_key = entry.target().key().as_str().to_owned();
-        if compiled.insert(entry_key.clone(), entry).is_some() {
-            bail!("duplicate storage target `{entry_key}` in module overlay");
-        }
-    }
-
-    let patch_retained_budget = tree
-        .entries()
-        .iter()
-        .map(|entry| entry.bytes().len())
-        .sum::<usize>()
-        .saturating_mul(OVERLAY_PATCH_RETENTION_FACTOR);
-    let patch = StoragePatch::with_retained_byte_limit(
-        compiled.into_values().collect(),
-        patch_retained_budget,
-    )
-    .map_err(|source| anyhow!("failed to build overlay patch: {source}"))?;
-    patch
-        .preflight()
-        .map_err(|source| anyhow!("overlay patch preflight failed: {source}"))?;
-    Ok(Some(patch))
-}
-
-fn overlay_metadata_family_and_uuid(document: &XmlDocument) -> Option<(String, ObjectUuid)> {
-    let mut elements = document.root().children().iter().filter_map(|node| {
-        if let XmlNode::Element(element) = node {
-            Some(element)
-        } else {
-            None
-        }
-    });
-    let element = elements.next()?;
-    if elements.next().is_some() {
-        return None;
-    }
-    let uuid = element
-        .attributes()
-        .iter()
-        .find_map(|attribute| match attribute.kind() {
-            AttributeKind::Ordinary(name) if name.prefix().is_none() && name.local() == "uuid" => {
-                Some(attribute.value())
-            }
-            _ => None,
-        })?;
-    Some((
-        element.name().local().to_owned(),
-        ObjectUuid::parse(uuid).ok()?,
-    ))
-}
-
-fn classify_overlay_export_manifest(document: &XmlDocument, path: &str) -> Result<bool> {
-    let reserved_path = path == EXPORT_MANIFEST_PATH;
-    let root = document.root();
-    let prefix = root.name().prefix();
-    let ns = root
-        .attributes()
-        .iter()
-        .find_map(|attribute| match attribute.kind() {
-            AttributeKind::Namespace(declared) if declared.as_deref() == prefix => {
-                Some(attribute.value())
-            }
-            _ => None,
-        });
-    let manifest_root =
-        root.name().local() == EXPORT_MANIFEST_ROOT && ns == Some(EXPORT_MANIFEST_NAMESPACE);
-    match (reserved_path, manifest_root) {
-        (true, true) => Ok(true),
-        (false, false) => Ok(false),
-        (true, false) => bail!(
-            "`{EXPORT_MANIFEST_PATH}` is reserved for the export inventory manifest, but this document's root element is `{}`",
-            root.name().raw()
-        ),
-        (false, true) => bail!(
-            "export inventory manifest root `{{{EXPORT_MANIFEST_NAMESPACE}}}{EXPORT_MANIFEST_ROOT}` is only allowed at `{EXPORT_MANIFEST_PATH}`"
-        ),
+        // Something other than module bodies is selected.
+        Err(
+            BootstrapCompileError::UnconsumedSource { .. }
+            | BootstrapCompileError::UnsupportedAssetCodec { .. },
+        ) => Ok(None),
+        Err(error) => Err(error.into()),
     }
 }
 
@@ -1611,165 +1178,6 @@ fn resolve_password(args: &MssqlLoadExtensionArgs) -> Result<Option<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn exact_2342_extension_publication_requires_online() {
-        let profile = MssqlNativePlatformProfile::Platform8_3_27_2342;
-        assert_eq!(
-            extension_activation_mode(profile, MssqlMainActivationModeArg::Online).unwrap(),
-            ExtensionActivationMode::Online,
-        );
-        for mode in [
-            MssqlMainActivationModeArg::Exclusive,
-            MssqlMainActivationModeArg::Live,
-            MssqlMainActivationModeArg::Worker,
-        ] {
-            let refusal = extension_activation_mode(profile, mode).unwrap_err();
-            assert!(refusal.to_string().contains("measured only in online mode"));
-        }
-    }
-
-    #[test]
-    fn final_admission_code_only_proof_never_queries_structural_capabilities() {
-        let allowed = extension_transition_fallback::<()>(Ok(()), || {
-            panic!("code-only route queried structural SQL capabilities")
-        })
-        .unwrap();
-        assert!(allowed.is_none());
-        let refused = extension_transition_fallback::<()>(
-            Err(anyhow::anyhow!("original source refusal")),
-            || Ok(None),
-        )
-        .unwrap_err();
-        assert_eq!(refused.to_string(), "original source refusal");
-        assert_eq!(
-            extension_transition_fallback(Err(anyhow::anyhow!("needs DDL")), || Ok(Some(7)))
-                .unwrap(),
-            Some(7)
-        );
-    }
-
-    #[test]
-    fn final_admission_preserves_real_body_removal_refusal_when_planner_has_no_ddl() {
-        use ibcmd_cf::{archive::decode_archive_uniform, payload::PayloadEncoding};
-        use ibcmd_core::{
-            artifact::StorageProfileId, limits::ResourceLimits, storage::StorageProvenance,
-        };
-        let set = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/1c-fixtures/coverage/8.5.1.1150/extensions/restructuring");
-        let baseline = set.join("native/CovRestructureBaseline");
-        let edited =
-            std::env::temp_dir().join(format!("ibcmd-admission-refusal-{}", Uuid::new_v4()));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&edited);
-        std::fs::create_dir_all(&edited).unwrap();
-        for relative in crate::load::relative_files(&baseline).unwrap() {
-            let target = edited.join(&relative);
-            std::fs::create_dir_all(target.parent().unwrap()).unwrap();
-            std::fs::copy(baseline.join(&relative), target).unwrap();
-        }
-        std::fs::remove_file(edited.join("Catalogs/Cov_Own/Ext/ObjectModule.bsl")).unwrap();
-        let refusal = crate::mssql_extension_tree_load::require_nonstructural_source_transition(
-            &baseline, &edited,
-        );
-        assert!(
-            refusal
-                .as_ref()
-                .unwrap_err()
-                .to_string()
-                .contains("ObjectModule.bsl")
-        );
-        let packed = crate::module_blob::decode_base64_mime(
-            &std::fs::read_to_string(set.join("variants/CovRestructureBaseline.cfe.b64")).unwrap(),
-        )
-        .unwrap();
-        let archive = decode_archive_uniform(
-            std::io::Cursor::new(&packed),
-            ResourceLimits::for_input_bytes(packed.len() as u64),
-            StorageProfileId::parse("mssql-extension-8.3.27").unwrap(),
-            StorageProvenance::new("public native Coverage regression").unwrap(),
-            PayloadEncoding::RawDeflate,
-        )
-        .unwrap();
-        let state = crate::mssql_extension_restructure::ExtensionRestructureState {
-            params: vec![],
-            schemas: vec![],
-            services: vec![],
-        };
-        let schema_refusal = crate::mssql_extension_restructure::plan_from_source_trees(
-            &baseline,
-            &edited,
-            archive.image(),
-            archive.image(),
-            [0; 16],
-            &state,
-        )
-        .unwrap_err();
-        assert!(schema_refusal.to_string().contains("ObjectModule.bsl"));
-        let result = extension_transition_fallback::<()>(refusal, || Ok(None));
-        std::fs::remove_dir_all(edited).unwrap();
-        assert!(
-            result.is_err(),
-            "a planner None must preserve the original publication/staging refusal"
-        );
-    }
-
-    #[test]
-    fn structural_formats_are_exact_without_narrowing_legacy_body_overlays() {
-        use crate::mssql_platform_profile::MssqlNativePlatformProfile::{
-            Platform8_3_27_2214 as P27, Platform8_5_1_1150 as P85,
-        };
-        assert!(
-            require_restructure_formats(
-                crate::mssql_platform_profile::MssqlNativePlatformProfile::Platform8_3_27_1989,
-                80_327,
-                80_327,
-            )
-            .is_err()
-        );
-        require_restructure_formats(P27, 80_327, 80_327).unwrap();
-        require_restructure_formats(P85, 80_501, 80_501).unwrap();
-        for legacy in [80_310, 80_314, 80_321, 80_324] {
-            assert!(require_restructure_formats(P27, legacy, legacy).is_err());
-            P27.require_extension_storage_format(legacy).unwrap();
-        }
-        assert!(require_restructure_formats(P85, 80_327, 80_327).is_err());
-        P85.require_extension_storage_format(80_327).unwrap();
-        assert!(require_restructure_formats(P85, 80_501, 80_327).is_err());
-        assert!(require_restructure_formats(P27, 80_327, 80_501).is_err());
-    }
-
-    #[test]
-    fn structural_scope_admission_is_distinct_from_base_data_separation() {
-        use crate::mssql_extensions::MssqlExtensionScope;
-        require_restructure_scope(MssqlExtensionScope::Infobase).unwrap();
-        let error = require_restructure_scope(MssqlExtensionScope::DataSeparation).unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("data-separation-scoped extension")
-        );
-        assert!(error.to_string().contains("nothing was changed"));
-    }
-
-    #[test]
-    fn default_activation_artifacts_distinguish_replanned_schema_versions() {
-        let root = Path::new("artifacts");
-        let cas = "0123456789abcdef0123456789abcdef01234567";
-        let first =
-            activation_artifact_paths(root, "server", "database", "namespace", cas, b"version-A");
-        assert_eq!(
-            first,
-            activation_artifact_paths(root, "server", "database", "namespace", cas, b"version-A")
-        );
-        let next =
-            activation_artifact_paths(root, "server", "database", "namespace", cas, b"version-B");
-        assert_ne!(first.0, next.0);
-        assert_ne!(first.1, next.1);
-        let other =
-            activation_artifact_paths(root, "server", "other", "namespace", cas, b"version-A");
-        assert_ne!(first, other);
-    }
-
     use crate::mssql_platform_profile::MssqlNativePlatformProfile;
     use ibcmd_core::artifact::StorageProfileId;
     use ibcmd_core::storage::{
@@ -1777,9 +1185,10 @@ mod tests {
         StorageOrigin, StoragePayloads, StorageProvenance,
     };
 
-    fn disconnected_load() -> MssqlLoadExtensionArgs {
-        MssqlLoadExtensionArgs {
-            platform_profile: MssqlNativePlatformProfile::Platform8_3_27_1989,
+    #[test]
+    fn unsupported_platform_fails_before_extension_registry_read() {
+        let args = MssqlLoadExtensionArgs {
+            platform_profile: MssqlNativePlatformProfile::Platform8_5_1_1150,
             rac: PathBuf::from("must-not-run-rac"),
             ras_endpoint: "must-not-connect".to_owned(),
             cluster_id: None,
@@ -1803,63 +1212,15 @@ mod tests {
             sqlcmd_trust_cert: true,
             platform: None,
             source_version: crate::cli::InfobaseConfigSourceVersion::V2_20,
-        }
+        };
+        let error = load_extensions(&args).expect_err("8.5 write must fail closed");
+        assert!(error.to_string().contains("explicitly unsupported"));
     }
 
     #[test]
-    fn extension_preview_checks_ras_without_write_consent() {
-        let mut args = disconnected_load();
-        args.allow_non_lab = false;
-        args.dry_run = true;
-        for profile in [
-            MssqlNativePlatformProfile::Platform8_5_1_1150,
-            MssqlNativePlatformProfile::Platform8_5_1_1529,
-        ] {
-            args.platform_profile = profile;
-            let error = load_extensions(&args).unwrap_err().to_string();
-            assert!(error.contains("failed to launch rac"), "{error}");
-        }
-        args.platform_profile = MssqlNativePlatformProfile::Platform8_3_27_1989;
-        assert!(
-            load_extensions(&args)
-                .unwrap_err()
-                .to_string()
-                .contains("not declared")
-        );
-    }
-
-    #[test]
-    fn extension_load_refuses_mutation_without_admission_before_connecting() {
-        let mut args = disconnected_load();
-        args.platform_profile = MssqlNativePlatformProfile::Platform8_5_1_1150;
-        args.allow_non_lab = false;
-        assert!(
-            load_extensions(&args)
-                .unwrap_err()
-                .to_string()
-                .contains("--allow-non-lab")
-        );
-        args.platform_profile = MssqlNativePlatformProfile::Platform8_5_1_1529;
-        args.allow_non_lab = true;
-        assert!(
-            load_extensions(&args)
-                .unwrap_err()
-                .to_string()
-                .contains("not declared")
-        );
-    }
-
-    #[test]
-    fn unadmitted_platform_fails_before_extension_registry_read() {
-        let args = disconnected_load();
-        let error = load_extensions(&args).expect_err("unadmitted build must fail closed");
-        assert!(error.to_string().contains("not declared"));
-    }
-
-    #[test]
-    fn unadmitted_platform_fails_before_extension_activation_read() {
+    fn unsupported_platform_fails_before_extension_activation_read() {
         let args = MssqlActivateStagedExtensionArgs {
-            platform_profile: MssqlNativePlatformProfile::Platform8_3_27_1989,
+            platform_profile: MssqlNativePlatformProfile::Platform8_5_1_1150,
             rac: PathBuf::from("must-not-run-rac"),
             ras_endpoint: "must-not-connect".to_owned(),
             cluster_id: None,
@@ -1881,61 +1242,8 @@ mod tests {
             script_output: None,
             recovery_output: None,
         };
-        let error =
-            activate_staged_extension(&args).expect_err("unadmitted build must fail closed");
-        assert!(error.to_string().contains("not declared"));
-    }
-
-    #[test]
-    fn activate_staged_extension_allows_dry_run_without_allow_non_lab_and_rejects_real_write() {
-        let mut args = MssqlActivateStagedExtensionArgs {
-            platform_profile: MssqlNativePlatformProfile::Platform8_3_27_2342,
-            rac: PathBuf::from("must-not-run-rac-missing-executable"),
-            ras_endpoint: "localhost:1545".to_owned(),
-            cluster_id: None,
-            infobase_id: None,
-            infobase_user: None,
-            infobase_pwd: None,
-            sqlcmd: Some(PathBuf::from("must-not-run-sqlcmd")),
-            bcp_executable: Some(PathBuf::from("must-not-run-bcp")),
-            server: "must-not-connect".to_owned(),
-            sql_user: None,
-            sql_pwd: None,
-            sql_pwd_env: "MUST_NOT_READ".to_owned(),
-            database: "must_not_connect".to_owned(),
-            extension: "Test".to_owned(),
-            mode: crate::cli::MssqlMainActivationModeArg::Online,
-            dry_run: true,
-            allow_non_lab: false,
-            sqlcmd_trust_cert: true,
-            script_output: None,
-            recovery_output: None,
-        };
-        // --dry-run must bypass the --allow-non-lab write refusal and proceed
-        // to target verification (failing here because the dummy rac binary
-        // does not exist, NOT because of --allow-non-lab).
-        let dry_run_err = activate_staged_extension(&args)
-            .expect_err("dummy rac path should fail at profile verification")
-            .to_string();
-        assert!(
-            !dry_run_err.contains("--allow-non-lab"),
-            "dry-run must not require --allow-non-lab: {dry_run_err}"
-        );
-        assert!(
-            dry_run_err.contains("missing --cluster-id"),
-            "expected dry-run to reach profile verification: {dry_run_err}"
-        );
-
-        // Real activation (dry_run = false) without --allow-non-lab MUST be
-        // rejected immediately before touching rac or SQL.
-        args.dry_run = false;
-        let write_err = activate_staged_extension(&args)
-            .expect_err("real activation without --allow-non-lab must fail")
-            .to_string();
-        assert!(
-            write_err.contains("direct extension writes require explicit --allow-non-lab"),
-            "unexpected error for real write without --allow-non-lab: {write_err}"
-        );
+        let error = activate_staged_extension(&args).expect_err("8.5 write must fail closed");
+        assert!(error.to_string().contains("explicitly unsupported"));
     }
 
     #[test]
@@ -1944,7 +1252,6 @@ mod tests {
             "ibcmd-rs-extension-artifacts-{}",
             Uuid::new_v4().simple()
         ));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
         fs::create_dir_all(&root).unwrap();
         let script = root.join("activate.sql");
         let recovery = root.join("recovery.json");
@@ -1956,6 +1263,7 @@ mod tests {
             publish_activation_artifacts(&script, b"changed", &recovery, b"recovery").unwrap_err();
         assert!(error.to_string().contains("refusing to overwrite"));
         assert_eq!(fs::read(&script).unwrap(), b"sql");
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

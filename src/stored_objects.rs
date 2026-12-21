@@ -31,20 +31,12 @@
 //! views, the platform it noted, `crate::cancel`), so the operations of a
 //! [`StoredConfiguration`] take one lock and run one at a time.
 
-mod editor_export;
-mod version_status;
-
-#[cfg(test)]
-thread_local! {
-    static EXPORTED_FILE_PATHS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
-}
-
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
@@ -54,16 +46,11 @@ use crate::metadata_model::export::names::{own_header, owned_groups, root_member
 use crate::metadata_model::index::{NESTED_COLLECTIONS, ROOT_COLLECTIONS};
 use crate::module_blob::inflate_raw;
 use crate::mssql_dump::{
-    ConfigTable, DumpHooks, FileSink, MssqlDumpConfigReport, dump_config_with,
-    stored_config_versions, with_database_table, with_rows_dir_table,
+    ConfigTable, DumpHooks, FileSink, dump_config_with, stored_config_versions,
+    with_database_table, with_rows_dir_table,
 };
 use crate::platform::PlatformSpec;
 use crate::sql::SqlExec;
-
-// The engine's lock and its one owner are `ibcmd-cancel`'s, below this module
-// and the export; `exclusive` keeps its path here.
-use ibcmd_cancel::engine;
-pub use ibcmd_cancel::exclusive;
 
 /// The root the in-memory export names its files under; nothing is written
 /// there.
@@ -73,14 +60,18 @@ const MEMORY_ROOT: &str = "ibcmd-rs-memory";
 /// cache starts over.
 const CACHE_BYTES: usize = 256 << 20;
 
+static ENGINE: Mutex<()> = Mutex::new(());
+
+fn engine() -> MutexGuard<'static, ()> {
+    ENGINE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// Where the Config table of one infobase is read from.
 #[derive(Clone)]
 pub enum ConfigSource {
     /// A folder of `<FileName>__part<N>.bin` files: `mssql-dump-config
     /// --rows-dir`. Read-only, and it holds no ConfigSave.
     RowsDir(PathBuf),
-    /// A real file infobase; reads include its complete CONFIGSAVE stage.
-    FileDb(PathBuf),
     /// A SQL Server database, through a handle whose connections are kept
     /// between operations.
     Database { sql: SqlExec, database: String },
@@ -91,7 +82,7 @@ impl ConfigSource {
     /// as `mssql-dump-config --rows-dir` without `--database`).
     fn database(&self) -> &str {
         match self {
-            Self::RowsDir(_) | Self::FileDb(_) => "",
+            Self::RowsDir(_) => "",
             Self::Database { database, .. } => database,
         }
     }
@@ -163,15 +154,14 @@ pub struct TreeNode {
     pub has_children: bool,
 }
 
-/// Raw rendered files for one object, before filesystem module projection.
+/// What the export writes for one object, in memory.
 #[derive(Debug)]
 pub struct ObjectFiles {
     pub object: StoredObject,
     /// Digest of the `versions` entries of the object's rows: changes when
     /// the object changes in the database.
     pub version: String,
-    /// Relative `/`-separated path -> raw bytes. Filesystem BSL publication adds
-    /// the native BOM/CRLF representation; memory readers retain these bytes.
+    /// Relative `/`-separated path -> bytes, as a full export writes them.
     pub files: BTreeMap<String, Vec<u8>>,
 }
 
@@ -206,31 +196,6 @@ pub struct ObjectStatus {
     pub base_only: Vec<String>,
     /// Files of the object the folder holds and the database does not export.
     pub local_only: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub database_version_status: Option<DatabaseVersionEvidence>,
-}
-
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DatabaseVersionEvidence {
-    pub basis: &'static str,
-    pub object: String,
-    pub object_version: Option<String>,
-    pub baseline_identity: String,
-    pub database_snapshot: String,
-    pub conclusive: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub changed: Option<bool>,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct VersionedObjectStatus {
-    pub objects: Vec<ObjectStatus>,
-    pub full_required: bool,
-    pub database_snapshot: String,
-    pub native_changes: Vec<crate::native_export_status::VersionChange>,
-    pub native_owners: crate::native_export_status::NativeVersionOwners,
 }
 
 /// What an export of one object into a source folder changed there.
@@ -738,71 +703,17 @@ impl Inventory {
 
 /// The rows of the named objects, read through the view the caller (the
 /// export, for `mssql-dump-config --object`) has begun.
-pub(crate) fn stored_rows_selected(
+pub(crate) fn stored_rows_of(
     table: &ConfigTable<'_>,
     names: &[String],
-    recursive: Option<bool>,
 ) -> Result<BTreeSet<String>> {
-    let stored_names = if recursive.is_some() {
-        let (names_in_storage, genuinely_empty) = table.names_for_postgres_selection()?;
-        if genuinely_empty
-            && let Some(name) = names.first()
-            // The empty configuration's generated Configuration/Language
-            // export is not evidence of their selected-object semantics.
-            && !name.trim().split('.').next().is_some_and(|kind| {
-                kind.eq_ignore_ascii_case("Configuration") || kind.eq_ignore_ascii_case("Language")
-            })
-        {
-            return Err(UnknownObject(name.clone()).into());
-        }
-        names_in_storage
-    } else {
-        table.names()?
-    };
-    let mut inventory = Inventory::read(table, stored_names)?;
+    let mut inventory = Inventory::read(table, table.names()?)?;
     let mut rows = BTreeSet::new();
     for name in names {
         let object = inventory.resolve(table, name)?;
-        if recursive.unwrap_or(true) {
-            rows.extend(inventory.rows_of(table, &object)?);
-            if object.kind == "Configuration" && recursive == Some(true) {
-                for (kind, _) in inventory.kinds() {
-                    inventory.name_kind(table, kind)?;
-                }
-                let top = inventory
-                    .top
-                    .iter()
-                    .filter_map(|(_, id)| inventory.objects.get(id))
-                    .cloned()
-                    .collect::<Vec<_>>();
-                for child in top {
-                    rows.extend(inventory.rows_of(table, &child)?);
-                }
-            }
-        } else {
-            inventory.rows_under(&object.uuid, &mut rows);
-            if object.kind == "Configuration" {
-                for id in inventory.contained.clone() {
-                    inventory.rows_under(&id, &mut rows);
-                }
-            }
-        }
+        rows.extend(inventory.rows_of(table, &object)?);
     }
     Ok(rows)
-}
-
-/// `mssql-dump-config`: the command line's export, the exporter's
-/// `dump_config` with its `--object` rows selected by
-/// [`stored_rows_selected`]. The export takes the selector as a hook, since
-/// this module names the export and the export cannot name it back.
-pub fn dump_config(args: &MssqlDumpConfigArgs) -> Result<MssqlDumpConfigReport> {
-    dump_config_with(
-        args,
-        DumpHooks {
-            select_objects: Some(stored_rows_selected),
-            ..Default::default()
-        },
-    )
 }
 
 // ---------------------------------------------------------------------------
@@ -841,41 +752,9 @@ fn relative_slash(root: &Path, path: &Path) -> Option<String> {
     )
 }
 
-/// Expected filesystem representation only; actual source bytes and memory caches
-/// remain exact. The full filesystem writer owns the module formatting policy.
-fn filesystem_expected_bytes<'a>(path: &str, bytes: &'a [u8]) -> std::borrow::Cow<'a, [u8]> {
-    if path.ends_with(".bsl") {
-        std::borrow::Cow::Owned(crate::mssql_dump::native_module_file_bytes(bytes))
-    } else {
-        std::borrow::Cow::Borrowed(bytes)
-    }
-}
-
-/// Source bytes are borrowed from a confined snapshot, or read lazily by the
-/// existing CLI/editor path. Source-only paths need no content reads.
-enum StatusFile<'a> {
-    Bytes(&'a [u8]),
-    Path(PathBuf),
-}
-impl StatusFile<'_> {
-    fn equals(&self, expected: &[u8]) -> Result<bool> {
-        Ok(match self {
-            Self::Bytes(bytes) => *bytes == expected,
-            Self::Path(path) => {
-                fs::read(path).with_context(|| format!("failed to read {}", path.display()))?
-                    == expected
-            }
-        })
-    }
-}
-
 /// The files of `object` in a source folder, by relative path (dot folders
 /// such as `.git` and `.ibcmd` are not the object's).
 fn local_files(dir: &Path, object: &StoredObject) -> Result<BTreeMap<String, PathBuf>> {
-    ensure!(
-        safe_relative_export_path(&object.path) && safe_relative_export_path(&object.folder),
-        "object has a non-canonical source path"
-    );
     let mut files = BTreeMap::new();
     let descriptor = dir.join(&object.path);
     if descriptor.is_file() {
@@ -920,27 +799,6 @@ pub fn object_of_path(path: &str) -> Option<String> {
     (!name.is_empty()).then(|| format!("{kind}.{name}"))
 }
 
-/// Descriptor paths follow the same root/owned collection pairs as source_prefixes.
-/// Body XML under Ext is not a metadata descriptor.
-fn descriptor_path(path: &str) -> bool {
-    if path == "Configuration.xml" {
-        return true;
-    }
-    let Some(stem) = path.strip_suffix(".xml") else {
-        return false;
-    };
-    let parts = stem.split('/').collect::<Vec<_>>();
-    !parts.is_empty()
-        && parts.len() % 2 == 0
-        && parts.chunks(2).all(|pair| {
-            !pair[1].is_empty()
-                && ROOT_COLLECTIONS
-                    .iter()
-                    .chain(NESTED_COLLECTIONS)
-                    .any(|(folder, _)| *folder == pair[0])
-        })
-}
-
 /// A relative path as the export names files: `/`-separated, without `.`,
 /// `..` or a root.
 pub fn normalize_path(path: &str) -> Option<String> {
@@ -954,36 +812,6 @@ pub fn normalize_path(path: &str) -> Option<String> {
     Some(parts.join("/"))
 }
 
-/// Canonical platform-independent paths used by the agent and actual disk
-/// publication: no rooted paths, ambiguous Windows spellings or separators
-/// embedded in a component.
-pub(crate) fn safe_relative_export_path(path: &str) -> bool {
-    path.split('/').all(safe_source_component)
-}
-
-fn safe_source_component(component: &str) -> bool {
-    !component.is_empty()
-        && component != "."
-        && component != ".."
-        && !component.ends_with(['.', ' '])
-        && !component
-            .chars()
-            .any(|ch| ch.is_control() || "\\/:<>\"|?*".contains(ch))
-        && {
-            let stem = component
-                .split('.')
-                .next()
-                .unwrap_or_default()
-                .to_ascii_uppercase();
-            !matches!(
-                stem.as_str(),
-                "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
-            ) && !(stem.len() == 4
-                && (stem.starts_with("COM") || stem.starts_with("LPT"))
-                && matches!(stem.as_bytes()[3], b'1'..=b'9'))
-        }
-}
-
 // ---------------------------------------------------------------------------
 // One infobase's stored configuration, for an editor.
 
@@ -992,74 +820,22 @@ fn safe_source_component(component: &str) -> bool {
 /// it read is kept until the database's `versions` row changes.
 pub struct StoredConfiguration {
     source: ConfigSource,
-    rows_snapshot: Option<Arc<BTreeMap<String, Arc<Vec<u8>>>>>,
     platform: PlatformSpec,
     inventory: Option<Inventory>,
-    plain_active_inventory: bool,
     /// By full name, for the inventory's digest.
-    exports: HashMap<String, CachedExport>,
+    exports: HashMap<String, Arc<ObjectFiles>>,
     cached_bytes: usize,
-    addressed_export: Option<(String, Arc<ObjectFiles>)>,
-    main_configuration: bool,
-    main_view_cache: Option<Box<StoredConfiguration>>,
-}
-
-// Diagnostic-only reads may withhold files. Such a map cannot prove a deletion.
-struct CachedExport {
-    files: Arc<ObjectFiles>,
-    complete: bool,
-    /// Typed values checked on the exact bytes converted for this descriptor.
-    checked_descriptor: Option<String>,
 }
 
 impl StoredConfiguration {
     pub fn new(source: ConfigSource, platform: PlatformSpec) -> Self {
         Self {
             source,
-            rows_snapshot: None,
             platform,
             inventory: None,
-            plain_active_inventory: false,
             exports: HashMap::new(),
             cached_bytes: 0,
-            addressed_export: None,
-            main_configuration: false,
-            main_view_cache: None,
         }
-    }
-
-    /// Same engine and offline reader, with caller-confined immutable rows instead
-    /// of reopening source paths. `source` retains the operator's target identity.
-    pub(crate) fn from_rows_snapshot(
-        source: ConfigSource,
-        platform: PlatformSpec,
-        rows: BTreeMap<String, Arc<Vec<u8>>>,
-    ) -> Self {
-        let mut configuration = Self::new(source, platform);
-        configuration.rows_snapshot = Some(Arc::new(rows));
-        configuration
-    }
-
-    /// Separate cache/view for native main-state reads. Legacy active-state readers stay unchanged.
-    pub fn main_view(&self) -> Self {
-        let mut view = Self::new(self.source.clone(), self.platform);
-        view.rows_snapshot = self.rows_snapshot.clone();
-        view.main_configuration = true;
-        view
-    }
-
-    /// One session-owned main cache, separate from the legacy active-state cache.
-    /// Each operation still checks the main versions digest before using cached exports.
-    pub fn main_view_mut(&mut self) -> &mut Self {
-        if self.main_configuration {
-            return self;
-        }
-        if self.main_view_cache.is_none() {
-            self.main_view_cache = Some(Box::new(self.main_view()));
-        }
-        self.main_view_cache
-            .as_deref_mut()
-            .expect("initialized above")
     }
 
     pub fn source(&self) -> &ConfigSource {
@@ -1079,82 +855,31 @@ impl StoredConfiguration {
         let Self {
             source,
             inventory,
-            plain_active_inventory,
             exports,
             cached_bytes,
-            main_configuration,
             ..
         } = self;
-        let plain_active_sql = matches!(source, ConfigSource::Database { .. })
-            && !*main_configuration
-            && self.rows_snapshot.is_none();
         let run = |table: &ConfigTable<'_>| -> Result<T> {
-            if plain_active_sql
-                && *plain_active_inventory
-                && let Some(known) = inventory.as_mut()
-                && let Some(digest) = table.plain_active_versions_digest()?
-                && known.digest == digest
-            {
-                return body(known, table);
-            }
-            let (names, plain_active) = table.names_with_storage_view()?;
+            let names = table.names()?;
             let current = table
                 .rows(&BTreeSet::from(["versions".to_string()]))?
                 .get("versions")
                 .map(|bytes| sha256_hex(bytes));
-            let stale = match (inventory.as_ref(), current.as_deref()) {
+            let stale = match (inventory.as_ref(), current) {
                 (Some(known), Some(current)) => known.digest != current,
                 _ => true,
             };
-            let plain = plain_active_sql && plain_active;
-            if stale || plain != *plain_active_inventory {
+            if stale {
                 *inventory = Some(Inventory::read(table, names)?);
-                *plain_active_inventory = plain;
                 exports.clear();
                 *cached_bytes = 0;
             }
             body(inventory.as_mut().expect("read above"), table)
         };
-        if let Some(rows) = &self.rows_snapshot {
-            return crate::mssql_dump::with_memory_rows_table(rows, run);
-        }
         match source {
             ConfigSource::RowsDir(dir) => with_rows_dir_table(dir, run),
-            ConfigSource::FileDb(path) => crate::mssql_dump::with_file_db_table(path, run),
-            ConfigSource::Database { sql, database } => {
-                if *main_configuration {
-                    crate::mssql_dump::with_main_database_table(sql, database, run)
-                } else {
-                    with_database_table(sql, database, run)
-                }
-            }
+            ConfigSource::Database { sql, database } => with_database_table(sql, database, run),
         }
-    }
-
-    /// Native ConfigDumpInfo of the main configuration (completed ConfigSave
-    /// included), for native version status. Does not replace `status`, which
-    /// compares exported bytes with a source folder.
-    pub fn native_config_dump_info(&mut self) -> Result<Vec<u8>> {
-        self.native_config_dump_info_reusing(None)
-    }
-
-    fn native_config_dump_info_reusing(
-        &mut self,
-        reuse: Option<Arc<crate::mssql_dump::NativeInventoryReuse>>,
-    ) -> Result<Vec<u8>> {
-        let _engine = engine();
-        let mut args = export_args(&self.source, self.platform, Vec::new());
-        args.main_configuration = true;
-        let sql = match &self.source {
-            ConfigSource::Database { sql, .. } => Some(sql.clone()),
-            _ => None,
-        };
-        crate::mssql_dump::read_config_dump_info_reusing(
-            &args,
-            sql,
-            self.rows_snapshot.clone(),
-            reuse,
-        )
     }
 
     /// The children of a node of the tree (`None`: the configuration).
@@ -1200,28 +925,9 @@ impl StoredConfiguration {
         names: &[String],
         progress: Progress<'_>,
     ) -> Result<Vec<Arc<ObjectFiles>>> {
-        self.export_checked_unlocked(names, progress, false)
-    }
-
-    fn export_checked_unlocked(
-        &mut self,
-        names: &[String],
-        progress: Progress<'_>,
-        require_complete: bool,
-    ) -> Result<Vec<Arc<ObjectFiles>>> {
-        self.export_with_descriptor_check_unlocked(names, progress, require_complete, None)
-    }
-
-    fn export_with_descriptor_check_unlocked(
-        &mut self,
-        names: &[String],
-        progress: Progress<'_>,
-        require_complete: bool,
-        requested_descriptor: Option<&str>,
-    ) -> Result<Vec<Arc<ObjectFiles>>> {
         // The cache is looked at once the inventory is current: a changed
         // `versions` row empties it.
-        let (digest, resolved) = self.with_inventory(|inventory, table| {
+        let resolved = self.with_inventory(|inventory, table| {
             let mut resolved = Vec::new();
             for name in names {
                 let object = inventory.resolve(table, name)?;
@@ -1229,24 +935,12 @@ impl StoredConfiguration {
                 let version = inventory.version_of(&rows);
                 resolved.push((object, rows, version));
             }
-            Ok((inventory.digest.clone(), resolved))
+            Ok(resolved)
         })?;
-        // Only descriptor paths need this proof, including owned descriptors
-        // cached in their top-level owner's map. Modules/body XML keep their route.
-        let requested_descriptor = requested_descriptor.filter(|path| descriptor_path(path));
         let planned = resolved
             .into_iter()
             .map(|(object, rows, version)| {
-                let cached = self
-                    .exports
-                    .get(&object.full_name)
-                    .filter(|entry| !require_complete || entry.complete)
-                    .filter(|entry| {
-                        requested_descriptor.is_none()
-                            || entry.complete
-                            || entry.checked_descriptor.as_deref() == requested_descriptor
-                    })
-                    .map(|entry| entry.files.clone());
+                let cached = self.exports.get(&object.full_name).cloned();
                 (object, cached, rows, version)
             })
             .collect::<Vec<_>>();
@@ -1263,27 +957,7 @@ impl StoredConfiguration {
         if missing > 0 {
             let what = format!("export of {missing} objects ({} rows)", rows.len());
             progress(0, missing, &what);
-            let selected = planned
-                .iter()
-                .filter(|(_, cached, _, _)| cached.is_none())
-                .map(|(object, _, _, _)| object.full_name.clone())
-                .collect::<Vec<_>>();
-            files = self.export_rows(
-                rows,
-                require_complete.then_some(selected.as_slice()),
-                requested_descriptor,
-            )?;
-            if requested_descriptor.is_some() {
-                // Rendering and typed validation share raw row bytes. Also bind
-                // that proof to the versions that named this ObjectFiles map;
-                // never certify a conversion read after external publication.
-                self.with_inventory(|inventory, _| {
-                    if inventory.digest != digest {
-                        bail!("stored configuration changed during requested descriptor conversion; retry the read");
-                    }
-                    Ok(())
-                })?;
-            }
+            files = self.export_rows(rows)?;
             progress(missing, missing, &what);
         }
         let mut out = Vec::with_capacity(planned.len());
@@ -1303,28 +977,13 @@ impl StoredConfiguration {
                 version,
                 files: own,
             });
-            if let Some(previous) = self.exports.remove(&object.full_name) {
-                self.cached_bytes -= previous.files.files.values().map(Vec::len).sum::<usize>();
-            }
-            if self.addressed_export.as_ref().is_some_and(|(_, files)| {
-                self.cached_bytes + size + files.files.values().map(Vec::len).sum::<usize>()
-                    > CACHE_BYTES
-            }) {
-                self.addressed_export = None;
-            }
             if self.cached_bytes + size > CACHE_BYTES {
                 self.exports.clear();
                 self.cached_bytes = 0;
             }
             self.cached_bytes += size;
-            self.exports.insert(
-                object.full_name.clone(),
-                CachedExport {
-                    files: exported.clone(),
-                    complete: require_complete,
-                    checked_descriptor: requested_descriptor.map(str::to_owned),
-                },
-            );
+            self.exports
+                .insert(object.full_name.clone(), exported.clone());
             out.push(exported);
         }
         Ok(out)
@@ -1334,132 +993,32 @@ impl StoredConfiguration {
     /// ... --extract-metadata-xml --extract-module-text --no-binary-rows
     /// --platform <platform>` (with `--rows-dir` for a folder), files to a
     /// sink.
-    fn export_rows(
-        &self,
-        rows: BTreeSet<String>,
-        selected: Option<&[String]>,
-        requested_descriptor: Option<&str>,
-    ) -> Result<BTreeMap<String, Vec<u8>>> {
+    fn export_rows(&self, rows: BTreeSet<String>) -> Result<BTreeMap<String, Vec<u8>>> {
         if rows.is_empty() {
             return Ok(BTreeMap::new());
         }
-        let args = if let Some(selected) = selected {
-            // Keep the already-resolved recursive closure, including a shallow
-            // Configuration selection. Resolving the canonical objects again in
-            // the engine installs the SQL main overlay before selected reads.
-            let mut args = export_args(&self.source, self.platform, rows.into_iter().collect());
-            args.main_configuration = self.main_configuration;
-            args.objects = selected.to_vec();
-            args
-        } else {
-            self.view_export_args(rows)
-        };
+        let args = export_args(&self.source, self.platform, rows.into_iter().collect());
         let sink = Arc::new(MemorySink {
             root: PathBuf::from(MEMORY_ROOT),
             files: Mutex::new(BTreeMap::new()),
         });
         let sql = match &self.source {
-            ConfigSource::RowsDir(_) | ConfigSource::FileDb(_) => None,
+            ConfigSource::RowsDir(_) => None,
             ConfigSource::Database { sql, .. } => Some(sql.clone()),
         };
         crate::platform::note_export_platform(self.platform);
-        let hooks = DumpHooks {
-            rows_snapshot: self.rows_snapshot.clone(),
-            sql,
-            object_recursion: selected.map(|_| false),
-            select_objects: Some(stored_rows_selected),
-            native_versions: false,
-            sink: Some(sink.clone()),
-        };
-        let report = if selected.is_some() {
-            crate::mssql_dump::dump_config_with_selected_validation(&args, hooks)?
-        } else if let Some(path) = requested_descriptor {
-            crate::mssql_dump::dump_config_with_descriptor_validation(&args, hooks, path)?
-        } else {
-            dump_config_with(&args, hooks)?
-        };
-        if selected.is_some() {
-            report.ensure_selected_complete()?;
-        }
+        dump_config_with(
+            &args,
+            DumpHooks {
+                sql,
+                sink: Some(sink.clone()),
+            },
+        )?;
         let files = std::mem::take(&mut *sink.files.lock().unwrap_or_else(PoisonError::into_inner));
-        #[cfg(test)]
-        EXPORTED_FILE_PATHS.with(|paths| *paths.borrow_mut() = files.keys().cloned().collect());
         Ok(files)
     }
 
-    fn view_export_args(&self, rows: BTreeSet<String>) -> MssqlDumpConfigArgs {
-        let mut args = export_args(&self.source, self.platform, rows.into_iter().collect());
-        if self.main_configuration {
-            args.main_configuration = true;
-            // Selected SQL rows cannot reconstruct the completed ConfigSave overlay.
-            // Read the shared whole main view, then partition its files by object.
-            if matches!(self.source, ConfigSource::Database { .. }) {
-                args.file_names.clear();
-            }
-        }
-        args
-    }
-
-    /// Native DB-version evidence combined with the existing byte comparison.
-    /// Bracket all reads with the shared native inventory; external mutations
-    /// or a changed reference fail instead of attaching stale native evidence.
-    pub fn status_with_versions(
-        &mut self,
-        names: Option<&[String]>,
-        source_dir: &Path,
-        baseline_dir: &Path,
-        progress: Progress<'_>,
-    ) -> Result<VersionedObjectStatus> {
-        use crate::native_export_status::ConfigDumpInfoSnapshot;
-        if !self.main_configuration {
-            return self.main_view_mut().status_with_versions(
-                names,
-                source_dir,
-                baseline_dir,
-                progress,
-            );
-        }
-        let reference_path = baseline_dir.join("ConfigDumpInfo.xml");
-        if !fs::symlink_metadata(&reference_path)?.file_type().is_file() {
-            bail!("native status requires a regular ConfigDumpInfo.xml reference");
-        }
-        let reference_bytes = fs::read(&reference_path)?;
-        let reference = ConfigDumpInfoSnapshot::parse(&reference_bytes)?;
-        let before = self.native_config_dump_info()?;
-        let current = ConfigDumpInfoSnapshot::parse(&before)?;
-        crate::cancel::check()?;
-        let objects = {
-            let _engine = engine();
-            self.all_objects()?
-        };
-        let mut statuses = self.status(names, source_dir, progress)?;
-        crate::cancel::check()?;
-        if self.native_config_dump_info()? != before
-            || fs::read(&reference_path)? != reference_bytes
-        {
-            bail!("configuration or native reference changed during status comparison");
-        }
-        let native = current.compare(&reference);
-        version_status::attach(
-            &objects,
-            &current,
-            &native,
-            &sha256_hex(&reference_bytes),
-            &sha256_hex(&before),
-            &mut statuses,
-        );
-        Ok(VersionedObjectStatus {
-            objects: statuses,
-            full_required: native.full_required,
-            database_snapshot: sha256_hex(&before),
-            native_changes: native.changes,
-            native_owners: current.owners(),
-        })
-    }
-
-    /// Diagnostic conversion of selected objects in memory. Unsupported descriptors
-    /// or assets may be withheld while usable files are returned successfully.
-    /// Complete-result consumers must use [`Self::export_complete`] instead.
+    /// What the export writes for the objects, in memory.
     pub fn export(
         &mut self,
         names: &[String],
@@ -1469,151 +1028,19 @@ impl StoredConfiguration {
         self.export_unlocked(names, progress)
     }
 
-    /// Convert selected objects in memory, requiring semantic and descriptor/asset
-    /// completeness checks before returning any file maps. Diagnostic cache entries
-    /// are revalidated; the existing storage view and renderer are retained.
-    pub fn export_complete(
-        &mut self,
-        names: &[String],
-        progress: Progress<'_>,
-    ) -> Result<Vec<Arc<ObjectFiles>>> {
-        let _engine = engine();
-        self.export_checked_unlocked(names, progress, true)
-    }
-
     /// The export of the object a file belongs to, and the file's path as
     /// the export names it: `files.get(path)` is the file as the export
     /// writes it (`None`: it writes no such file). Nothing is written to
-    /// disk. A present requested descriptor is checked for typed semantic errors
-    /// on the same stored row bytes used to render it; independent files and
-    /// unsupported/missing files retain the diagnostic conversion semantics.
+    /// disk.
     pub fn read_file(&mut self, path: &str) -> Result<(Arc<ObjectFiles>, String)> {
-        self.read_file_addressed(path, None)
-    }
-
-    pub(crate) fn read_file_addressed(
-        &mut self,
-        path: &str,
-        object_id: Option<uuid::Uuid>,
-    ) -> Result<(Arc<ObjectFiles>, String)> {
         let path =
             normalize_path(path).ok_or_else(|| anyhow!("{path:?} is not a relative path"))?;
         let name = object_of_path(&path)
             .ok_or_else(|| anyhow!("{path} is not a file of a configuration object"))?;
         let _engine = engine();
-        if let Some(id) = object_id
-            && name.starts_with("CommonModule.")
-            && path.ends_with("/Ext/Module.bsl")
-            && let Some(exported) = self.read_addressed_common_module(&name, id)?
-        {
-            return Ok((exported, path));
-        }
-        let exported =
-            self.export_with_descriptor_check_unlocked(&[name], &|_, _, _| {}, false, Some(&path))?;
+        let exported = self.export_unlocked(&[name], &|_, _, _| {})?;
         let exported = exported.into_iter().next().expect("one object asked for");
-        if let Some(id) = object_id
-            && uuid::Uuid::parse_str(&exported.object.uuid).ok() != Some(id)
-        {
-            bail!("source/read objectId no longer owns the requested path");
-        }
         Ok((exported, path))
-    }
-
-    fn read_addressed_common_module(
-        &mut self,
-        name: &str,
-        id: uuid::Uuid,
-    ) -> Result<Option<Arc<ObjectFiles>>> {
-        let ConfigSource::Database { sql, database } = &self.source else {
-            return Ok(None);
-        };
-        if self.main_configuration || self.rows_snapshot.is_some() {
-            return Ok(None);
-        }
-        let Some(before) =
-            with_database_table(sql, database, |table| table.plain_active_versions_digest())?
-        else {
-            self.addressed_export = None;
-            return Ok(None);
-        };
-        if let Some((cached_digest, files)) = &self.addressed_export
-            && cached_digest == &before
-            && uuid::Uuid::parse_str(&files.object.uuid).ok() == Some(id)
-            && files.object.full_name.to_lowercase() == name.to_lowercase()
-        {
-            return Ok(Some(files.clone()));
-        }
-        let selected = with_database_table(sql, database, |table| {
-            let Some(mut names) = table.active_names_under(id)? else {
-                return Ok(None);
-            };
-            names.insert("versions".to_owned());
-            let mut inventory = Inventory::read(table, names)?;
-            if inventory.digest != before {
-                bail!("stored configuration changed during source/read; retry the read");
-            }
-            let object = inventory.resolve(table, name).map_err(|error| {
-                if error.is::<UnknownObject>() {
-                    anyhow!("source/read objectId no longer owns the requested path")
-                } else {
-                    error
-                }
-            })?;
-            if uuid::Uuid::parse_str(&object.uuid).ok() != Some(id) {
-                bail!("source/read objectId no longer owns the requested path");
-            }
-            use ibcmd_compiler_families::compiler::families::assets::{
-                SourceAssetRegistry, SourceAssetRole,
-            };
-
-            let rows = inventory.rows_of(table, &object)?;
-            let Some(module) = SourceAssetRegistry.route(&object.kind, SourceAssetRole::Module)
-            else {
-                return Ok(None);
-            };
-            let module_row = format!("{}{}", object.uuid, module.suffix());
-            if rows
-                .iter()
-                .any(|row| row != &object.uuid && row != &module_row)
-            {
-                return Ok(None);
-            }
-            let version = inventory.version_of(&rows);
-            let snapshot = table.rows(&rows)?;
-            if snapshot.len() != rows.len() {
-                bail!("stored configuration changed during source/read; retry the read");
-            }
-            Ok(Some((object, rows, version, snapshot)))
-        })?;
-        let Some((object, rows, version, snapshot)) = selected else {
-            return Ok(None);
-        };
-        // The descriptor and its module have no external conversion inputs.
-        // Render only the captured rows with the ordinary export writer.
-        let snapshot = snapshot
-            .into_iter()
-            .map(|(name, bytes)| (name, Arc::new(bytes)))
-            .collect();
-        let files = Self::from_rows_snapshot(self.source.clone(), self.platform, snapshot)
-            .export_rows(rows, None, None)?
-            .into_iter()
-            .filter(|(path, _)| object.owns_path(path))
-            .collect();
-        if with_database_table(sql, database, |table| table.plain_active_versions_digest())?
-            .as_ref()
-            != Some(&before)
-        {
-            bail!("stored configuration changed during source/read; retry the read");
-        }
-        let files = Arc::new(ObjectFiles {
-            object,
-            version,
-            files,
-        });
-        if self.cached_bytes + files.files.values().map(Vec::len).sum::<usize>() <= CACHE_BYTES {
-            self.addressed_export = Some((before, files.clone()));
-        }
-        Ok(Some(files))
     }
 
     /// Compares the objects (`None`: the whole configuration) with a source
@@ -1622,49 +1049,6 @@ impl StoredConfiguration {
         &mut self,
         names: Option<&[String]>,
         dir: &Path,
-        progress: Progress<'_>,
-    ) -> Result<Vec<ObjectStatus>> {
-        self.status_with_files(
-            names,
-            || folder_objects(dir),
-            |object| {
-                Ok(local_files(dir, object)?
-                    .into_iter()
-                    .map(|(path, file)| (path, StatusFile::Path(file)))
-                    .collect())
-            },
-            progress,
-        )
-    }
-
-    /// The same status semantics over caller-confined immutable source files.
-    /// This includes source-only paths and explicitly selected objects absent
-    /// from the base; no source pathname is reopened by the engine.
-    pub(crate) fn status_snapshot(
-        &mut self,
-        names: &[String],
-        files: &BTreeMap<String, Vec<u8>>,
-        progress: Progress<'_>,
-    ) -> Result<Vec<ObjectStatus>> {
-        self.status_with_files(
-            Some(names),
-            || Ok(Vec::new()),
-            |object| {
-                Ok(files
-                    .iter()
-                    .filter(|(path, _)| object.owns_path(path))
-                    .map(|(path, bytes)| (path.clone(), StatusFile::Bytes(bytes)))
-                    .collect())
-            },
-            progress,
-        )
-    }
-
-    fn status_with_files<'a>(
-        &mut self,
-        names: Option<&[String]>,
-        local_objects: impl FnOnce() -> Result<Vec<String>>,
-        mut local_files: impl FnMut(&StoredObject) -> Result<BTreeMap<String, StatusFile<'a>>>,
         progress: Progress<'_>,
     ) -> Result<Vec<ObjectStatus>> {
         let _engine = engine();
@@ -1687,7 +1071,7 @@ impl StoredConfiguration {
                     .iter()
                     .map(|object| object.full_name.to_lowercase())
                     .collect::<HashSet<_>>();
-                let absent = local_objects()?
+                let absent = folder_objects(dir)?
                     .into_iter()
                     .filter(|name| !known.contains(&name.to_lowercase()))
                     .collect();
@@ -1702,13 +1086,12 @@ impl StoredConfiguration {
         for (index, files) in exported.iter().enumerate() {
             progress(index + 1, exported.len(), &files.object.full_name);
             crate::cancel::check()?;
-            let local = local_files(&files.object)?;
+            let local = local_files(dir, &files.object)?;
             let mut status = ObjectStatus {
                 object: files.object.full_name.clone(),
                 kind: files.object.kind.clone(),
                 status: StatusKind::Same,
                 version: Some(files.version.clone()),
-                database_version_status: None,
                 changed: Vec::new(),
                 base_only: Vec::new(),
                 local_only: Vec::new(),
@@ -1716,8 +1099,10 @@ impl StoredConfiguration {
             for (path, bytes) in &files.files {
                 match local.get(path) {
                     None => status.base_only.push(path.clone()),
-                    Some(on_disk) => {
-                        if !on_disk.equals(&filesystem_expected_bytes(path, bytes))? {
+                    Some(file) => {
+                        let on_disk = fs::read(file)
+                            .with_context(|| format!("failed to read {}", file.display()))?;
+                        if &on_disk != bytes {
                             status.changed.push(path.clone());
                         }
                     }
@@ -1742,13 +1127,12 @@ impl StoredConfiguration {
         }
         for name in local_only_names {
             let object = folder_object(&name).ok_or_else(|| UnknownObject(name.clone()))?;
-            let local = local_files(&object)?;
+            let local = local_files(dir, &object)?;
             statuses.push(ObjectStatus {
                 object: name,
                 kind: object.kind,
                 status: StatusKind::NotInBase,
                 version: None,
-                database_version_status: None,
                 changed: Vec::new(),
                 base_only: Vec::new(),
                 local_only: local.into_keys().collect(),
@@ -1767,18 +1151,7 @@ impl StoredConfiguration {
         progress: Progress<'_>,
     ) -> Result<Vec<ObjectWrite>> {
         let _engine = engine();
-        let exported = self.export_checked_unlocked(names, progress, true)?;
-        for files in &exported {
-            ensure!(
-                safe_relative_export_path(&files.object.path)
-                    && safe_relative_export_path(&files.object.folder)
-                    && files
-                        .files
-                        .keys()
-                        .all(|path| safe_relative_export_path(path)),
-                "export contains a non-canonical source path"
-            );
-        }
+        let exported = self.export_unlocked(names, progress)?;
         fs::create_dir_all(dir).with_context(|| format!("failed to create {}", dir.display()))?;
         let mut writes = Vec::new();
         for (index, files) in exported.iter().enumerate() {
@@ -1800,11 +1173,8 @@ impl StoredConfiguration {
                 }
             }
             for (path, bytes) in &files.files {
-                let bytes = filesystem_expected_bytes(path, bytes);
                 let target = dir.join(path);
-                if local.contains_key(path)
-                    && fs::read(&target).is_ok_and(|old| old == bytes.as_ref())
-                {
+                if local.contains_key(path) && fs::read(&target).is_ok_and(|old| &old == bytes) {
                     write.unchanged += 1;
                     continue;
                 }
@@ -1812,7 +1182,7 @@ impl StoredConfiguration {
                     fs::create_dir_all(parent)
                         .with_context(|| format!("failed to create {}", parent.display()))?;
                 }
-                fs::write(&target, bytes.as_ref())
+                fs::write(&target, bytes)
                     .with_context(|| format!("failed to write {}", target.display()))?;
                 write.written.push(path.clone());
             }
@@ -1833,7 +1203,6 @@ fn export_args(
     file_names: Vec<String>,
 ) -> MssqlDumpConfigArgs {
     MssqlDumpConfigArgs {
-        chart_series_names: crate::mssql_dump::MoxelChartSeriesAutomaticName::Stored,
         sqlcmd: None,
         bcp_executable: None,
         runtime_journal: None,
@@ -1841,19 +1210,13 @@ fn export_args(
         sql_user: None,
         sql_pwd: None,
         sql_pwd_env: crate::settings::ENV_DB_PASSWORD.to_string(),
-        trust_server_certificate: false,
         database: source.database().to_string(),
         rows_dir: match source {
             ConfigSource::RowsDir(dir) => Some(dir.clone()),
-            ConfigSource::Database { .. } | ConfigSource::FileDb(_) => None,
+            ConfigSource::Database { .. } => None,
         },
-        file_infobase: match source {
-            ConfigSource::FileDb(path) => Some(path.clone()),
-            _ => None,
-        },
-        postgres: None,
-        postgres_snapshot: None,
         model_export: false,
+        legacy_export: false,
         output_dir: PathBuf::from(MEMORY_ROOT),
         overwrite: false,
         include_config_save: false,
@@ -1943,15 +1306,20 @@ fn prune_empty(folder: &Path) {
     }
 }
 
+/// Runs `operation` while no operation of this module runs: what else reads
+/// or writes through the export's process-wide state (a stage, whose guard
+/// exports in memory; a check of ConfigSave) takes its turn with them.
+pub fn exclusive<T>(operation: impl FnOnce() -> T) -> T {
+    let _engine = engine();
+    operation()
+}
+
 /// The source paths of an object by its full name, as `--path-prefix` of a
 /// stage takes them: `Catalogs/Банки` (its `.xml` and its folder),
 /// `Catalogs/Банки/Forms/Ф`; the configuration's `Configuration` and `Ext`.
 /// Needs no database: an object the folder adds has no row yet.
 pub fn source_prefixes(full_name: &str) -> Option<Vec<String>> {
     let parts = full_name.trim().split('.').collect::<Vec<_>>();
-    if parts.iter().any(|part| !safe_source_component(part)) {
-        return None;
-    }
     if parts.first()?.eq_ignore_ascii_case("Configuration") && parts.len() <= 2 {
         return Some(vec!["Configuration".to_string(), "Ext".to_string()]);
     }
@@ -1994,358 +1362,6 @@ pub fn require_database(source: &ConfigSource, what: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn immutable_snapshot_after_rebinding()
-    -> (StoredConfiguration, crate::test_scratch::TestScratch) {
-        use std::io::Read;
-        let root = crate::test_scratch::TestScratch::adopt(
-            std::env::temp_dir().join(format!("derived-snapshot-{}", uuid::Uuid::new_v4())),
-        );
-        let db = root.join("db");
-        fs::create_dir_all(&db).unwrap();
-        let fixture =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/file-infobase/tiny.1CD.gz");
-        let mut bytes = Vec::new();
-        flate2::read::GzDecoder::new(fs::File::open(fixture).unwrap())
-            .read_to_end(&mut bytes)
-            .unwrap();
-        fs::write(db.join("1Cv8.1CD"), bytes).unwrap();
-        let rows = exclusive(|| {
-            crate::mssql_dump::with_file_db_table(&db, |table| table.rows(&table.names()?))
-        })
-        .unwrap()
-        .into_iter()
-        .map(|(name, bytes)| (name, Arc::new(bytes)))
-        .collect();
-        let configuration = StoredConfiguration::from_rows_snapshot(
-            ConfigSource::FileDb(db.clone()),
-            crate::platform::parse("8.5.1").unwrap(),
-            rows,
-        );
-        fs::rename(db.join("1Cv8.1CD"), root.join("preserved.1CD")).unwrap();
-        fs::write(db.join("1Cv8.1CD"), b"replacement must never be opened").unwrap();
-        (configuration, root)
-    }
-
-    #[test]
-    fn native_module_filesystem_status_and_selected_exports_preserve_raw_memory() {
-        if isolated_snapshot_test(
-            "stored_objects::tests::native_module_filesystem_status_and_selected_exports_preserve_raw_memory",
-        ) {
-            return;
-        }
-        let (config, root) = immutable_snapshot_after_rebinding();
-        let raw = b"Procedure Smoke() Export\nEndProcedure\n";
-        let native = b"\xef\xbb\xbfProcedure Smoke() Export\r\nEndProcedure\r\n";
-        assert_eq!(raw.len(), 38);
-        assert_eq!(native.len(), 43);
-        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/file-infobase/tiny-xml/CommonModules/ФайловаяБазаПроверка/Ext/Module.bsl");
-        let fixture_text = fs::read(fixture).unwrap();
-        let mut rows = config.rows_snapshot.as_ref().unwrap().as_ref().clone();
-        let matching: Vec<_> = rows
-            .iter()
-            .filter_map(|(name, bytes)| {
-                let text = crate::module_blob::unpack_module_blob_text(bytes)
-                    .ok()
-                    .or_else(|| crate::module_blob::unpack_plain_text_module_body(bytes));
-                (text.as_deref() == Some(fixture_text.as_slice())).then(|| name.clone())
-            })
-            .collect();
-        assert_eq!(matching.len(), 1, "one exact synthetic module storage body");
-        rows.insert(
-            matching[0].clone(),
-            Arc::new(
-                crate::module_blob::pack_module_blob_bytes(raw, None, None)
-                    .unwrap()
-                    .blob,
-            ),
-        );
-        let mut config =
-            StoredConfiguration::from_rows_snapshot(config.source, config.platform, rows);
-        let names = vec!["CommonModule.ФайловаяБазаПроверка".to_owned()];
-        let progress = |_, _, _: &str| {};
-        let memory = config.export_complete(&names, &progress).unwrap().remove(0);
-        let module = memory
-            .files
-            .keys()
-            .find(|p| p.ends_with("Module.bsl"))
-            .unwrap()
-            .clone();
-        assert_eq!(memory.files[&module], raw);
-        assert_eq!(config.read_file(&module).unwrap().0.files[&module], raw);
-
-        let full = root.join("full-native");
-        let mut args = export_args(&config.source, config.platform, Vec::new());
-        args.output_dir = full.clone();
-        exclusive(|| {
-            dump_config_with(
-                &args,
-                DumpHooks {
-                    rows_snapshot: config.rows_snapshot.clone(),
-                    ..DumpHooks::default()
-                },
-            )
-        })
-        .unwrap();
-        assert_eq!(fs::read(full.join(&module)).unwrap(), native);
-        let status = config.status(Some(&names), &full, &progress).unwrap();
-        assert_eq!(
-            status[0].status,
-            StatusKind::Same,
-            "fresh full export is clean"
-        );
-
-        let stage = root.join("native-stage");
-        fs::create_dir(&stage).unwrap();
-        let plan = config
-            .prepare_editor_export(&names, false, &full, &stage, &progress)
-            .unwrap();
-        assert_eq!(fs::read(stage.join(&module)).unwrap(), native);
-        assert_eq!(
-            plan.expected[&module],
-            Some(format!("{:x}", Sha256::digest(native)))
-        );
-        let selected = root.join("selected-native");
-        config.export_into(&names, &selected, &progress).unwrap();
-        assert_eq!(fs::read(selected.join(&module)).unwrap(), native);
-        let again = config.export_into(&names, &selected, &progress).unwrap();
-        assert!(
-            again[0].written.is_empty(),
-            "native selected bytes stay unchanged"
-        );
-
-        fs::write(full.join(&module), raw).unwrap();
-        let status = config.status(Some(&names), &full, &progress).unwrap();
-        assert_eq!(
-            status[0].status,
-            StatusKind::Modified,
-            "actual raw disk bytes are not normalized"
-        );
-        assert_eq!(fs::read(full.join(&module)).unwrap(), raw);
-
-        let dirty = b"Procedure Smoke() Export\r\n// actual user edit\r\nEndProcedure\r\n";
-        fs::write(full.join(&module), dirty).unwrap();
-        let status = config.status(Some(&names), &full, &progress).unwrap();
-        assert_eq!(status[0].status, StatusKind::Modified);
-        assert!(status[0].changed.contains(&module));
-        let dirty_stage = root.join("dirty-stage");
-        fs::create_dir(&dirty_stage).unwrap();
-        let plan = config
-            .prepare_editor_export(&names, false, &full, &dirty_stage, &progress)
-            .unwrap();
-        assert_eq!(
-            plan.expected[&module],
-            Some(format!("{:x}", Sha256::digest(dirty)))
-        );
-        assert_eq!(
-            fs::read(full.join(&module)).unwrap(),
-            dirty,
-            "plan preserves exact dirty source"
-        );
-        assert_eq!(fs::read(dirty_stage.join(&module)).unwrap(), native);
-        assert_eq!(config.read_file(&module).unwrap().0.files[&module], raw);
-        // All synthetic fixtures are retained for inspection; no cleanup here.
-    }
-
-    fn isolated_snapshot_test(name: &str) -> bool {
-        const CHILD: &str = "IBCMD_DERIVED_SNAPSHOT_CHILD";
-        if std::env::var_os(CHILD).is_some() {
-            return false;
-        }
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", name, "--nocapture"])
-            .env(CHILD, "1")
-            .output()
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(
-            output.status.success() && stdout.contains("test result: ok. 1 passed; 0 failed;"),
-            "{stdout}\n{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        true
-    }
-
-    #[test]
-    fn derived_main_views_keep_immutable_rows_after_source_rebinding() {
-        if isolated_snapshot_test(
-            "stored_objects::tests::derived_main_views_keep_immutable_rows_after_source_rebinding",
-        ) {
-            return;
-        }
-        let (mut active, root) = immutable_snapshot_after_rebinding();
-        let children = active.children(None).unwrap();
-        let names = vec!["CommonModule.ФайловаяБазаПроверка".into()];
-        let progress = |_, _, _: &str| {};
-        let expected = active.export(&names, &progress).unwrap().remove(0);
-        let mut standalone = active.main_view();
-        assert_eq!(
-            serde_json::to_value(standalone.children(None).unwrap()).unwrap(),
-            serde_json::to_value(&children).unwrap()
-        );
-        let first = active
-            .main_view_mut()
-            .export(&names, &progress)
-            .unwrap()
-            .remove(0);
-        assert_eq!(first.files, expected.files);
-        assert!(
-            !Arc::ptr_eq(&first, &expected),
-            "main/active caches stay separate"
-        );
-        active.main_view_mut().children(None).unwrap();
-        let second = active
-            .main_view_mut()
-            .export(&names, &progress)
-            .unwrap()
-            .remove(0);
-        assert!(
-            Arc::ptr_eq(&first, &second),
-            "main cache keeps immutable export"
-        );
-        let nested = standalone
-            .main_view()
-            .export(&names, &progress)
-            .unwrap()
-            .remove(0);
-        assert_eq!(nested.files, expected.files);
-        assert_eq!(
-            fs::read(root.join("db/1Cv8.1CD")).unwrap(),
-            b"replacement must never be opened"
-        );
-    }
-
-    #[test]
-    fn native_inventory_keeps_immutable_rows_after_source_rebinding() {
-        if isolated_snapshot_test(
-            "stored_objects::tests::native_inventory_keeps_immutable_rows_after_source_rebinding",
-        ) {
-            return;
-        }
-        let (mut active, root) = immutable_snapshot_after_rebinding();
-        let inventory = active.native_config_dump_info().unwrap();
-        assert!(crate::native_export_status::ConfigDumpInfoSnapshot::parse(&inventory).is_ok());
-        assert_eq!(
-            active.main_view_mut().native_config_dump_info().unwrap(),
-            inventory
-        );
-        assert_eq!(
-            active.main_view().native_config_dump_info().unwrap(),
-            inventory
-        );
-        let source = root.join("source");
-        let stage = root.join("stage");
-        fs::create_dir(&source).unwrap();
-        fs::create_dir(&stage).unwrap();
-        let plan = active
-            .prepare_editor_export(
-                &["CommonModule.ФайловаяБазаПроверка".into()],
-                false,
-                &source,
-                &stage,
-                &|_, _, _| {},
-            )
-            .unwrap();
-        assert!(
-            !plan.files.is_empty(),
-            "snapshot supplies selected staged files"
-        );
-        assert!(plan.files.iter().any(|path| path.ends_with("Module.bsl")));
-        assert_eq!(
-            fs::read(root.join("db/1Cv8.1CD")).unwrap(),
-            b"replacement must never be opened"
-        );
-    }
-
-    #[test]
-    fn main_view_reuses_exports_separately_and_invalidates_on_versions_change() {
-        const CHILD: &str = "IBCMD_MAIN_VIEW_CACHE_TEST_CHILD";
-        if std::env::var_os(CHILD).is_none() {
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "stored_objects::tests::main_view_reuses_exports_separately_and_invalidates_on_versions_change", "--nocapture"])
-                .env(CHILD, "1").output().unwrap();
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            assert!(
-                stdout.contains("test result: ok. 1 passed; 0 failed;"),
-                "{stdout}"
-            );
-            return;
-        }
-        use std::io::{Read, Write};
-        let root = std::env::temp_dir().join(format!("main-view-cache-{}", uuid::Uuid::new_v4()));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
-        let db = root.join("db");
-        let rows_dir = root.join("rows");
-        fs::create_dir_all(&db).unwrap();
-        fs::create_dir(&rows_dir).unwrap();
-        let fixture =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/file-infobase/tiny.1CD.gz");
-        let mut bytes = Vec::new();
-        flate2::read::GzDecoder::new(fs::File::open(fixture).unwrap())
-            .read_to_end(&mut bytes)
-            .unwrap();
-        fs::write(db.join("1Cv8.1CD"), bytes).unwrap();
-        let rows = exclusive(|| {
-            crate::mssql_dump::with_file_db_table(&db, |table| table.rows(&table.names()?))
-        })
-        .unwrap();
-        for (name, bytes) in rows {
-            fs::write(rows_dir.join(format!("{name}__part0.bin")), bytes).unwrap();
-        }
-        let mut config = StoredConfiguration::new(
-            ConfigSource::RowsDir(rows_dir.clone()),
-            crate::platform::parse("8.5.1").unwrap(),
-        );
-        let names = vec!["CommonModule.ФайловаяБазаПроверка".into()];
-        let progress = |_, _, _: &str| {};
-        let first = config
-            .main_view_mut()
-            .export(&names, &progress)
-            .unwrap()
-            .remove(0);
-        // A different native tree request must keep the same owned export cache.
-        config.main_view_mut().children(None).unwrap();
-        let second = config
-            .main_view_mut()
-            .export(&names, &progress)
-            .unwrap()
-            .remove(0);
-        assert!(
-            Arc::ptr_eq(&first, &second),
-            "main exports survive between requests"
-        );
-        let active = config.export(&names, &progress).unwrap().remove(0);
-        assert!(
-            !Arc::ptr_eq(&first, &active),
-            "active and main exports cannot share their cache"
-        );
-        let versions_path = rows_dir.join("versions__part0.bin");
-        let stored = fs::read(&versions_path).unwrap();
-        let mut decoded = inflate_raw(&stored).unwrap_or(stored);
-        decoded.push(b' ');
-        let mut encoder =
-            flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
-        encoder.write_all(&decoded).unwrap();
-        fs::write(versions_path, encoder.finish().unwrap()).unwrap();
-        let refreshed = config
-            .main_view_mut()
-            .export(&names, &progress)
-            .unwrap()
-            .remove(0);
-        assert!(
-            !Arc::ptr_eq(&first, &refreshed),
-            "changed versions invalidates the retained main cache"
-        );
-        assert_eq!(first.files, refreshed.files);
-        assert!(!config.main_configuration);
-        eprintln!("retained fixture: {}", root.display());
-    }
 
     #[test]
     fn a_path_names_its_top_level_object() {
@@ -2439,7 +1455,3 @@ mod tests {
         );
     }
 }
-
-#[cfg(test)]
-#[path = "stored_objects/descriptor_read_tests.rs"]
-mod descriptor_read_tests;

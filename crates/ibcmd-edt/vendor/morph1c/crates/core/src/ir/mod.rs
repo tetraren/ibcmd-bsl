@@ -21,33 +21,34 @@
 //! * **Одна сущность — один тип** — объект моделируется РОВНО [`MetadataObject`],
 //!   без subset+union (§1.1).
 
-pub mod additional_indexes;
 pub mod form;
-pub mod semantic_view;
-pub mod source_extensions;
 pub mod value;
+pub mod source_extensions;
+pub mod semantic_view;
+pub mod additional_indexes;
 
 use serde::{Deserialize, Serialize};
 
 pub use form::{
-    AdditionalColumns, AutoCommandBar, ContextMenuBody, ControlKind, DOCUMENT_AUTO_TIME_DEFAULT,
-    DOCUMENT_USE_POSTING_MODE_DEFAULT, DcsAvailableValue, DcsCalculatedField,
-    DcsChoiceParameter, DcsCorValue, DcsField, DcsInputParameter, DcsItem, DcsListSettings,
-    DcsOrderExpression, DcsParamValue, DcsParameter,
-    DcsPresentation, DcsRightValue, DcsSelectionField, DcsSettingsGroup, DcsSettingsParameterValue,
-    DcsUseRestriction, DecoratorBody, DecoratorRef, DocumentFormInfo, DynamicListAttrExt,
-    DynamicListExt, FOLDERS_AND_ITEMS_DEFAULT, FontRef, FormBody, FormCiItem, FormCommand,
-    FormControlKind, FormDataAttribute, FormEvent, FormItem, FormParameter, FormRootExtInfo,
-    NamedFormBody, REPORT_FORM_AUTO, ReportFormInfo, TooltipBody,
+    AdditionalColumns, AutoCommandBar, ContextMenuBody, ControlKind, DcsAvailableValue,
+    DcsCalculatedField, DcsCorValue, DcsField, DcsItem, DcsListSettings, DcsOrderExpression,
+    DcsParamValue, DcsParameter, DcsPresentation,
+    DcsRightValue, DcsSelectionField, DcsSettingsGroup, DcsSettingsParameterValue, DcsUseRestriction,
+    DecoratorBody, DecoratorRef,
+    DocumentFormInfo, DynamicListAttrExt, DynamicListExt, FontRef, FormBody, FormCiItem,
+    FormCommand, FormControlKind, FormDataAttribute, FormEvent, FormItem, FormParameter,
+    FormRootExtInfo, NamedFormBody, ReportFormInfo, TooltipBody, DOCUMENT_AUTO_TIME_DEFAULT,
+    DOCUMENT_USE_POSTING_MODE_DEFAULT, FOLDERS_AND_ITEMS_DEFAULT, REPORT_FORM_AUTO,
 };
 // Платформенный ПОРЯДОК/идентичность форм-событий (`ir/form/event_order.rs`): общий обоим
 // формат-слоям — cf-реестр событий И Designer-`<Events>` сортируются ОДНИМ guid-ключом.
 pub use form::{
-    TABLE_EVENT_GUIDS, form_event_guid, merge_form_events, merge_table_events, table_event_guid,
+    form_event_guid, merge_form_events, merge_table_events, table_event_guid, TABLE_EVENT_GUIDS,
 };
 pub use value::{
     BlobRef, ColorStyle, DateFractions, FontFace, FontFlags, FontStyle, Lang, PropertyValue,
-    StyleValueSpec, Token, TypeQualifier, TypeRef, TypeSpec, ValueKind, ValueScalarKind, ValueSpec,
+    StyleValueSpec,
+    Token, TypeQualifier, TypeRef, TypeSpec, ValueKind, ValueScalarKind, ValueSpec,
 };
 
 // Adapter-local semantic serialization: projection-specific property enumeration
@@ -253,10 +254,6 @@ pub struct ConfigBlob {
     /// it only while the canonical bytes match the recorded complete model.
     #[serde(skip)]
     pub mobile_signature_lexical: Option<MobileSignatureLexical>,
-    /// The EDT source kept this sidecar as `Configuration.distr` (EDT 2026.1);
-    /// an EDT write spells it so again. Excluded from semantic fingerprints.
-    #[serde(skip)]
-    pub edt_distribution: bool,
 }
 
 /// Complete opaque directory resources owned by the root parent binary attachment.
@@ -416,15 +413,6 @@ pub struct Schedule {
     pub months: Vec<i64>,
     /// Вложенные детальные суточные расписания (рекурсия).
     pub daily_schedules: Vec<Schedule>,
-    /// SOURCE-ONLY: EDT-сайдкар записан current-EDT 2026.2 «РАЗРЕЖЕННО» — обязательные ранее
-    /// пять атрибутов корня (`beginDate`/`endDate`/`beginTime`/`endTime`/`completionTime`)
-    /// пишутся лишь при не-дефолте (ZUP-witness
-    /// `ВК_ЗакрытиеКвотДляИнвалидовНесовершеннолетних`: `<schedule:Schedule
-    /// daysRepeatPeriod="1" beginTime="01:00:00"/>`). `false` — прежний DENSE-флейвор (все
-    /// 45+258 витнессов SSL/ERP несут все пять). Только для byte-exact re-emit EDT-диалекта;
-    /// не входит в семантику/сериализацию (канон — [`Schedule::platform_default`]).
-    #[serde(skip)]
-    pub source_edt_sparse: bool,
 }
 
 /// Дата расписания в КАНОНЕ `YYYY-MM-DD` (общий текст обоих диалектов; cf кодирует её как
@@ -453,7 +441,6 @@ impl Schedule {
             week_days: Vec::new(),
             months: Vec::new(),
             daily_schedules: Vec::new(),
-            source_edt_sparse: false,
         }
     }
 }
@@ -691,64 +678,10 @@ pub struct HomePageItem {
 /// выводимы из канона (§1.6). cf-тело `<host>.b` — `formats_cf::cai_body`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientApplicationInterface {
-    /// Верхние области панелей в авторском порядке (`<top>`; cf-секция 1).
-    /// Область может повторяться: текущие EDT/Designer писатели выгружают
-    /// несколько `<top>` (witnessed ZUP: две области, DMIL 3.0.2.7).
-    pub top: Vec<CaiRegion>,
-    /// Левая области панелей в авторском порядке (`<left>`; cf-секция 3).
-    pub left: Vec<CaiRegion>,
-    /// Declared standard panel types, in platform order. Some native layouts omit ToolsPanel.
-    #[serde(
-        default = "standard_client_panel_names",
-        skip_serializing_if = "is_all_client_panels"
-    )]
-    pub available_panels: Vec<String>,
-    /// Observed EDT framing only; excluded from typed semantic fingerprints.
-    #[serde(skip)]
-    pub edt_lf: bool,
-}
-
-impl Default for ClientApplicationInterface {
-    fn default() -> Self {
-        Self {
-            top: Vec::new(),
-            left: Vec::new(),
-            available_panels: standard_client_panel_names(),
-            edt_lf: false,
-        }
-    }
-}
-
-pub fn standard_client_panel_names() -> Vec<String> {
-    STANDARD_CLIENT_PANELS
-        .iter()
-        .map(|(name, _)| (*name).to_owned())
-        .collect()
-}
-
-fn is_all_client_panels(panels: &[String]) -> bool {
-    panels
-        .iter()
-        .map(String::as_str)
-        .eq(STANDARD_CLIENT_PANELS.iter().map(|(name, _)| *name))
-}
-
-/// A region can contain a group or one direct panel; the shape is semantic.
-/// Untagged serialization retains the existing group IR representation.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum CaiRegion {
-    Group(CaiGroup),
-    Panel(CaiPanel),
-}
-
-impl CaiRegion {
-    pub fn panels(&self) -> &[CaiPanel] {
-        match self {
-            Self::Group(group) => &group.panels,
-            Self::Panel(panel) => std::slice::from_ref(panel),
-        }
-    }
+    /// Верхняя группа панелей (`<top>`; cf-секция 1).
+    pub top: Option<CaiGroup>,
+    /// Левая группа панелей (`<left>`; cf-секция 3).
+    pub left: Option<CaiGroup>,
 }
 
 /// Группа панелей интерфейса клиентского приложения (`<group id=…>` Designer /
@@ -770,13 +703,6 @@ pub struct CaiPanel {
     /// ИМЯ стандартной панели (`ToolsPanel`/`OpenedPanel`/`SectionPanel`/… — EDT-имя;
     /// Designer-`<uuid>` выводится по [`STANDARD_CLIENT_PANELS`]).
     pub name: String,
-    /// Явная недефолтная высота панели (`> 1`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub height: Option<u64>,
-    /// Наблюдённый Designer-фрейминг `<height>1</height>` (EDT опускает дефолт `1`);
-    /// исключён из семантического дайджеста, как `edt_lf`.
-    #[serde(skip)]
-    pub designer_default_height: bool,
 }
 
 /// Витнессированная таблица СТАНДАРТНЫХ ПАНЕЛЕЙ клиентского приложения
@@ -865,9 +791,6 @@ pub struct MetadataObject {
     /// сайдкара (witnessed: платформа тогда НЕ эмитит `.7` вовсе).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flowchart: Option<Vec<u8>>,
-    /// Referenced item pictures of `flowchart` (`<ItemName>/<FileName>` → raw bytes).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub flowchart_resources: Vec<(String, Vec<u8>)>,
     /// Командный интерфейс подсистемы (`Subsystem`) — канонический IR спутника
     /// `CommandInterface.cmi` (EDT) / `Ext/CommandInterface.xml` (Designer). Носится
     /// ОТДЕЛЬНО от `properties` (как `rights`/`xdto_schema` — это спутник, не спек-свойство):
@@ -1015,9 +938,6 @@ pub struct MetadataObject {
     /// Consulted only while the CURRENT typed Point is exactly (-1,-1).
     #[serde(skip)]
     pub picture_wrapper_sentinel_explicit: bool,
-    /// Current EDT DCS inter-element LF framing only; body values remain authoritative.
-    #[serde(skip)]
-    pub source_dcs_edt_lf: bool,
 }
 
 impl MetadataObject {
@@ -1034,7 +954,6 @@ impl MetadataObject {
             xdto_schema: None,
             ws_definition: None,
             flowchart: None,
-            flowchart_resources: Vec::new(),
             command_interface: None,
             picture: None,
             config_pictures: Vec::new(),
@@ -1061,7 +980,6 @@ impl MetadataObject {
             source_extensions: source_extensions::SourceExtensions::default(),
             metadata_picture_resource_commands: Vec::new(),
             picture_wrapper_sentinel_explicit: false,
-            source_dcs_edt_lf: false,
         }
     }
 
@@ -1117,14 +1035,6 @@ pub struct Template {
     /// байт-идентичными).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub resources: Vec<(String, Vec<u8>)>,
-    /// Source-only lexical framing of the template's verbatim sidecar
-    /// (`TextDocument` body / `HTMLDocument` page manifest): `true` when the EDT
-    /// source spelled every newline as a bare LF. Body values stay authoritative;
-    /// the facet only lets a same-dialect write reproduce the source framing
-    /// byte-for-byte instead of applying the dialect's CRLF export convention.
-    /// Excluded from serialization like other source-only wire facets.
-    #[serde(skip)]
-    pub source_edt_lf: bool,
 }
 
 /// Корень семантического IR — конфигурация как поток объектов (§1.1

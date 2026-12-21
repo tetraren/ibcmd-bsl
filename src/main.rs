@@ -1,14 +1,9 @@
 use std::collections::BTreeMap;
-use std::ffi::OsString;
-use std::io::Write;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 
 use anyhow::{Result, anyhow};
 use clap::{ArgMatches, CommandFactory, FromArgMatches};
 use ibcmd_rs::cli::{Cli, Commands};
 use ibcmd_rs::commands::platform::PlatformFlag;
-use ibcmd_rs::error_report::{self, ReportConfig};
 use ibcmd_rs::plan::SourceDiffSignatureOptions;
 
 /// mimalloc instead of the Windows process heap: the export's workers allocate
@@ -17,180 +12,25 @@ use ibcmd_rs::plan::SourceDiffSignatureOptions;
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-fn write_stdout_str(text: &str) {
-    let mut stdout = std::io::stdout().lock();
-    match stdout.write_all(text.as_bytes()) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => {}
-        Err(error) => panic!("failed printing to stdout: {error}"),
-    }
-}
-
-fn write_stdout_line(args: std::fmt::Arguments<'_>) {
-    let mut stdout = std::io::stdout().lock();
-    match writeln!(stdout, "{args}") {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => {}
-        Err(error) => panic!("failed printing to stdout: {error}"),
-    }
-}
-
-fn is_stdout_broken_pipe_message(message: &str) -> bool {
-    if !message.contains("failed printing to stdout:") {
-        return false;
-    }
-    let lower = message.to_ascii_lowercase();
-    lower.contains("broken pipe")
-        || lower.contains("pipe is being closed")
-        || lower.contains("pipe has been ended")
-        || lower.contains("(os error 32)")
-        || lower.contains("(os error 109)")
-        || lower.contains("(os error 232)")
-}
-
-fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> Option<&str> {
-    if let Some(s) = payload.downcast_ref::<&str>() {
-        Some(s)
-    } else if let Some(s) = payload.downcast_ref::<String>() {
-        Some(s.as_str())
-    } else {
-        None
-    }
-}
-
-macro_rules! println {
-    () => {
-        write_stdout_line(format_args!(""))
-    };
-    ($($arg:tt)*) => {
-        write_stdout_line(format_args!($($arg)*))
-    };
-}
-
 /// The commands walk deeply nested sources (form item trees, brace bodies) on
 /// the calling thread, whose default stack on Windows is 1 MiB; they run on a
 /// thread with room for the deepest of them instead.
 fn main() -> Result<()> {
     const STACK_BYTES: usize = 256 * 1024 * 1024;
-    let started_at = std::time::Instant::now();
-    let raw_os_args: Vec<OsString> = std::env::args_os().collect();
-    let (cli_args, cli_report_flags) = error_report::strip_global_report_args(raw_os_args);
-    let report_config = error_report::resolve_config(&cli_report_flags);
-    let raw_args: Vec<String> = cli_args
-        .iter()
-        .map(|arg| arg.to_string_lossy().into_owned())
-        .collect();
-
-    let captured_panic: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-    let broken_pipe_panic = Arc::new(AtomicBool::new(false));
-    let capture_report = report_config.enabled || report_config.telemetry_enabled;
-    {
-        let slot = Arc::clone(&captured_panic);
-        let broken_pipe = Arc::clone(&broken_pipe_panic);
-        let prev = std::panic::take_hook();
-        std::panic::set_hook(Box::new(move |info| {
-            let rendered = info.to_string();
-            if is_stdout_broken_pipe_message(&rendered) {
-                broken_pipe.store(true, Ordering::SeqCst);
-                return;
-            }
-            if capture_report {
-                let bt = std::backtrace::Backtrace::force_capture();
-                if let Ok(mut guard) = slot.lock() {
-                    *guard = Some(format!("{info}\n\nBacktrace:\n{bt}"));
-                }
-            }
-            prev(info);
-        }));
-    }
-
-    let thread_raw_args = raw_args.clone();
-    let thread_report_config = report_config.clone();
-    let joined = std::thread::Builder::new()
+    std::thread::Builder::new()
         .name("ibcmd-rs".to_string())
         .stack_size(STACK_BYTES)
-        .spawn(move || {
-            run(
-                cli_args,
-                &thread_raw_args,
-                &thread_report_config,
-                started_at,
-            )
-        })
+        .spawn(run)
         .map_err(|error| anyhow::anyhow!("failed to start the command thread: {error}"))?
-        .join();
-
-    match joined {
-        Ok(Ok(())) => {
-            error_report::handle_success(&report_config, &raw_args, None, started_at.elapsed());
-            Ok(())
-        }
-        Ok(Err(error)) => {
-            error_report::handle_failure(
-                &report_config,
-                &raw_args,
-                None,
-                1,
-                false,
-                &format!("{error:#}"),
-                started_at.elapsed(),
-            );
-            Err(error)
-        }
-        Err(panic) => {
-            if broken_pipe_panic.load(Ordering::SeqCst)
-                || panic_payload_message(panic.as_ref()).is_some_and(is_stdout_broken_pipe_message)
-            {
-                return Ok(());
-            }
-            if report_config.enabled || report_config.telemetry_enabled {
-                let details = captured_panic
-                    .lock()
-                    .ok()
-                    .and_then(|mut g| g.take())
-                    .unwrap_or_else(|| {
-                        panic_payload_message(panic.as_ref())
-                            .unwrap_or("command thread panicked")
-                            .to_owned()
-                    });
-                error_report::handle_failure(
-                    &report_config,
-                    &raw_args,
-                    None,
-                    101,
-                    true,
-                    &details,
-                    started_at.elapsed(),
-                );
-            }
-            std::panic::resume_unwind(panic)
-        }
-    }
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }
 
-fn exit_clap_error(error: clap::Error) -> ! {
-    let rendered = error.render().to_string();
-    let code = error.exit_code();
-    if error.use_stderr() {
-        let _ = std::io::stderr().write_all(rendered.as_bytes());
-    } else {
-        write_stdout_str(&rendered);
-    }
-    std::process::exit(code);
-}
-
-fn run(
-    cli_args: Vec<OsString>,
-    raw_args: &[String],
-    report_config: &ReportConfig,
-    started_at: std::time::Instant,
-) -> Result<()> {
+fn run() -> Result<()> {
     // Parsed through the matches, which the settings of the database commands
     // read to tell a given flag from its default.
-    let matches = Cli::command()
-        .try_get_matches_from(cli_args)
-        .unwrap_or_else(|error| exit_clap_error(error));
-    let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|error| exit_clap_error(error));
+    let matches = Cli::command().get_matches();
+    let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|error| error.exit());
     let subcommand = matches
         .subcommand()
         .map(|(_, matches)| matches.clone())
@@ -218,84 +58,42 @@ fn run(
                 Ok(_) => println!("{rendered}"),
                 Err(_) => {
                     eprintln!("{rendered}");
-                    error_report::handle_json_failure(
-                        report_config,
-                        raw_args,
-                        Some("convert"),
-                        &rendered,
-                        started_at.elapsed(),
-                    );
                     std::process::exit(2);
                 }
             }
         }
-        Commands::Cf(args) => match ibcmd_rs::commands::cf::run(args) {
-            Ok(report) => println!("{}", serde_json::to_string_pretty(&report)?),
-            Err(error) => {
-                let rendered = serde_json::to_string_pretty(error.report())
-                    .unwrap_or_else(|_| "{\"schema_version\":1,\"command\":\"cf\",\"ok\":false,\"errors\":[{\"code\":\"report_serialization_failed\",\"message\":\"failed to serialize CF error report\"}]}".to_owned());
-                eprintln!("{rendered}");
-                error_report::handle_json_failure(
-                    report_config,
-                    raw_args,
-                    None,
-                    &rendered,
-                    started_at.elapsed(),
-                );
-                std::process::exit(2);
-            }
-        },
-        Commands::Translate(args) => {
-            let json = args.json;
-            let report = ibcmd_rs::commands::translate::run(&args);
-            if json {
-                println!("{}", serde_json::to_string_pretty(&report)?);
-            } else {
-                print!("{report}");
-            }
-            if !report.ok {
-                let details =
-                    serde_json::to_string_pretty(&report).unwrap_or_else(|_| report.to_string());
-                error_report::handle_failure(
-                    report_config,
-                    raw_args,
-                    Some("translate"),
-                    2,
-                    false,
-                    &details,
-                    started_at.elapsed(),
-                );
-                std::process::exit(2);
+        Commands::Cf(args) => {
+            let stream_stdout = matches!(
+                &args.command,
+                ibcmd_rs::cli::CfCommands::Export(export_args) if export_args.stream_stdout
+            );
+            match ibcmd_rs::commands::cf::run(args) {
+                Ok(report) if stream_stdout => {
+                    use std::io::Write;
+                    let json = serde_json::to_vec(&report)?;
+                    let len = u32::try_from(json.len())
+                        .map_err(|_| anyhow!("export report exceeds u32 length"))?;
+                    let mut stdout = std::io::stdout().lock();
+                    stdout.write_all(&[2u8])?;
+                    stdout.write_all(&len.to_le_bytes())?;
+                    stdout.write_all(&json)?;
+                    stdout.flush()?;
+                }
+                Ok(report) => println!("{}", serde_json::to_string_pretty(&report)?),
+                Err(error) => {
+                    let rendered = serde_json::to_string_pretty(error.report())
+                        .unwrap_or_else(|_| "{\"schema_version\":1,\"command\":\"cf\",\"ok\":false,\"errors\":[{\"code\":\"report_serialization_failed\",\"message\":\"failed to serialize CF error report\"}]}".to_owned());
+                    eprintln!("{rendered}");
+                    std::process::exit(2);
+                }
             }
         }
         // The platform ibcmd's modes: its syntax, its messages, its exit codes.
-        Commands::Infobase(args) => {
-            let code = ibcmd_rs::dropin::run_infobase(&args.args);
-            if code == 0 {
-                error_report::handle_success(report_config, raw_args, None, started_at.elapsed());
-            } else {
-                let (recorded_cmd, recorded_msg) = error_report::take_recorded_error()
-                    .unwrap_or_else(|| (None, format!("infobase command exited with code {code}")));
-                error_report::handle_failure(
-                    report_config,
-                    raw_args,
-                    recorded_cmd.as_deref(),
-                    code,
-                    false,
-                    &recorded_msg,
-                    started_at.elapsed(),
-                );
-            }
-            std::process::exit(code);
-        }
+        Commands::Infobase(args) => std::process::exit(ibcmd_rs::dropin::run_infobase(&args.args)),
         Commands::Help(args) => std::process::exit(ibcmd_rs::dropin::run_help(&args.args)),
         Commands::Server(_) => std::process::exit(ibcmd_rs::dropin::run_other_mode("server")),
-        Commands::Mcp(args) => ibcmd_rs::mcp::run(args)?,
-        Commands::EditorSqlStageWorker => ibcmd_rs::server::run_sql_stage_worker()?,
         Commands::Serve(_) => std::process::exit(ibcmd_rs::server::run_stdio()),
-        Commands::Agent(args) => std::process::exit(ibcmd_rs::server::run_agent(args)?),
         Commands::Objects(args) => ibcmd_rs::commands::objects::run(args)?,
-        Commands::ReportUpload(args) => ibcmd_rs::repro_upload::run_cli_upload(&args)?,
         Commands::Eventlog(_) => std::process::exit(ibcmd_rs::dropin::run_other_mode("eventlog")),
         Commands::Config(_) => std::process::exit(ibcmd_rs::dropin::run_other_mode("config")),
         Commands::Extension(_) => std::process::exit(ibcmd_rs::dropin::run_other_mode("extension")),
@@ -798,15 +596,7 @@ fn run(
             if let Some(output) = args.output {
                 ibcmd_rs::compatibility::write_compatibility_report(&report, &output)?;
             } else {
-                use std::io::{self, Write};
-
-                let json = serde_json::to_string_pretty(&report)?;
-                // A preview reader may close the pipe after the first line.
-                if let Err(error) = writeln!(io::stdout().lock(), "{json}")
-                    && error.kind() != io::ErrorKind::BrokenPipe
-                {
-                    return Err(error.into());
-                }
+                println!("{}", serde_json::to_string_pretty(&report)?);
             }
         }
         #[cfg(feature = "platform-oracle")]
@@ -845,10 +635,6 @@ fn run(
                     );
                 }
             }
-        }
-        Commands::ExtensionFirstInstallCheck(args) => {
-            let report = ibcmd_rs::dropin::extension_first_install::check(&args)?;
-            println!("{}", serde_json::to_string_pretty(&report)?);
         }
         Commands::MssqlDumpExtension(mut args) => {
             ibcmd_rs::settings::commands::prepare_dump_extension(&mut args, subcommand)?;
@@ -931,15 +717,6 @@ fn run(
         }
         Commands::MssqlConfigApply(args) => {
             ibcmd_rs::mssql_config_apply::run_command(&args)?;
-        }
-        Commands::MssqlConfigRecover(args) => {
-            ibcmd_rs::mssql_config_recover::run(&args)?;
-        }
-        Commands::PostgresConfigRecover(args) => {
-            ibcmd_rs::postgres_config_recover::run(&args, false)?;
-        }
-        Commands::PostgresConfigFinalize(args) => {
-            ibcmd_rs::postgres_config_recover::run(&args, true)?;
         }
         Commands::MssqlApplySourceChange(mut args) => {
             ibcmd_rs::settings::commands::prepare_apply_source_change(&mut args, subcommand)?;

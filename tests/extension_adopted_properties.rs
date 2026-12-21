@@ -4,7 +4,7 @@
 //! those whose index has that bit set
 //! (`_onecdec/make_adopted_properties_fixture.py`).
 
-use crate::common;
+mod common;
 
 use std::{fs, path::Path};
 

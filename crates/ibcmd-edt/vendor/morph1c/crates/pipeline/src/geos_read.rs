@@ -107,7 +107,6 @@ pub fn attach_geoschema_bodies(
         name: obj.name.clone(),
         properties: Vec::new(),
         body: Some(canonical),
-        source_edt_lf: false,
     });
     Ok(())
 }
@@ -176,7 +175,6 @@ fn attach_child_geoschema_bodies(
             name: child.name.clone(),
             properties: Vec::new(),
             body: Some(canonical),
-            source_edt_lf: false,
         });
     }
     Ok(())

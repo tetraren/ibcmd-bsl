@@ -535,7 +535,7 @@ pub fn decode_source_metadata_envelope_with_policy(
     }
     let references: &[&str] = match family.as_str() {
         "Subsystem" => &["Subsystem"],
-        "ExternalDataSource" => &["Table", "Cube"],
+        "ExternalDataSource" => &["Table"],
         "FilterCriterion" => &["Form"],
         "CalculationRegister" => &["Form", "Template", "Recalculation"],
         "Catalog"
@@ -649,7 +649,6 @@ fn decode_configuration_envelope_with_policy(
             "ExternalDataSource",
             "IntegrationService",
             "PaletteColor",
-            "WebSocketClient",
         ],
         shape_policy,
     )
@@ -3148,7 +3147,6 @@ mod tests {
             ("Subsystem", "Subsystem"),
             ("CalculationRegister", "Recalculation"),
             ("ExternalDataSource", "Table"),
-            ("ExternalDataSource", "Cube"),
             ("FilterCriterion", "Form"),
         ] {
             let source = format!(

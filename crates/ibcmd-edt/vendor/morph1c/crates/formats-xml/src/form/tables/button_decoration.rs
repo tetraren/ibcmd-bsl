@@ -292,14 +292,6 @@ pub(crate) static BUTTON_BODY: &[FieldProj] = &[
         Policy::Symmetric,
     ),
     fp(
-        bt::F_TOOL_TIP,
-        "toolTip",
-        "ToolTip",
-        Region::Body,
-        Codec::Localized,
-        Policy::Symmetric,
-    ),
-    fp(
         bt::F_TOOL_TIP_REPRESENTATION,
         "toolTipRepresentation",
         "ToolTipRepresentation",
@@ -779,14 +771,6 @@ pub(crate) static PICTURE_DECORATION_EXT: &[FieldProj] = &[
 /// `label_decoration().properties`, поэтому телу нужен СОБСТВЕННЫЙ срез. Порядок строк = канон-порядок
 /// тела подсказки, общий обоим форматам (⇒ X-структурность) — совпадает с геометрией [`DECORATION_BODY`].
 pub(crate) static TOOLTIP_BODY: &[FieldProj] = &[
-    fp(
-        ld::F_TOOL_TIP,
-        "toolTip",
-        "ToolTip",
-        Region::Body,
-        Codec::Localized,
-        Policy::Symmetric,
-    ),
     fp(
         ld::F_WIDTH,
         "width",

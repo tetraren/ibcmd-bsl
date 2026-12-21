@@ -8,7 +8,7 @@
 //! edt+designer). Resource == Attribute по набору; Dimension = базовый + 4 поля
 //! (master/mainFilter/denyIncompleteValues/typeReductionMode), заводимые его спеком.
 
-use crate::ir::value::{PropertyValue, Token, ValueKind, undefined_value};
+use crate::ir::value::{PropertyValue, Token, ValueKind};
 use crate::ir::FieldId;
 use crate::spec::common::{FieldSpec, Normalize};
 
@@ -96,8 +96,6 @@ pub const F_MAIN_FILTER: FieldId = FieldId(29);
 pub const F_DENY_INCOMPLETE_VALUES: FieldId = FieldId(30);
 /// `typeReductionMode` (Dimension) — Default TransformValues.
 pub const F_TYPE_REDUCTION_MODE: FieldId = FieldId(31);
-/// `binaryDataStorageLocationUse` (Resource, 8.3.26+) — sparse Enum, Default `""` (absent).
-pub const F_BINARY_DATA_STORAGE_LOCATION_USE: FieldId = FieldId(32);
 
 fn empty_str() -> PropertyValue {
     PropertyValue::Str(String::new())
@@ -126,9 +124,7 @@ fn s_empty(id: FieldId, name: &'static str) -> FieldSpec {
 /// minValue/maxValue/fillValue — required Value (всегда present). minValue/maxValue —
 /// всегда Undefined; fillValue варьируется.
 fn val_required(id: FieldId, name: &'static str) -> FieldSpec {
-    // Sparse current-EDT writers omit the default Undefined value; older writers emit
-    // it explicitly. Tolerate the omission on read without changing the write shape.
-    FieldSpec::required(id, name, ValueKind::Value).tolerating_absent(undefined_value())
+    FieldSpec::required(id, name, ValueKind::Value)
 }
 
 /// Базовый набор полей (Resource/Attribute), в каноническом DENSE-порядке Designer.

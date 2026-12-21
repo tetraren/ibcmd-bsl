@@ -3,9 +3,10 @@
 //!
 //! The exporter's `rewrite_help_links` turns the stored page into the file:
 //! storage links become readable names, the attachment folder loses its
-//! storage prefix and CRLF becomes LF. The Help reader also normalizes
-//! supported complete HTML documents. This is the inverse of the link
-//! rewrite and checks the stored page against its expected export bytes.
+//! storage prefix and CRLF becomes LF. This is its inverse, and the page it
+//! returns is checked by running that same reader over it: a page the reader
+//! would not turn back into the very file it came from is refused rather than
+//! stored.
 //!
 //! Names resolve against the source tree. A link to an object the tree does
 //! not have is stored as the file spells it, which is what the platform
@@ -46,13 +47,6 @@ impl HtmlPageOwner {
     }
 }
 
-/// Checks the final LF that a complete canonical Help document loses on
-/// native export. All bytes inside the document must still match.
-pub(crate) fn help_html_source_input_equal(source: &[u8], exported: &[u8]) -> bool {
-    source.strip_suffix(b"\n") == Some(exported)
-        && crate::mssql_dump::normalize_help_html(source.to_vec(), |_| false) == exported
-}
-
 /// The bytes the platform stores for a page the export wrote as `page`.
 ///
 /// Only an attribute value is rewritten, and only one spelled exactly the way
@@ -61,7 +55,6 @@ pub(crate) fn help_html_source_input_equal(source: &[u8], exported: &[u8]) -> bo
 /// and `_files/<name>`. Everything else -- a raw `../id…` link the platform left
 /// unresolved, a `_/Help` it stored literally -- is copied through. A page that
 /// is not UTF-8 is stored as it is, which is also how the exporter writes it.
-/// A supported complete Help page reads back in its canonical HTML form.
 ///
 /// Measured with `audit-help-writer`: every help and `HTMLDocument` template
 /// of БСП (642) and ERP УХ (6 446) is written without a refusal and reads back
@@ -71,20 +64,6 @@ pub fn html_page_storage_bytes(
     owner: HtmlPageOwner,
     source: Option<&MetadataSourceContext>,
 ) -> Result<Vec<u8>> {
-    html_page_storage_bytes_with_attachments(page, owner, source, |_| false)
-}
-
-pub(crate) fn html_page_storage_bytes_with_attachments(
-    page: &[u8],
-    owner: HtmlPageOwner,
-    source: Option<&MetadataSourceContext>,
-    has_attachment: impl Fn(&str) -> bool,
-) -> Result<Vec<u8>> {
-    let external_owner = match owner {
-        HtmlPageOwner::Help => source.and_then(MetadataSourceContext::external_help_owner),
-        HtmlPageOwner::Template => None,
-    };
-    let source = source.map(|source| source as &dyn MetadataSource);
     let Ok(text) = std::str::from_utf8(page) else {
         return Ok(page.to_vec());
     };
@@ -103,15 +82,7 @@ pub(crate) fn html_page_storage_bytes_with_attachments(
         let value_end = value_start + value_length;
         stored.push_str(&text[offset..value_start]);
         let value = &text[value_start..value_end];
-        match storage_attribute_value(
-            &text,
-            value_start,
-            value,
-            owner,
-            source,
-            external_owner,
-            &mut names,
-        )? {
+        match storage_attribute_value(&text, value_start, value, owner, source, &mut names)? {
             Some(rewritten) => stored.push_str(&rewritten),
             None => stored.push_str(value),
         }
@@ -120,15 +91,7 @@ pub(crate) fn html_page_storage_bytes_with_attachments(
     }
     stored.push_str(&text[offset..]);
 
-    let mut read_back = crate::mssql_dump::rewrite_help_links(stored.as_bytes(), &names);
-    let expected;
-    let page = if owner == HtmlPageOwner::Help {
-        read_back = crate::mssql_dump::normalize_help_html(read_back, &has_attachment);
-        expected = crate::mssql_dump::normalize_help_html(page.to_vec(), has_attachment);
-        expected.as_slice()
-    } else {
-        page
-    };
+    let read_back = crate::mssql_dump::rewrite_help_links(stored.as_bytes(), &names);
     if read_back != page {
         let at = read_back
             .iter()
@@ -155,8 +118,7 @@ fn storage_attribute_value(
     value_start: usize,
     value: &str,
     owner: HtmlPageOwner,
-    source: Option<&dyn MetadataSource>,
-    external_owner: Option<&str>,
+    source: Option<&MetadataSourceContext>,
     names: &mut BTreeMap<String, String>,
 ) -> Result<Option<String>> {
     if let Some(rest) = value.strip_prefix("_files/") {
@@ -168,7 +130,7 @@ fn storage_attribute_value(
         if let Some(index) = crate::mssql_dump::help_standard_picture_negative_index(value) {
             return Ok(Some(format!("../../mdpicture/idn-{index}")));
         }
-        let uuid = ibcmd_1c_vocab::standard_picture_uuid(value)
+        let uuid = crate::mssql_dump::standard_picture_uuid(value)
             .ok_or_else(|| anyhow!("help picture `{value}` names no known standard picture"))?;
         return Ok(Some(format!(
             "../../mdpicture/id{uuid}/{PICTURE_VARIANT_ID}"
@@ -205,31 +167,14 @@ fn storage_attribute_value(
         }
         _ => return Ok(None),
     };
-    // The staged object exists under its internal name only to compile the
-    // EPF/ERF. Its literal internal links must not bind to that synthetic
-    // object. An explicitly external link, however, names it by UUID.
-    let lookup = if let Some(owner) = external_owner {
-        let belongs = |name: &str| {
-            name == owner || name.strip_prefix(owner).is_some_and(|s| s.starts_with('.'))
-        };
-        if belongs(reference) {
-            return Ok(None);
-        }
-        reference
-            .strip_prefix("External")
-            .filter(|name| belongs(name))
-            .unwrap_or(reference)
-    } else {
-        reference
-    };
-    if !is_stored_link_anchor(text, value_start) || !is_help_link_reference(lookup) {
+    if !is_stored_link_anchor(text, value_start) || !is_help_link_reference(reference) {
         return Ok(None);
     }
     // A link to an object the configuration does not have is stored as the
     // readable name itself: all 89 ERP УХ helps that link one (`Subsystem.
     // ЦеныИСкидки/Help`, a form of a business process the tree lacks) hold it
     // verbatim, exactly like the `_/Help` that is no reference at all.
-    match help_reference(source, lookup, "help link")? {
+    match help_reference(source, reference, "help link")? {
         HelpReference::Resolved(uuid) => {
             names.insert(uuid.clone(), reference.to_string());
             Ok(Some(format!("../id{uuid}/{document}{fragment}")))
@@ -254,8 +199,16 @@ fn is_stored_link_anchor(text: &str, value_start: usize) -> bool {
             .is_some_and(|tag| text[tag + 1..].starts_with('a'))
 }
 
+/// What a readable reference names in the source tree.
+#[derive(Clone, Debug)]
+pub(super) enum HelpReference {
+    Resolved(String),
+    /// No file of the tree declares it: the configuration has no such object.
+    Absent,
+}
+
 fn help_reference(
-    source: Option<&dyn MetadataSource>,
+    source: Option<&MetadataSourceContext>,
     reference: &str,
     what: &str,
 ) -> Result<HelpReference> {
@@ -282,57 +235,122 @@ fn is_help_link_reference(reference: &str) -> bool {
         && (parts[0] == "Configuration" || metadata_reference_source_folder(reference).is_some())
 }
 
+impl MetadataSourceContext {
+    /// The uuid a readable help reference names, read from the source tree
+    /// and memoised: an object, a nested subsystem, a form, a template, a
+    /// recalculation, a command, a common picture or the configuration itself
+    /// -- every name the exporter's help index holds.
+    ///
+    /// A reference whose file -- or whose owner's file -- the tree does not
+    /// have is [`HelpReference::Absent`]; a file that is there and declares
+    /// something else, or does not parse, is an error.
+    fn help_reference(&self, reference: &str) -> Result<HelpReference> {
+        if let Ok(cache) = self.help_references.lock()
+            && let Some(found) = cache.get(reference)
+        {
+            return found.clone().map_err(|error| anyhow!(error));
+        }
+        let resolved = match self.read_help_reference_uuid(reference) {
+            Ok(uuid) => Ok(HelpReference::Resolved(uuid)),
+            Err(error) if is_not_found(&error) => Ok(HelpReference::Absent),
+            Err(error) => Err(format!("{error:#}")),
+        };
+        if let Ok(mut cache) = self.help_references.lock() {
+            cache.insert(reference.to_string(), resolved.clone());
+        }
+        resolved.map_err(|error| anyhow!(error))
+    }
+
+    fn read_help_reference_uuid(&self, reference: &str) -> Result<String> {
+        let parts = reference.split('.').collect::<Vec<_>>();
+        let (path, kind) = match parts.as_slice() {
+            ["Configuration", _] => return self.resolve_configuration_uuid(reference),
+            [_, _, "Command", _] => return self.resolve_command_reference_uuid(reference),
+            [class, name] => {
+                let (prefix, folder) = metadata_reference_source_folder(reference)
+                    .ok_or_else(|| anyhow!("unsupported reference class `{class}`"))?;
+                (
+                    self.source_root.join(folder).join(format!("{name}.xml")),
+                    prefix,
+                )
+            }
+            ["Subsystem", ..] if parts.iter().step_by(2).all(|class| *class == "Subsystem") => {
+                let mut path = self.source_root.join("Subsystems");
+                let names = parts.iter().skip(1).step_by(2).collect::<Vec<_>>();
+                for (index, name) in names.iter().enumerate() {
+                    path = if index + 1 == names.len() {
+                        path.join(format!("{name}.xml"))
+                    } else {
+                        path.join(name).join("Subsystems")
+                    };
+                }
+                (path, "Subsystem")
+            }
+            [
+                owner_class,
+                owner,
+                child_class @ ("Form" | "Template" | "Recalculation"),
+                child,
+            ] => {
+                let owner_reference = format!("{owner_class}.{owner}");
+                let (_, folder) = metadata_reference_source_folder(&owner_reference)
+                    .ok_or_else(|| anyhow!("unsupported owner class `{owner_class}`"))?;
+                let child_folder = match *child_class {
+                    "Form" => "Forms",
+                    "Template" => "Templates",
+                    _ => "Recalculations",
+                };
+                (
+                    self.source_root
+                        .join(folder)
+                        .join(owner)
+                        .join(child_folder)
+                        .join(format!("{child}.xml")),
+                    *child_class,
+                )
+            }
+            [owner_class, owner, child_class, child] => {
+                return self.resolve_metadata_child_uuid(
+                    &format!("{owner_class}.{owner}"),
+                    child_class,
+                    child,
+                );
+            }
+            _ => return Err(anyhow!("unsupported reference shape")),
+        };
+        let xml = self
+            .read_source(&path)
+            .with_context(|| format!("failed to read {}", path.display()))?;
+        let properties = parse_simple_metadata_xml_properties(&xml)
+            .with_context(|| format!("failed to parse {}", path.display()))?;
+        let name = parts.last().copied().unwrap_or_default();
+        // The tree is read on a case-insensitive file system, where
+        // `Catalog.x` finds `Catalogs/X.xml`: the file must declare the very
+        // class and name the reference spells.
+        if properties.kind != kind || properties.name != name {
+            return Err(anyhow!(
+                "{} declares {}.{}",
+                path.display(),
+                properties.kind,
+                properties.name
+            ));
+        }
+        Ok(properties.uuid)
+    }
+}
+
+/// Whether reading the tree failed because a file or a folder is not there.
+fn is_not_found(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn help_source_roundtrip_allows_only_native_removal_of_the_last_lf() {
-        // BER710 report help uses the default HTML 4.0 DOCTYPE, a UTF-8
-        // BOM, a help stylesheet link, and one LF behind the final tag.
-        let page = concat!(
-            "\u{feff}<!DOCTYPE html PUBLIC \"-//W3C//DTD HTML 4.0 Transitional//EN\">",
-            "<html><head><link rel=\"stylesheet\" type=\"text/css\" ",
-            "href=\"v8help://service_book/service_style\"></link></head>",
-            "<body>\n<p>Help text.</p>\n</body></html>",
-        );
-        let source = format!("{page}\n");
-        assert!(help_html_source_input_equal(
-            source.as_bytes(),
-            page.as_bytes()
-        ));
-        assert!(!help_html_source_input_equal(source.as_bytes(), b"<html/>"));
-        assert!(!help_html_source_input_equal(
-            format!("{page}\n\n").as_bytes(),
-            page.as_bytes(),
-        ));
-        assert!(!help_html_source_input_equal(
-            b"<html><body>Unclosed fragment\n",
-            b"<html><body>Unclosed fragment",
-        ));
-        assert!(!help_html_source_input_equal(
-            source.as_bytes(),
-            page.replace("Help text.", "Other text.").as_bytes(),
-        ));
-    }
-
-    #[test]
-    fn authored_help_reads_back_as_canonical_html() {
-        let authored = b"<!doctype html><HTML><BODY><IMG src=\"_files/Pic1\"></BODY></HTML>";
-        let has_attachment = |name: &str| name == "Pic1";
-        let stored = html_page_storage_bytes_with_attachments(
-            authored,
-            HtmlPageOwner::Help,
-            None,
-            has_attachment,
-        )
-        .unwrap();
-        let read_back = crate::mssql_dump::rewrite_help_links(&stored, &BTreeMap::new());
-        assert_eq!(
-            crate::mssql_dump::normalize_help_html(read_back, has_attachment),
-            b"\xef\xbb\xbf<!DOCTYPE html><html><body><img src=\"_files/Pic1\"></img></body></html>"
-        );
-    }
 
     #[test]
     fn stores_an_exported_page_the_way_the_platform_does() {
@@ -340,7 +358,6 @@ mod tests {
             "ibcmd-rs-help-pages-{}",
             Uuid::new_v4().hyphenated()
         ));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
         fs::create_dir_all(root.join("Catalogs")).unwrap();
         fs::create_dir_all(root.join("CommonPictures")).unwrap();
         fs::write(
@@ -389,5 +406,6 @@ mod tests {
                 html_page_storage_bytes(other_case, HtmlPageOwner::Help, Some(&source)).is_err()
             );
         }
+        let _ = fs::remove_dir_all(root);
     }
 }

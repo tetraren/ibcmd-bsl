@@ -79,9 +79,6 @@ impl LocusMap for EdtConfiguration {
                 fp(&["useOrdinaryFormInManagedApplication"], Codec::BoolPresence)
             }
             cfg::F_REPORTS_VARIANTS_STORAGE => fp(&["reportsVariantsStorage"], Codec::PlainText),
-            cfg::F_CONTENT => {
-                fp(&["content"], Codec::RefList(formats_xml::ref_list::RefListDialect::Edt))
-            }
             cfg::F_DEFAULT_REPORT_FORM => fp(&["defaultReportForm"], Codec::PlainText),
             cfg::F_DEFAULT_REPORT_VARIANT_FORM => {
                 fp(&["defaultReportVariantForm"], Codec::PlainText)
@@ -89,7 +86,6 @@ impl LocusMap for EdtConfiguration {
             cfg::F_DEFAULT_REPORT_SETTINGS_FORM => {
                 fp(&["defaultReportSettingsForm"], Codec::PlainText)
             }
-            cfg::F_DEFAULT_SEARCH_FORM => fp(&["defaultSearchForm"], Codec::PlainText),
             cfg::F_USED_MOBILE_FUNCTIONALITIES => fp(
                 &["usedMobileApplicationFunctionalities"],
                 Codec::MobileFunctionalities(ConfigDialect::Edt),
@@ -214,11 +210,9 @@ static EDT_ORDER: &[FieldId] = &[
     cfg::F_USE_MANAGED_FORM_IN_ORDINARY,
     cfg::F_USE_ORDINARY_FORM_IN_MANAGED,
     cfg::F_REPORTS_VARIANTS_STORAGE,
-    cfg::F_CONTENT,
     cfg::F_DEFAULT_REPORT_FORM,
     cfg::F_DEFAULT_REPORT_VARIANT_FORM,
     cfg::F_DEFAULT_REPORT_SETTINGS_FORM,
-    cfg::F_DEFAULT_SEARCH_FORM,
     cfg::F_USED_MOBILE_FUNCTIONALITIES,
     cfg::F_ALLOWED_INCOMING_SHARE_TYPES,
     cfg::F_WINDOWS_OPEN_VARIANT,

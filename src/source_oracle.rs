@@ -130,7 +130,7 @@ struct OutputPlan {
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
-pub(crate) struct FileIdentity {
+struct FileIdentity {
     #[cfg(unix)]
     device: u64,
     #[cfg(unix)]
@@ -253,7 +253,7 @@ fn preflight_outputs<'a>(
 }
 
 #[cfg(windows)]
-pub(crate) fn open_parent_guard(parent: &Path) -> Result<File> {
+fn open_parent_guard(parent: &Path) -> Result<File> {
     use std::os::windows::fs::OpenOptionsExt;
 
     const FILE_SHARE_READ: u32 = 0x0000_0001;
@@ -268,7 +268,7 @@ pub(crate) fn open_parent_guard(parent: &Path) -> Result<File> {
 }
 
 #[cfg(not(windows))]
-pub(crate) fn open_parent_guard(parent: &Path) -> Result<File> {
+fn open_parent_guard(parent: &Path) -> Result<File> {
     File::open(parent).with_context(|| format!("failed to hold output parent {}", parent.display()))
 }
 
@@ -599,7 +599,7 @@ fn metadata_is_reparse_point(_metadata: &fs::Metadata) -> bool {
 }
 
 #[cfg(unix)]
-pub(crate) fn file_identity(file: &File) -> Result<FileIdentity> {
+fn file_identity(file: &File) -> Result<FileIdentity> {
     use std::os::unix::fs::MetadataExt;
 
     let metadata = file
@@ -612,7 +612,7 @@ pub(crate) fn file_identity(file: &File) -> Result<FileIdentity> {
 }
 
 #[cfg(windows)]
-pub(crate) fn file_identity(file: &File) -> Result<FileIdentity> {
+fn file_identity(file: &File) -> Result<FileIdentity> {
     use std::mem::MaybeUninit;
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
@@ -635,7 +635,7 @@ pub(crate) fn file_identity(file: &File) -> Result<FileIdentity> {
 }
 
 #[cfg(not(any(unix, windows)))]
-pub(crate) fn file_identity(_file: &File) -> Result<FileIdentity> {
+fn file_identity(_file: &File) -> Result<FileIdentity> {
     Ok(FileIdentity {})
 }
 
@@ -1180,6 +1180,7 @@ mod tests {
         assert!(error.to_string().contains("identity changed"));
         assert_eq!(fs::read_dir(&output_parent).unwrap().count(), 0);
         assert_eq!(fs::read_dir(&displaced_parent).unwrap().count(), 0);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(windows)]
@@ -1198,6 +1199,7 @@ mod tests {
         assert!(fs::rename(&output_parent, &displaced_parent).is_err());
         assert_eq!(fs::read_dir(&output_parent).unwrap().count(), 0);
         drop(plan);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1296,6 +1298,7 @@ mod tests {
 
         let error = ensure_same_path_state(&path, &original_state).unwrap_err();
         assert!(error.to_string().contains("changed or was replaced"));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(unix)]
@@ -1304,17 +1307,19 @@ mod tests {
         use std::ffi::OsString;
         use std::os::unix::ffi::OsStringExt;
 
+        let root = unique_test_root("non-utf8");
+        fs::create_dir(&root).unwrap();
         let names = [
             OsString::from_vec(vec![b'n', b'a', b'm', b'e', 0xfe]),
             OsString::from_vec(vec![b'n', b'a', b'm', b'e', 0xff]),
         ];
         assert_ne!(names[0], names[1]);
         for name in &names {
-            // This is a lexical path guard. APFS rejects these bytes before
-            // file creation, so exercise raw OsString paths without filesystem IO.
+            fs::write(root.join(name), b"content").unwrap();
             let error = normalized_relative_path(std::path::Path::new(name)).unwrap_err();
             assert!(error.to_string().contains("non-UTF-8 component"));
         }
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(unix)]
@@ -1334,13 +1339,14 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.to_string().contains("symlink or reparse"));
+        fs::remove_dir_all(root).unwrap();
     }
 
-    fn unique_test_root(label: &str) -> crate::test_scratch::TestScratch {
-        crate::test_scratch::TestScratch::adopt(std::env::temp_dir().join(format!(
+    fn unique_test_root(label: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
             "ibcmd-rs-source-oracle-{label}-{}",
             uuid::Uuid::new_v4()
-        )))
+        ))
     }
 
     fn hostile_report() -> SourceThreeWayOracleReport {

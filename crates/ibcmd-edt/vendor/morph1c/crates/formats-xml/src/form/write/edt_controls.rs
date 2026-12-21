@@ -299,16 +299,6 @@ pub(crate) fn edt_addition_control(item: &FormItem) -> Result<OutElement, FormEr
     let mut uv = OutElement::branch("", "userVisible");
     uv.push(OutElement::leaf("", "common", "true"));
     el.push(uv);
-    // toolTip — метамодель Addition#4 (ДО toolTipRepresentation).
-    if let Some(PropertyValue::Localized(pairs)) = item.get(tables::F_ADDITION_TOOL_TIP) {
-        if pairs.len() > 1 {
-            for pair in pairs.iter() {
-                el.push(edt_title("toolTip", std::slice::from_ref(pair)));
-            }
-        } else if !pairs.is_empty() {
-            el.push(edt_title("toolTip", pairs));
-        }
-    }
     // toolTipRepresentation — метамодель Addition#5 (между userVisible и name).
     if let Some(PropertyValue::Enum(t)) = item.get(tables::F_ADDITION_TOOL_TIP_REPRESENTATION) {
         el.push(OutElement::leaf(
@@ -632,7 +622,6 @@ pub(crate) fn edt_ext_info_ref(
     // Якорь выбирается по xsi ⇒ чужие таблицы с тем же id-полем не задеваются.
     let font_before: Option<FieldId> = match xsi {
         "form:LabelFieldExtInfo" => Some(ff::F_EXT_USE_COPY),
-        "form:CheckBoxFieldExtInfo" => Some(ff::F_EXT_EDIT_FORMAT),
         _ => None,
     };
     let font_after: Option<FieldId> = match xsi {

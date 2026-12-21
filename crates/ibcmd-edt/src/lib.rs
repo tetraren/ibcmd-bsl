@@ -7,53 +7,21 @@ use ibcmd_core::model::CanonicalConfiguration;
 use ibcmd_xml::source_tree::{SourceEntry, SourcePath, SourceTree};
 use std::path::Path;
 
-mod borrowed_children;
-mod borrowed_common_modules;
-mod borrowed_compound;
-mod borrowed_descriptors;
-mod borrowed_enum_values;
-mod borrowed_form;
-mod borrowed_form_calls;
-mod borrowed_languages;
-mod borrowed_list_paths;
-mod borrowed_nested_forms;
-mod borrowed_predefined;
-mod borrowed_templates;
-mod borrowed_type;
 mod bounded;
-mod child_folders;
 mod codec;
-mod dcs_defaults;
 mod directory;
 mod disk;
 mod extensions;
-mod interfaces;
-mod ir_pipeline;
-mod project_intent;
 mod provenance;
-mod translation_context;
-
-pub use borrowed_nested_forms::DetachedFormTranslationProof;
 
 pub use directory::{
-    BaseReferenceXml, DirectoryConversion, DirectoryFileAccounting, DirectorySource,
-    convert_base_reference_edt_to_xml, read_directory_project, read_directory_source,
+    DirectoryConversion, DirectoryFileAccounting, DirectorySource, read_directory_project,
+    read_directory_source,
 };
-pub use project_intent::{EdtProjectIntent, edt_project_intent};
-pub use translation_context::{
-    TranslationResource, TranslationResourceKind, TranslationSourceFormat, nested_form_key_prefix,
-    nested_template_key_prefix, translation_resource, translation_resources,
-};
-
-pub const TRANSLATION_STORAGES_PATH: &str = ".settings/translation_storages.yml";
 
 #[derive(Clone, Debug)]
 pub struct ConversionOptions {
-    /// Explicit admitted EDT project model series or exact build within a
-    /// witnessed series, rendered from `EdtToolVersion`. The admitted series
-    /// list is `ibcmd_format_schema::edt::EdtToolVersion::WITNESSED`
-    /// (`2025.1`, `2025.2`, `2026.1`, `2026.2`): no range, wildcard, or
-    /// `latest` fallback.
+    /// Explicit supported EDT project model version; no latest-version fallback.
     pub edt_version: String,
     /// Designer XML dialect, currently 2.20 or 2.21.
     pub xml_dialect: String,
@@ -157,11 +125,6 @@ pub fn read_xml_source(
     limits: ReaderLimits,
 ) -> Result<SourceTree, EdtError> {
     bounded::read_tree(path.as_ref(), limits)
-}
-
-/// Apply the bounded XML source checks to a tree already captured by the caller.
-pub fn validate_xml_source_tree(tree: &SourceTree) -> Result<(), EdtError> {
-    bounded::validate_tree(tree)
 }
 
 pub fn edt_to_xml(project: &Project, options: &ConversionOptions) -> Result<Conversion, EdtError> {

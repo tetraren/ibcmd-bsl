@@ -1,2 +1,0 @@
-Procedure ProbeOnlyModule() Export
-EndProcedure

@@ -1,22 +1,17 @@
 use crate::{
-    Conversion, ConversionOptions, Disposition, EdtError, FileAccounting, Project,
-    borrowed_common_modules::BorrowedCommonModules,
-    borrowed_descriptors::BorrowedDescriptors,
-    borrowed_languages::{self, BorrowedLanguages},
-    bounded, disk, interfaces, provenance,
+    Conversion, ConversionOptions, Disposition, EdtError, FileAccounting, Project, bounded,
+    provenance,
 };
 use ibcmd_core::artifact::ProfileId;
 use ibcmd_core::asset::{AssetReference, MediaKind};
 use ibcmd_core::diagnostic::{ObjectPath, PathSegment};
 use ibcmd_core::model::{CanonicalConfiguration, CanonicalObject, CanonicalObjectParts};
-use ibcmd_format_schema::edt::EdtToolVersion;
 use ibcmd_xml::source_tree::{
     ReaderLimits, SourceEntry, SourceKind, SourcePath, SourceTree, publish_new_with_limits,
 };
-use morph1c_core::ir::{Configuration, PropertyValue, Token};
+use morph1c_core::ir::Configuration;
 use morph1c_core::version::FormatVersion;
 use morph1c_pipeline::{ConvertOptions, Format};
-use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -32,24 +27,15 @@ pub(crate) fn large_limits() -> ReaderLimits {
 }
 
 pub(crate) fn options(o: &ConversionOptions) -> Result<FormatVersion, EdtError> {
-    // The admission list is typed and lives in `ibcmd-format-schema::edt`; a
-    // valid spelling outside `EdtToolVersion::WITNESSED` is still refused.
-    let edt_version = EdtToolVersion::parse(&o.edt_version).map_err(|error| {
-        EdtError::new(format!(
-            "unsupported explicit EDT version {} ({error})",
-            o.edt_version
-        ))
-    })?;
-    if !edt_version.is_witnessed() {
+    if o.edt_version != "2025.2.3" && o.edt_version != "2025.2.3+30" {
         return Err(EdtError::new(format!(
             "unsupported explicit EDT version {}",
             o.edt_version
         )));
     }
     match o.xml_dialect.as_str() {
-        "2.20" | "2.21" => Ok(crate::ir_pipeline::format_version_from_profile(
-            crate::ir_pipeline::profile_from_xml_dialect(&o.xml_dialect)?,
-        )),
+        "2.20" => Ok(FormatVersion::new(2, 20)),
+        "2.21" => Ok(FormatVersion::new(2, 21)),
         _ => Err(EdtError::new(format!(
             "unsupported XML dialect {}",
             o.xml_dialect
@@ -69,11 +55,11 @@ pub(crate) fn runtime_format(value: &str) -> Result<FormatVersion, EdtError> {
     }
     morph1c_core::version::parse_v8version(&parts[..3].join(".")).map_err(EdtError::source)
 }
-fn project_version<'a>(
-    tree: &'a SourceTree,
+fn project_version(
+    tree: &SourceTree,
     o: &ConversionOptions,
     v: FormatVersion,
-) -> Result<Option<&'a str>, EdtError> {
+) -> Result<(), EdtError> {
     let entry = tree
         .entries()
         .iter()
@@ -81,18 +67,17 @@ fn project_version<'a>(
         .ok_or_else(|| EdtError::new("PROJECT.PMF missing"))?;
     project_version_bytes(entry.bytes(), o, v)
 }
-pub(crate) fn project_version_bytes<'a>(
-    bytes: &'a [u8],
+pub(crate) fn project_version_bytes(
+    bytes: &[u8],
     o: &ConversionOptions,
     v: FormatVersion,
-) -> Result<Option<&'a str>, EdtError> {
+) -> Result<(), EdtError> {
     let text = std::str::from_utf8(bytes).map_err(EdtError::source)?;
-    let base = project_base(text)?;
     let mut manifest_seen = false;
     for line in text.lines().filter(|l| !l.trim().is_empty()) {
         if line == "Manifest-Version: 1.0" && !manifest_seen {
             manifest_seen = true;
-        } else if !line.starts_with("Base-Project:") && !line.starts_with("Runtime-Version:") {
+        } else if !line.starts_with("Runtime-Version:") {
             return Err(EdtError::new(
                 "unknown PROJECT.PMF field; cannot map project controls to XML",
             ));
@@ -123,441 +108,17 @@ pub(crate) fn project_version_bytes<'a>(
             "PROJECT.PMF Runtime-Version disagrees with explicit runtime profile",
         ));
     }
-    Ok(base)
-}
-
-pub(crate) fn project_base(text: &str) -> Result<Option<&str>, EdtError> {
-    let mut bases = text
-        .lines()
-        .filter_map(|line| line.strip_prefix("Base-Project:"))
-        .map(str::trim);
-    let Some(base) = bases.next() else {
-        return Ok(None);
-    };
-    if bases.next().is_some() {
-        return Err(EdtError::new("PROJECT.PMF has duplicate Base-Project"));
-    }
-    if base.is_empty() {
-        return Err(EdtError::new("PROJECT.PMF has empty Base-Project"));
-    }
-    bounded::component(base)?;
-    Ok(Some(base))
-}
-
-pub(crate) fn validate_project_root(
-    base: Option<&str>,
-    nature: Option<EclipseNature>,
-    config: &Configuration,
-) -> Result<(), EdtError> {
-    let extension =
-        morph1c_core::spec::metadata::configuration::is_extension_root(&config.properties);
-    // Designer has no section-level fill value on a data processor. The
-    // default is absent from the sparse bag. Never drop a non-default value.
-    for processor in config
-        .objects
-        .iter()
-        .filter(|obj| obj.kind.as_str() == "DataProcessor")
-    {
-        for section in &processor.children {
-            if section.kind.as_str() == "DataProcessor.TabularSection"
-                && section.properties.iter().any(|(field, _)| {
-                    *field == morph1c_core::spec::metadata::data_processor_tabular_section::F_FILL_VALUE
-                })
-            {
-                return Err(EdtError::new(
-                    "DataProcessor.TabularSection has a non-default fillValue without a Designer equivalent",
-                ));
-            }
-        }
-    }
-    validate_project_intent(base, nature, extension)
-}
-
-pub(crate) fn validate_project_intent(
-    base: Option<&str>,
-    nature: Option<EclipseNature>,
-    extension: bool,
-) -> Result<(), EdtError> {
-    if base.is_some() && !extension {
-        return Err(EdtError::new(
-            "PROJECT.PMF Base-Project requires an extension configuration root",
-        ));
-    }
-    // Older converted extension projects use the generic ConfigurationNature.
-    if nature == Some(EclipseNature::Extension) && !extension {
-        return Err(EdtError::new(
-            "Eclipse project nature V8ExtensionNature requires an extension configuration root",
-        ));
-    }
     Ok(())
 }
 
-fn uses_8327_window_projection(
-    root: &morph1c_core::ir::MetadataObject,
-    version: FormatVersion,
-) -> bool {
-    use morph1c_core::spec::metadata::configuration::{F_COMPATIBILITY_MODE, is_extension_root};
-    version == FormatVersion::new(2, 21)
-        && !is_extension_root(&root.properties)
-        && root.properties.iter().any(|(id, value)| {
-            *id == F_COMPATIBILITY_MODE
-                && matches!(value, PropertyValue::Enum(mode) if mode.as_str() == "8.3.27")
-        })
-}
-
-// An XML project can specify tabs even when the target CF layout cannot
-// represent them. Keep that choice explicit when the sparse EDT writer
-// omits both defaults, so a return without provenance cannot change it.
-pub(crate) fn write_edt_project(
-    config: &Configuration,
-    dest: &Path,
-    version: FormatVersion,
-) -> Result<(), EdtError> {
-    use borrowed_languages::{insert_before, serialize, value};
-    morph1c_core::version::with_roundtrip_target(version, || {
-        morph1c_pipeline::write_config(Format::Edt, config, dest)
-    })
-    .map_err(EdtError::source)?;
-    if !config.objects.iter().any(|obj| {
-        obj.kind.as_str() == "Configuration" && uses_8327_window_projection(obj, version)
-    }) {
-        return Ok(());
-    }
-    let path = dest.join(borrowed_languages::CONFIGURATION);
-    let bytes = std::fs::read(&path).map_err(EdtError::source)?;
-    let mdo = ibcmd_xml::XmlReader::from_slice(&bytes).map_err(EdtError::source)?;
-    if window_options_absent(mdo.root()) {
-        let root = insert_before(
-            mdo.root(),
-            "compatibilityMode",
-            value("clientApplicationWindowsOpenVariant", "OpenDataInTabs")?,
-        )?;
-        std::fs::write(path, serialize(&mdo.with_root(root))?).map_err(EdtError::source)?;
-    }
-    Ok(())
-}
-
-fn window_options_absent(root: &ibcmd_xml::XmlElement) -> bool {
-    !root.children().iter().any(|node| matches!(node, ibcmd_xml::XmlNode::Element(child)
-        if matches!(child.name().local(), "clientApplicationWindowsOpenVariant" | "version85InterfaceMigrationMode")))
-}
-
-pub(crate) fn project_designer_defaults(
-    config: &mut Configuration,
-    version: FormatVersion,
-    edt_root: &Path,
-) -> Result<(), EdtError> {
-    use morph1c_core::spec::metadata::configuration::{F_SCRIPT_VARIANT, F_WINDOWS_OPEN_VARIANT};
-    // EDT omits the English default. Designer requires an explicit enum.
-    let Some(root) = config
-        .objects
-        .iter_mut()
-        .find(|object| object.kind.as_str() == "Configuration")
-    else {
-        return Ok(());
-    };
-    match root
-        .properties
-        .iter_mut()
-        .find(|(id, _)| *id == F_SCRIPT_VARIANT)
-    {
-        Some((_, PropertyValue::Enum(value))) if value.as_str().is_empty() => {
-            *value = Token::new("English");
-        }
-        None => root
-            .properties
-            .push((F_SCRIPT_VARIANT, PropertyValue::Enum(Token::new("English")))),
-        _ => (),
-    }
-
-    // For 8.3.27 compatibility, XML 2.21 projects the 67/68 root's
-    // OpenDataInDialogs + DontUse pair. The sparse IR also drops explicit
-    // OpenDataInTabs, so consult the original EDT descriptor before defaulting.
-    if uses_8327_window_projection(root, version) {
-        let bytes = std::fs::read(edt_root.join(borrowed_languages::CONFIGURATION))
-            .map_err(EdtError::source)?;
-        let mdo = ibcmd_xml::XmlReader::from_slice(&bytes).map_err(EdtError::source)?;
-        if window_options_absent(mdo.root()) {
-            root.properties.push((
-                F_WINDOWS_OPEN_VARIANT,
-                PropertyValue::Enum(Token::new("OpenDataInDialogs")),
-            ));
-        }
-    }
-    Ok(())
-}
-
-pub(crate) fn project_designer_root_event_order(config: &mut Configuration) {
-    fn visit(object: &mut morph1c_core::ir::MetadataObject) {
-        for form in &mut object.form_bodies {
-            project_form_root_event_order(&mut form.body);
-        }
-        for child in &mut object.children {
-            visit(child);
-        }
-    }
-
-    for object in &mut config.objects {
-        visit(object);
-    }
-}
-
-fn project_form_root_event_order(body: &mut morph1c_core::ir::FormBody) {
-    use ibcmd_core::identity::ObjectUuid;
-    use ibcmd_format_schema::form_events::form_event_uuid;
-    use morph1c_core::ir::form::NativeFormEventOrder;
-
-    if body.native_event_order.is_some() || body.events.len() < 2 {
-        return;
-    }
-    let extension_kind = body.root_ext_info.as_ref().map(|info| info.kind.as_str());
-    if body
-        .root_ext_info
-        .as_ref()
-        .is_some_and(|info| !info.events.is_empty())
-    {
-        // Both owners are already ordered by UUID when they are merged.
-        return;
-    }
-    let event_class = if extension_kind == Some("form:DocumentFormExtInfo") {
-        "cfg:DocumentObject"
-    } else {
-        ""
-    };
-    let Some(mut keyed) = body
-        .events
-        .iter()
-        .map(|event| {
-            let identity = form_event_uuid("Form", event_class, &event.name)?;
-            Some((ObjectUuid::parse(identity).ok()?, event.name.as_str()))
-        })
-        .collect::<Option<Vec<_>>>()
-    else {
-        return;
-    };
-    if keyed.is_sorted_by_key(|(uuid, _)| *uuid) {
-        return;
-    }
-
-    // Clean EDT sources can list a single owner's bindings in editor order.
-    // The native managed form record orders the event groups by identifier.
-    keyed.sort_by_key(|(uuid, _)| *uuid);
-    body.native_event_order = Some(NativeFormEventOrder {
-        extension_kind: extension_kind.map(str::to_owned),
-        merged: keyed.into_iter().map(|(_, name)| name.to_owned()).collect(),
-        root: body.events.iter().map(|event| event.name.clone()).collect(),
-        extension: Vec::new(),
-    });
-}
-
-// These files describe the workspace and do not contribute Designer metadata.
-pub(crate) fn is_workspace_auxiliary(path: &str) -> bool {
-    matches!(
-        path,
-        "README.md"
-            | ".settings/Default.cset"
-            | ".settings/com.e1c.g5.v8.dt.check.prefs"
-            | ".settings/com.e1c.g5.v8.dt.formatter.bsl.prefs"
-            | ".settings/com.e1c.langtool.v8.dt.prefs"
-            | ".settings/com.e1c.v8codestyle.autosort.prefs"
-            | ".settings/com.e1c.v8codestyle.bsl.prefs"
-            | ".settings/com.e1c.v8codestyle.prefs"
-            | ".settings/org.eclipse.core.runtime.prefs"
-            // Finder OS metadata; EDT does not write it and it carries no
-            // 1C metadata. Only this exact name is ignored, never a prefix.
-            | ".DS_Store"
-    ) || (path.starts_with("docs/") && (path.ends_with(".md") || path.ends_with(".png")))
-}
-
-const MANAGED_ENVIRONMENTS: &str = ".settings/ManagedEnvironments.prefs";
-const RUNTIME_PROPERTY_LAUNCH: &str = ".settings/RuntimePropertyLaunch.prefs";
-const CODE_TEMPLATES: &str = ".settings/com.e1c.g5.v8.dt.lcore.ui.templates.prefs";
-
-pub(crate) fn is_checked_project_control(path: &str) -> bool {
-    matches!(
-        path,
-        "DT-INF/PROJECT.PMF"
-            | ".project"
-            | ".settings/org.eclipse.core.resources.prefs"
-            | MANAGED_ENVIRONMENTS
-            | RUNTIME_PROPERTY_LAUNCH
-            | CODE_TEMPLATES
-    )
-}
-
-/// Project roots and workspace controls that the EDT lane accounts without
-/// contributing Designer metadata. Anything else outside `src/` fails closed.
-fn is_known_project_control(path: &str) -> bool {
-    is_checked_project_control(path)
-        || path == crate::TRANSLATION_STORAGES_PATH
-        || is_workspace_auxiliary(path)
-        || path.starts_with(provenance::PREFIX)
-        || interfaces::is_edt_interface_path(path)
-}
-
-// EDT 2025.2 BslPreferences reads one boolean per mcore Environment with a
-// default for absent keys. These select BSL checks, not Designer metadata.
-fn validate_managed_environments(bytes: &[u8]) -> Result<(), EdtError> {
-    let invalid = || {
-        EdtError::new(format!(
-            "{MANAGED_ENVIRONMENTS}: unsupported BSL validation preferences"
-        ))
-    };
-    let text = std::str::from_utf8(bytes).map_err(|_| invalid())?;
-    let mut seen = BTreeSet::new();
-    for line in text.lines().filter(|line| !line.is_empty()) {
-        let (key, value) = line.split_once('=').ok_or_else(invalid)?;
-        let valid = match key {
-            "eclipse.preferences.version" => value == "1",
-            "CLIENT"
-            | "EXTERNAL_CONN"
-            | "MNG_CLIENT"
-            | "MOBILE_AUTONOMOUS_SERVER"
-            | "MOBILE_CLIENT"
-            | "MOBILE_SERVER"
-            | "MOBILE_THIN_CLIENT"
-            | "SERVER"
-            | "THIN_CLIENT"
-            | "WEB_CLIENT" => matches!(value, "true" | "false"),
-            _ => false,
-        };
-        if !valid || !seen.insert(key) {
-            return Err(invalid());
-        }
-    }
-    if !seen.contains("eclipse.preferences.version") {
-        return Err(invalid());
-    }
-    Ok(())
-}
-
-// EDT 2025.2 BslPreferences.detectIsClientServer reads the single boolean
-// `ClientServer` of this node with a default for an absent key. It selects the
-// launch mode the BSL checks assume, not Designer metadata.
-fn validate_runtime_property_launch(bytes: &[u8]) -> Result<(), EdtError> {
-    let invalid = || {
-        EdtError::new(format!(
-            "{RUNTIME_PROPERTY_LAUNCH}: unsupported BSL launch preferences"
-        ))
-    };
-    let text = std::str::from_utf8(bytes).map_err(|_| invalid())?;
-    let mut seen = BTreeSet::new();
-    for line in text.lines().filter(|line| !line.is_empty()) {
-        let (key, value) = line.split_once('=').ok_or_else(invalid)?;
-        let valid = match key {
-            "eclipse.preferences.version" => value == "1",
-            "ClientServer" => matches!(value, "true" | "false"),
-            _ => false,
-        };
-        if !valid || !seen.insert(key) {
-            return Err(invalid());
-        }
-    }
-    if !seen.contains("eclipse.preferences.version") {
-        return Err(invalid());
-    }
-    Ok(())
-}
-
-// EDT 2025.2 TemplateStorageManager keeps one user code-template storage per
-// key of this node: the storage identifier maps to the Gson form of
-// TemplateStorage, an object whose single `templates` set is never null.
-// Content assist reads them; they carry no Designer metadata, so the members
-// of a template stay opaque here.
-fn validate_code_templates(bytes: &[u8]) -> Result<(), EdtError> {
-    let invalid = || {
-        EdtError::new(format!(
-            "{CODE_TEMPLATES}: unsupported code template preferences"
-        ))
-    };
-    let text = std::str::from_utf8(bytes).map_err(|_| invalid())?;
-    let mut seen = BTreeSet::new();
-    let mut versioned = false;
-    for line in text.lines().filter(|line| !line.is_empty()) {
-        let (key, value) = split_property(line).ok_or_else(invalid)?;
-        if key.is_empty() || !seen.insert(key.clone()) {
-            return Err(invalid());
-        }
-        if key == "eclipse.preferences.version" {
-            if value != "1" {
-                return Err(invalid());
-            }
-            versioned = true;
-            continue;
-        }
-        let storage: serde_json::Value = serde_json::from_str(&value).map_err(|_| invalid())?;
-        let valid = storage.as_object().is_some_and(|members| {
-            members.len() == 1
-                && members
-                    .get("templates")
-                    .and_then(serde_json::Value::as_array)
-                    .is_some_and(|templates| templates.iter().all(serde_json::Value::is_object))
-        });
-        if !valid {
-            return Err(invalid());
-        }
-    }
-    if !versioned {
-        return Err(invalid());
-    }
-    Ok(())
-}
-
-// One `key=value` line as java.util.Properties stores it: printable ASCII
-// only, the first unescaped `=` separates the pair, a backslash escapes the
-// next character and `\uXXXX` is a UTF-16 unit. The store escapes a space,
-// `:`, `#` and `!` of a key, so an unescaped one would end or comment the key
-// for Properties.load; such lines and continuation lines are refused.
-fn split_property(line: &str) -> Option<(String, String)> {
-    let mut key = None;
-    let mut units = Vec::new();
-    let mut chars = line.chars();
-    let mut buffer = [0; 2];
-    while let Some(c) = chars.next() {
-        match c {
-            c if !(' '..='~').contains(&c) => return None,
-            '=' if key.is_none() => {
-                key = Some(String::from_utf16(&units).ok()?);
-                units.clear();
-            }
-            ' ' | ':' | '#' | '!' if key.is_none() => return None,
-            '\\' => match chars.next()? {
-                'u' => {
-                    let digits: String = chars.by_ref().take(4).collect();
-                    if digits.len() != 4 || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
-                        return None;
-                    }
-                    units.push(u16::from_str_radix(&digits, 16).ok()?);
-                }
-                't' => units.push(u16::from(b'\t')),
-                'n' => units.push(u16::from(b'\n')),
-                'r' => units.push(u16::from(b'\r')),
-                'f' => units.push(0x0C),
-                escaped if (' '..='~').contains(&escaped) => {
-                    units.extend_from_slice(escaped.encode_utf16(&mut buffer));
-                }
-                _ => return None,
-            },
-            c => units.extend_from_slice(c.encode_utf16(&mut buffer)),
-        }
-    }
-    Some((key?, String::from_utf16(&units).ok()?))
-}
-fn validate_controls(tree: &SourceTree) -> Result<Option<EclipseNature>, EdtError> {
-    let mut nature = None;
+fn validate_controls(tree: &SourceTree) -> Result<(), EdtError> {
     for e in tree.entries() {
-        nature = nature.or(validate_control(e.path().as_str(), e.bytes())?);
+        validate_control(e.path().as_str(), e.bytes())?;
     }
-    Ok(nature)
+    Ok(())
 }
-pub(crate) fn validate_control(
-    path: &str,
-    bytes: &[u8],
-) -> Result<Option<EclipseNature>, EdtError> {
+pub(crate) fn validate_control(path: &str, bytes: &[u8]) -> Result<(), EdtError> {
     match path {
-        MANAGED_ENVIRONMENTS => validate_managed_environments(bytes)?,
-        RUNTIME_PROPERTY_LAUNCH => validate_runtime_property_launch(bytes)?,
-        CODE_TEMPLATES => validate_code_templates(bytes)?,
         ".settings/org.eclipse.core.resources.prefs" => {
             let text = std::str::from_utf8(bytes).map_err(EdtError::source)?;
             let lines = text.lines().filter(|l| !l.is_empty()).collect::<Vec<_>>();
@@ -570,295 +131,183 @@ pub(crate) fn validate_control(
                 ));
             }
         }
-        ".settings/org.eclipse.core.runtime.prefs" => {
-            let text = std::str::from_utf8(bytes).map_err(EdtError::source)?;
-            let lines = text.lines().filter(|l| !l.is_empty()).collect::<Vec<_>>();
-            if lines.len() != 2
-                || !lines.contains(&"eclipse.preferences.version=1")
-                || !lines.contains(&"line.separator=\\n")
-            {
-                return Err(EdtError::new("unsupported Eclipse workspace runtime prefs"));
-            }
-        }
-        ".project" => return Ok(eclipse_project(bytes, true)?.nature),
-        _ => {}
-    }
-    Ok(None)
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum EclipseNature {
-    Configuration,
-    Extension,
-}
-
-pub(crate) struct EclipseProject {
-    pub(crate) name: String,
-    pub(crate) nature: Option<EclipseNature>,
-}
-
-// Source-only callers can omit the natures. Validate their name and declared
-// natures using the same parser as the conversion lanes.
-pub(crate) fn eclipse_project(bytes: &[u8], complete: bool) -> Result<EclipseProject, EdtError> {
-    let doc = ibcmd_xml::XmlReader::from_slice(bytes).map_err(EdtError::source)?;
-    // Eclipse controls use unqualified element names and no attributes,
-    // including namespace declarations. Do not consume a qualified
-    // lookalike by its local name and silently discard its namespace.
-    let mut pending = vec![doc.root()];
-    while let Some(element) = pending.pop() {
-        if element.name().prefix().is_some() || !element.attributes().is_empty() {
-            return Err(EdtError::new(
-                "unexpected qualified Eclipse project control or attributes",
-            ));
-        }
-        pending.extend(element.children().iter().filter_map(|node| match node {
-            ibcmd_xml::XmlNode::Element(child) => Some(child),
-            _ => None,
-        }));
-    }
-    for node in doc.before_root().iter().chain(doc.after_root()) {
-        if !matches!(node,ibcmd_xml::XmlNode::Text(t) if t.value().trim().is_empty()) {
-            return Err(EdtError::new(
-                "unmapped Eclipse project prolog/epilog content",
-            ));
-        }
-    }
-    fn elements(e: &ibcmd_xml::XmlElement) -> Result<Vec<&ibcmd_xml::XmlElement>, EdtError> {
-        if !e.attributes().is_empty() {
-            return Err(EdtError::new("unexpected Eclipse project attributes"));
-        }
-        let mut out = Vec::new();
-        for node in e.children() {
-            match node {
-                ibcmd_xml::XmlNode::Element(child) => out.push(child),
-                ibcmd_xml::XmlNode::Text(t) if t.value().trim().is_empty() => {}
-                _ => return Err(EdtError::new("unexpected Eclipse project content")),
-            }
-        }
-        Ok(out)
-    }
-    fn text(e: &ibcmd_xml::XmlElement) -> Result<String, EdtError> {
-        if !e.attributes().is_empty() {
-            return Err(EdtError::new("unexpected Eclipse project value attributes"));
-        }
-        let mut out = String::new();
-        for n in e.children() {
-            if let ibcmd_xml::XmlNode::Text(t) = n {
-                out.push_str(t.value());
-            } else {
-                return Err(EdtError::new("unexpected Eclipse project value"));
-            }
-        }
-        Ok(out)
-    }
-    if doc.root().name().local() != "projectDescription" {
-        return Err(EdtError::new("unexpected Eclipse project root"));
-    }
-    let mut fields = BTreeSet::new();
-    let mut project_name = None;
-    let mut project_nature = None;
-    for field in elements(doc.root())? {
-        let name = field.name().local();
-        if !complete && !matches!(name, "name" | "natures") {
-            continue;
-        }
-        if !fields.insert(name) {
-            return Err(EdtError::new("duplicate Eclipse project control field"));
-        }
-        match name {
-            "name" => {
-                let value = text(field)?;
-                if value.is_empty() {
-                    return Err(EdtError::new("empty Eclipse project name"));
-                }
-                bounded::component(&value)?;
-                project_name = Some(value);
-            }
-            "comment" => {
-                if !text(field)?.trim().is_empty() {
+        ".project" => {
+            let doc = ibcmd_xml::XmlReader::from_slice(bytes).map_err(EdtError::source)?;
+            // Eclipse controls use unqualified element names and no attributes,
+            // including namespace declarations. Do not consume a qualified
+            // lookalike by its local name and silently discard its namespace.
+            let mut pending = vec![doc.root()];
+            while let Some(element) = pending.pop() {
+                if element.name().prefix().is_some() || !element.attributes().is_empty() {
                     return Err(EdtError::new(
-                        "project comment cannot be represented in configuration XML",
+                        "unexpected qualified Eclipse project control or attributes",
+                    ));
+                }
+                pending.extend(element.children().iter().filter_map(|node| match node {
+                    ibcmd_xml::XmlNode::Element(child) => Some(child),
+                    _ => None,
+                }));
+            }
+            for node in doc.before_root().iter().chain(doc.after_root()) {
+                if !matches!(node,ibcmd_xml::XmlNode::Text(t) if t.value().trim().is_empty()) {
+                    return Err(EdtError::new(
+                        "unmapped Eclipse project prolog/epilog content",
                     ));
                 }
             }
-            "projects" => {
-                if !elements(field)?.is_empty() {
-                    return Err(EdtError::new(
-                        "referenced Eclipse projects require explicit support",
-                    ));
+            fn elements(
+                e: &ibcmd_xml::XmlElement,
+            ) -> Result<Vec<&ibcmd_xml::XmlElement>, EdtError> {
+                if !e.attributes().is_empty() {
+                    return Err(EdtError::new("unexpected Eclipse project attributes"));
                 }
-            }
-            "buildSpec" => {
-                let mut commands = BTreeSet::new();
-                for command in elements(field)? {
-                    if command.name().local() != "buildCommand" {
-                        return Err(EdtError::new("unexpected Eclipse builder"));
+                let mut out = Vec::new();
+                for node in e.children() {
+                    match node {
+                        ibcmd_xml::XmlNode::Element(child) => out.push(child),
+                        ibcmd_xml::XmlNode::Text(t) if t.value().trim().is_empty() => {}
+                        _ => return Err(EdtError::new("unexpected Eclipse project content")),
                     }
-                    let mut command_name = None;
-                    let mut arguments = false;
-                    for value in elements(command)? {
-                        match value.name().local() {
-                            "name" if command_name.is_none() => command_name = Some(text(value)?),
-                            "arguments" if !arguments => {
-                                arguments = true;
-                                if !elements(value)?.is_empty() {
-                                    return Err(EdtError::new(
-                                        "custom Eclipse builder arguments are unsupported",
-                                    ));
-                                }
-                            }
-                            _ => {
-                                return Err(EdtError::new("unexpected Eclipse builder field"));
-                            }
+                }
+                Ok(out)
+            }
+            fn text(e: &ibcmd_xml::XmlElement) -> Result<String, EdtError> {
+                if !e.attributes().is_empty() {
+                    return Err(EdtError::new("unexpected Eclipse project value attributes"));
+                }
+                let mut out = String::new();
+                for n in e.children() {
+                    if let ibcmd_xml::XmlNode::Text(t) = n {
+                        out.push_str(t.value());
+                    } else {
+                        return Err(EdtError::new("unexpected Eclipse project value"));
+                    }
+                }
+                Ok(out)
+            }
+            if doc.root().name().local() != "projectDescription" {
+                return Err(EdtError::new("unexpected Eclipse project root"));
+            }
+            let mut fields = BTreeSet::new();
+            for field in elements(doc.root())? {
+                let name = field.name().local();
+                if !fields.insert(name) {
+                    return Err(EdtError::new("duplicate Eclipse project control field"));
+                }
+                match name {
+                    "name" => {
+                        let value = text(field)?;
+                        if value.is_empty() {
+                            return Err(EdtError::new("empty Eclipse project name"));
+                        }
+                        bounded::component(&value)?;
+                    }
+                    "comment" => {
+                        if !text(field)?.trim().is_empty() {
+                            return Err(EdtError::new(
+                                "project comment cannot be represented in configuration XML",
+                            ));
                         }
                     }
-                    if !commands
-                        .insert(command_name.ok_or_else(|| EdtError::new("missing builder name"))?)
-                    {
-                        return Err(EdtError::new("duplicate Eclipse builder"));
+                    "projects" => {
+                        if !elements(field)?.is_empty() {
+                            return Err(EdtError::new(
+                                "referenced Eclipse projects require explicit support",
+                            ));
+                        }
                     }
-                }
-                if commands
-                    != ["org.eclipse.xtext.ui.shared.xtextBuilder".to_string()]
-                        .into_iter()
-                        .collect()
-                    && commands
-                        != [
-                            "org.eclipse.xtext.ui.shared.xtextBuilder".to_string(),
-                            "com.e1c.langtool.builder.translationBuilder".to_string(),
-                        ]
-                        .into_iter()
-                        .collect()
-                {
-                    return Err(EdtError::new("unsupported Eclipse builder set"));
+                    "buildSpec" => {
+                        let mut commands = BTreeSet::new();
+                        for command in elements(field)? {
+                            if command.name().local() != "buildCommand" {
+                                return Err(EdtError::new("unexpected Eclipse builder"));
+                            }
+                            let mut command_name = None;
+                            let mut arguments = false;
+                            for value in elements(command)? {
+                                match value.name().local() {
+                                    "name" if command_name.is_none() => {
+                                        command_name = Some(text(value)?)
+                                    }
+                                    "arguments" if !arguments => {
+                                        arguments = true;
+                                        if !elements(value)?.is_empty() {
+                                            return Err(EdtError::new(
+                                                "custom Eclipse builder arguments are unsupported",
+                                            ));
+                                        }
+                                    }
+                                    _ => {
+                                        return Err(EdtError::new(
+                                            "unexpected Eclipse builder field",
+                                        ));
+                                    }
+                                }
+                            }
+                            if !commands.insert(
+                                command_name
+                                    .ok_or_else(|| EdtError::new("missing builder name"))?,
+                            ) {
+                                return Err(EdtError::new("duplicate Eclipse builder"));
+                            }
+                        }
+                        if commands
+                            != ["org.eclipse.xtext.ui.shared.xtextBuilder".to_string()]
+                                .into_iter()
+                                .collect()
+                            && commands
+                                != [
+                                    "org.eclipse.xtext.ui.shared.xtextBuilder".to_string(),
+                                    "com.e1c.langtool.builder.translationBuilder".to_string(),
+                                ]
+                                .into_iter()
+                                .collect()
+                        {
+                            return Err(EdtError::new("unsupported Eclipse builder set"));
+                        }
+                    }
+                    "natures" => {
+                        let mut natures = BTreeSet::new();
+                        for nature in elements(field)? {
+                            if nature.name().local() != "nature" {
+                                return Err(EdtError::new("unexpected Eclipse nature field"));
+                            }
+                            if !natures.insert(text(nature)?) {
+                                return Err(EdtError::new("duplicate Eclipse nature"));
+                            }
+                        }
+                        if natures
+                            != [
+                                "org.eclipse.xtext.ui.shared.xtextNature".to_string(),
+                                "com._1c.g5.v8.dt.core.V8ConfigurationNature".to_string(),
+                            ]
+                            .into_iter()
+                            .collect()
+                            && natures
+                                != [
+                                    "org.eclipse.xtext.ui.shared.xtextNature".to_string(),
+                                    "com._1c.g5.v8.dt.core.V8ConfigurationNature".to_string(),
+                                    "com.e1c.langtool.TranslatingNature".to_string(),
+                                ]
+                                .into_iter()
+                                .collect()
+                        {
+                            return Err(EdtError::new("unsupported Eclipse project natures"));
+                        }
+                    }
+                    _ => return Err(EdtError::new("unknown Eclipse project control field")),
                 }
             }
-            "natures" => {
-                let mut natures = BTreeSet::new();
-                for nature in elements(field)? {
-                    if nature.name().local() != "nature" {
-                        return Err(EdtError::new("unexpected Eclipse nature field"));
-                    }
-                    if !natures.insert(text(nature)?) {
-                        return Err(EdtError::new("duplicate Eclipse nature"));
-                    }
-                }
-                let configuration = natures.remove("com._1c.g5.v8.dt.core.V8ConfigurationNature");
-                let extension = natures.remove("com._1c.g5.v8.dt.core.V8ExtensionNature");
-                natures.remove("com.e1c.langtool.TranslatingNature");
-                if !natures.remove("org.eclipse.xtext.ui.shared.xtextNature")
-                    || configuration == extension
-                    || !natures.is_empty()
-                {
-                    return Err(EdtError::new("unsupported Eclipse project natures"));
-                }
-                project_nature = Some(if extension {
-                    EclipseNature::Extension
-                } else {
-                    EclipseNature::Configuration
-                });
-            }
-            _ => return Err(EdtError::new("unknown Eclipse project control field")),
-        }
-    }
-    if complete && !(fields.contains("buildSpec") && fields.contains("natures")) {
-        return Err(EdtError::new("incomplete Eclipse project description"));
-    }
-    let name = project_name.ok_or_else(|| EdtError::new("missing Eclipse project name"))?;
-    Ok(EclipseProject {
-        name,
-        nature: project_nature,
-    })
-}
-
-/// The EDT projection stops visiting predefined items at its first error.
-/// A later sibling then triggers the unclaimed-cell check before the engine
-/// can report that error. Replay just the failed descriptor in the private
-/// snapshot, preserving the full preflight report and its rejection.
-fn codec_read_error(root: &Path, mut error: morph1c_pipeline::ConvertError) -> EdtError {
-    use morph1c_pipeline::{ConvertError, KindSupport};
-
-    if let ConvertError::Read { kind, reason, .. } = &mut error
-        && kind == "Configuration"
-        && let Some(detail) = root_command_interface_mismatch(root, reason)
-    {
-        *reason = format!("{detail}. {reason}");
-    }
-    if let ConvertError::Unsupported(report) = &mut error
-        && report.format == Format::Edt
-    {
-        for entry in &mut report.entries {
-            if entry.kind == "ChartOfCharacteristicTypes"
-                && let KindSupport::ReadError(message) = &mut entry.support
-                && let Some(detail) = predefined_failure(root, message)
+            if !["name", "buildSpec", "natures"]
+                .iter()
+                .all(|name| fields.contains(name))
             {
-                *message = detail;
+                return Err(EdtError::new("incomplete Eclipse project description"));
             }
         }
+        _ => {}
     }
-    EdtError::source(error)
-}
-
-// Both empty and populated EDT interfaces share this fixed prefix in
-// morph1c's cmi_read::serialize_edt. Only explain a proven mismatch here.
-// The body depends on the IR and cannot be inferred from the source alone.
-fn root_command_interface_mismatch(root: &Path, reason: &str) -> Option<String> {
-    use std::io::Read;
-    const DECLARATION: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n";
-    const ROOT: &str = r#"<cmi:CommandInterface xmlns:cmi="http://g5.1c.ru/v8/dt/cmi""#;
-    let path = root.join("Configuration").join("CommandInterface.cmi");
-    if !reason.starts_with(&format!(
-        "config interface sidecar {}: does not round-trip byte-exactly through the IR",
-        path.display()
-    )) {
-        return None;
-    }
-    disk::ordinary(root, true).ok()?;
-    disk::ordinary(path.parent()?, true).ok()?;
-    disk::ordinary(&path, false).ok()?;
-    let mut bytes = Vec::new();
-    std::fs::File::open(path)
-        .ok()?
-        .take((DECLARATION.len() + ROOT.len()) as u64)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    let (offset, expected) = DECLARATION
-        .bytes()
-        .chain(ROOT.bytes())
-        .enumerate()
-        .find(|(i, expected)| bytes.get(*i) != Some(expected))?;
-    let actual = bytes
-        .get(offset)
-        .map_or_else(|| "EOF".to_owned(), |byte| format!("0x{byte:02X}"));
-    let location = if offset < DECLARATION.len() {
-        "XML declaration or CRLF"
-    } else {
-        "root element or namespace"
-    };
-    Some(format!(
-        "Configuration/CommandInterface.cmi: {location} mismatch at byte offset {offset} (input {actual}, EDT writer 0x{expected:02X})"
-    ))
-}
-
-fn predefined_failure(root: &Path, message: &str) -> Option<String> {
-    // The probe identifies the failing descriptor as "<name>: <error>".
-    let (name, reason) = message.split_once(": ")?;
-    if name.is_empty() || !reason.contains("predefined/") {
-        return None;
-    }
-    bounded::component(name).ok()?;
-    let path = root
-        .join("ChartsOfCharacteristicTypes")
-        .join(name)
-        .join(format!("{name}.mdo"));
-    let bytes = std::fs::read(path).ok()?;
-    let descriptor = formats_xml::read::parse(&bytes).ok()?;
-    match formats_xml::predefined_cct::decode_edt(&descriptor.root) {
-        morph1c_core::engine::Decoded::Error(cause) if !reason.contains(&cause) => {
-            Some(format!("{name}: predefined: {cause}. {reason}"))
-        }
-        _ => None,
-    }
+    Ok(())
 }
 
 /// Stage only a validated, immutable snapshot. Borrowed readers never see the
@@ -871,7 +320,7 @@ pub(crate) fn read_codec(
     let run = || {
         let (mut config, skipped) =
             morph1c_pipeline::read_config(format, root, &ConvertOptions::default())
-                .map_err(|error| codec_read_error(root, error))?;
+                .map_err(EdtError::source)?;
         if !skipped.is_empty() {
             return Err(EdtError::new("codec unexpectedly skipped metadata"));
         }
@@ -888,20 +337,16 @@ pub(crate) fn read_codec(
         _ => run(),
     }
 }
-fn render_with_interfaces(
+fn render(
     format: Format,
     config: &Configuration,
     dest: &Path,
     v: FormatVersion,
-    iface_files: &BTreeMap<String, Vec<u8>>,
 ) -> Result<SourceTree, EdtError> {
     morph1c_core::version::with_roundtrip_target(v, || {
         morph1c_pipeline::write_config(format, config, dest)
     })
     .map_err(EdtError::source)?;
-    if format == Format::Designer {
-        interfaces::write_to_dir(dest, interfaces::DESIGNER_PREFIX, iface_files)?;
-    }
     bounded::read_tree(dest, large_limits())
 }
 
@@ -1014,18 +459,11 @@ fn inventory_accounting_with_profile(
     profile: FormatVersion,
     restored_forms: &BTreeSet<String>,
 ) -> Result<Vec<FileAccounting>, EdtError> {
-    // A regenerated tree carries the writer's composed (NFC) name spelling while the
-    // source tree may carry a decomposed (NFD) spelling; match them as the same file.
-    let mut index = BTreeMap::<String, &SourceEntry>::new();
-    for entry in rebuilt.entries() {
-        let key = disk::normalized_path(entry.path().as_str()).into_owned();
-        if index.insert(key, entry).is_some() {
-            return Err(EdtError::new(format!(
-                "{}: regenerated tree has two paths that normalize to the same file",
-                entry.path()
-            )));
-        }
-    }
+    let index = rebuilt
+        .entries()
+        .iter()
+        .map(|e| (e.path().as_str(), e))
+        .collect::<BTreeMap<_, _>>();
     let mut accounting = Vec::new();
     let mut failure_count = 0usize;
     let mut failures = Vec::new();
@@ -1041,9 +479,7 @@ fn inventory_accounting_with_profile(
     for e in source.entries() {
         let path = e.path().as_str();
         if format == Format::Designer && path == "ConfigDumpInfo.xml" {
-            let regenerated = index
-                .get(disk::normalized_path(path).as_ref())
-                .map(|e| e.bytes());
+            let regenerated = index.get(path).map(|e| e.bytes());
             let typed = formats_xml::form::compare_native_data_path_annotations(
                 e.bytes(),
                 regenerated,
@@ -1066,7 +502,7 @@ fn inventory_accounting_with_profile(
             }
             continue;
         }
-        if let Some(new) = index.get(disk::normalized_path(path).as_ref()) {
+        if let Some(new) = index.get(path) {
             // Descriptors are parsed with totality checks and regenerated from typed IR.
             // Lexical differences are represented by provenance. Every other artifact
             // must regenerate byte-exactly, so unclaimed body fragments fail closed.
@@ -1171,20 +607,6 @@ pub(crate) fn write_project_controls(
     Ok(())
 }
 
-pub(crate) fn validate_xml_to_edt_root(bytes: &[u8]) -> Result<(), EdtError> {
-    use ibcmd_xml::metadata::{PackageIntent, inspect_package_intent};
-
-    let document = ibcmd_xml::XmlReader::from_slice(bytes).map_err(EdtError::source)?;
-    if inspect_package_intent(&document).map_err(EdtError::source)?
-        == Some(PackageIntent::Extension)
-    {
-        return Err(EdtError::new(
-            "XML to EDT extension conversion is unsupported",
-        ));
-    }
-    Ok(())
-}
-
 pub(crate) fn xml_to_edt(
     source: &SourceTree,
     o: &ConversionOptions,
@@ -1207,13 +629,6 @@ pub(crate) fn xml_to_edt(
             "XML input occupies reserved provenance namespace",
         ));
     }
-    if let Some(root) = source
-        .entries()
-        .iter()
-        .find(|entry| entry.path().as_str() == "Configuration.xml")
-    {
-        validate_xml_to_edt_root(root.bytes())?;
-    }
     let stage = tempfile::Builder::new()
         .prefix("ibcmd-edt-")
         .tempdir()
@@ -1221,21 +636,12 @@ pub(crate) fn xml_to_edt(
     let src = stage.path().join("xml");
     publish_new_with_limits(source, &src, large_limits()).map_err(EdtError::source)?;
     let config = read_codec(Format::Designer, &src, v)?;
-    let iface_files = interfaces::collect_from_tree(source, interfaces::DESIGNER_PREFIX)?;
-    let rebuilt = render_with_interfaces(
-        Format::Designer,
-        &config,
-        &stage.path().join("rebuilt"),
-        v,
-        &iface_files,
-    )?;
+    let rebuilt = render(Format::Designer, &config, &stage.path().join("rebuilt"), v)?;
     let forms = native_body_closure(&config, &rebuilt, &stage.path().join("rebuilt"), v)?;
     let accounting =
         inventory_accounting_with_profile(source, &rebuilt, Format::Designer, v, &forms)?;
     drop(rebuilt);
-    let generated = stage.path().join("generated");
-    write_edt_project(&config, &generated, v)?;
-    let converted = bounded::read_tree(&generated, large_limits())?;
+    let converted = render(Format::Edt, &config, &stage.path().join("generated"), v)?;
     let mut entries = Vec::new();
     for e in converted.entries() {
         entries.push(
@@ -1244,10 +650,6 @@ pub(crate) fn xml_to_edt(
         );
     }
     drop(converted);
-    entries.extend(interfaces::entries_for_tree(
-        interfaces::EDT_PREFIX,
-        &iface_files,
-    )?);
     entries.extend(project_controls(&config, runtime)?);
     let project = SourceTree::new(entries).map_err(EdtError::source)?;
     let canonical = canonical(source, o)?;
@@ -1271,89 +673,25 @@ pub(crate) fn xml_to_edt(
 
 pub(crate) fn edt_to_xml(project: &Project, o: &ConversionOptions) -> Result<Conversion, EdtError> {
     let v = options(o)?;
-    let base = project_version(project.tree(), o, v)?;
+    project_version(project.tree(), o, v)?;
     bounded::validate_tree(project.tree())?;
-    let nature = validate_controls(project.tree())?;
+    validate_controls(project.tree())?;
     let stage = tempfile::Builder::new()
         .prefix("ibcmd-edt-")
         .tempdir()
         .map_err(EdtError::source)?;
     let src = stage.path().join("project");
     publish_new_with_limits(project.tree(), &src, large_limits()).map_err(EdtError::source)?;
-    let edt_root = src.join("src");
-    let borrowed = if base.is_some() {
-        let bytes = std::fs::read(edt_root.join(borrowed_languages::CONFIGURATION))
-            .map_err(EdtError::source)?;
-        BorrowedLanguages::read(&bytes)?
-    } else {
-        BorrowedLanguages::default()
-    };
-    if let Some(bytes) = &borrowed.codec_input {
-        std::fs::write(edt_root.join(borrowed_languages::CONFIGURATION), bytes)
-            .map_err(EdtError::source)?;
-    }
-    let common_modules = if base.is_some() {
-        BorrowedCommonModules::read(
-            project
-                .entries()
-                .iter()
-                .filter_map(|entry| entry.path().as_str().strip_prefix("src/")),
-            &edt_root,
-        )?
-    } else {
-        BorrowedCommonModules::default()
-    };
-    common_modules.write_codec_input(&edt_root)?;
-    let descriptors = if base.is_some() {
-        BorrowedDescriptors::read(
-            project
-                .entries()
-                .iter()
-                .filter_map(|entry| entry.path().as_str().strip_prefix("src/")),
-            &edt_root,
-            v,
-        )?
-    } else {
-        BorrowedDescriptors::read_ide_suppressions(
-            project
-                .entries()
-                .iter()
-                .filter_map(|entry| entry.path().as_str().strip_prefix("src/")),
-            &edt_root,
-        )?
-    };
-    descriptors.write_codec_input(&edt_root)?;
-    let mut config = read_codec(Format::Edt, &edt_root, v)?;
-    validate_project_root(base, nature, &config)?;
-    let iface_files = interfaces::collect_from_tree(project.tree(), interfaces::EDT_PREFIX)?;
-    let rebuilt = render_with_interfaces(
-        Format::Edt,
-        &config,
-        &stage.path().join("rebuilt"),
-        v,
-        &iface_files,
-    )?;
+    let config = read_codec(Format::Edt, &src.join("src"), v)?;
+    let rebuilt = render(Format::Edt, &config, &stage.path().join("rebuilt"), v)?;
     let src_tree = SourceTree::new(
         project
             .entries()
             .iter()
             .filter_map(|e| e.path().as_str().strip_prefix("src/").map(|p| (p, e)))
-            .filter(|(path, _)| !descriptors.consumed_asset(path))
             .map(|(p, e)| {
-                let path = SourcePath::new(descriptors.child_folders.counterpart(p))
-                    .map_err(EdtError::source)?;
-                if p == borrowed_languages::CONFIGURATION
-                    && let Some(bytes) = &borrowed.codec_input
-                {
-                    SourceEntry::from_bytes(path, bytes.clone()).map_err(EdtError::source)
-                } else if let Some(bytes) = common_modules
-                    .codec_input(p)
-                    .or_else(|| descriptors.codec_input(p))
-                {
-                    SourceEntry::from_bytes(path, bytes.to_vec()).map_err(EdtError::source)
-                } else {
-                    e.with_path(path).map_err(EdtError::source)
-                }
+                e.with_path(SourcePath::new(p).map_err(EdtError::source)?)
+                    .map_err(EdtError::source)
             })
             .collect::<Result<Vec<_>, _>>()?,
     )
@@ -1363,15 +701,18 @@ pub(crate) fn edt_to_xml(project: &Project, o: &ConversionOptions) -> Result<Con
     drop(src_tree);
     drop(rebuilt);
     for a in &mut accounting {
-        let original = descriptors.child_folders.counterpart(a.path.as_str());
-        a.path = SourcePath::new(format!("src/{original}")).map_err(EdtError::source)?;
+        a.path = SourcePath::new(format!("src/{}", a.path)).map_err(EdtError::source)?;
     }
     for e in project
         .entries()
         .iter()
         .filter(|e| !e.path().as_str().starts_with("src/"))
     {
-        if !is_known_project_control(e.path().as_str()) {
+        if !matches!(
+            e.path().as_str(),
+            "DT-INF/PROJECT.PMF" | ".project" | ".settings/org.eclipse.core.resources.prefs"
+        ) && !e.path().as_str().starts_with(provenance::PREFIX)
+        {
             return Err(EdtError::new(format!(
                 "{}: unknown EDT project control file",
                 e.path()
@@ -1382,19 +723,9 @@ pub(crate) fn edt_to_xml(project: &Project, o: &ConversionOptions) -> Result<Con
             disposition: Disposition::Converted,
         });
     }
-    for path in descriptors.consumed_asset_paths() {
-        accounting.push(FileAccounting {
-            path: SourcePath::new(format!("src/{path}")).map_err(EdtError::source)?,
-            disposition: Disposition::Converted,
-        });
-    }
+    let rendered = render(Format::Designer, &config, &stage.path().join("xml"), v)?;
     let tree = match provenance::restore(project.tree(), o, &config)? {
         Some(original) => {
-            if base.is_some() {
-                return Err(EdtError::new(
-                    "retained Designer provenance is unsupported for EDT extensions",
-                ));
-            }
             // Payload and manifest are untrusted. Hashes alone cannot establish
             // that retained XML describes the EDT currently being converted.
             bounded::validate_tree(&original)?;
@@ -1402,14 +733,11 @@ pub(crate) fn edt_to_xml(project: &Project, o: &ConversionOptions) -> Result<Con
             publish_new_with_limits(&original, &original_path, large_limits())
                 .map_err(EdtError::source)?;
             let original_config = read_codec(Format::Designer, &original_path, v)?;
-            let original_ifaces =
-                interfaces::collect_from_tree(&original, interfaces::DESIGNER_PREFIX)?;
-            let original_regenerated = render_with_interfaces(
+            let original_regenerated = render(
                 Format::Designer,
                 &original_config,
                 &stage.path().join("validated-original-rebuilt"),
                 v,
-                &original_ifaces,
             )?;
             let forms = native_body_closure(
                 &original_config,
@@ -1426,7 +754,6 @@ pub(crate) fn edt_to_xml(project: &Project, o: &ConversionOptions) -> Result<Con
             )?;
             if provenance::semantic_digest(&original_config)?
                 != provenance::semantic_digest(&config)?
-                || original_ifaces != iface_files
             {
                 return Err(EdtError::new(
                     "retained original XML disagrees with current typed EDT semantics",
@@ -1434,27 +761,7 @@ pub(crate) fn edt_to_xml(project: &Project, o: &ConversionOptions) -> Result<Con
             }
             original
         }
-        None => {
-            project_designer_defaults(&mut config, v, &edt_root)?;
-            project_designer_root_event_order(&mut config);
-            let destination = stage.path().join("xml");
-            let rendered =
-                render_with_interfaces(Format::Designer, &config, &destination, v, &iface_files)?;
-            if base.is_some() {
-                borrowed.write_designer(&destination)?;
-                common_modules.write_designer(&destination)?;
-                descriptors.write_designer(&destination, v, None, None)?;
-                if v == FormatVersion::new(2, 20) {
-                    crate::dcs_defaults::write(
-                        &destination,
-                        rendered.entries().iter().map(|entry| entry.path().as_str()),
-                    )?;
-                }
-                bounded::read_tree(&destination, large_limits())?
-            } else {
-                rendered
-            }
-        }
+        None => rendered,
     };
     let canonical = canonical(&tree, o)?;
     Ok(Conversion {
@@ -1503,7 +810,7 @@ fn canonical(tree: &SourceTree, o: &ConversionOptions) -> Result<CanonicalConfig
     canonical_inventory(tree, o)
 }
 pub(crate) fn canonical_inventory(
-    inventory: &(impl CanonicalInventory + Sync),
+    inventory: &impl CanonicalInventory,
     o: &ConversionOptions,
 ) -> Result<CanonicalConfiguration, EdtError> {
     canonical_inventory_with_policy(
@@ -1513,126 +820,107 @@ pub(crate) fn canonical_inventory(
     )
 }
 pub(crate) fn canonical_inventory_with_policy(
-    inventory: &(impl CanonicalInventory + Sync),
+    inventory: &impl CanonicalInventory,
     o: &ConversionOptions,
     operation: ibcmd_core::source_policy::SourceOperationPolicy,
 ) -> Result<CanonicalConfiguration, EdtError> {
     let profile = ProfileId::parse(&format!("xml-{}", o.xml_dialect)).map_err(EdtError::source)?;
-    let mut metadata_indices = Vec::new();
-    for file_index in 0..inventory.len() {
-        if inventory.metadata_file(file_index)? {
-            metadata_indices.push(file_index);
-        }
-    }
     let mut objects = Vec::new();
     let mut model_budget = ibcmd_core::model::CanonicalConfigurationBudget::with_policy(operation);
     let mut owners = BTreeMap::new();
     let mut uuids = BTreeSet::new();
     let mut metadata_paths = BTreeSet::new();
     let mut named_owners = Vec::new();
-    const DECODE_CHUNK_SIZE: usize = 64;
-    for chunk in metadata_indices.chunks(DECODE_CHUNK_SIZE) {
-        let decoded: Vec<Result<_, EdtError>> = chunk
-            .par_iter()
-            .copied()
-            .map(|file_index| {
-                let e = inventory.file(file_index);
-                let bytes = inventory.read(file_index)?;
-                let doc = ibcmd_xml::XmlReader::from_slice(&bytes).map_err(EdtError::source)?;
-                // Filesystem paths and diagnostic segments have different bounds.
-                // Use the stable source-tree index; retain the exact physical path in
-                // errors below rather than truncating Cyrillic names or relaxing the
-                // common model's bounded diagnostic strings.
-                let path = ObjectPath::new_with_policy(
-                    vec![
-                        PathSegment::name_with_policy("source_files", operation)
-                            .map_err(EdtError::source)?,
-                        PathSegment::index(u32::try_from(file_index).map_err(EdtError::source)?),
-                    ],
-                    operation,
-                )
-                .map_err(EdtError::source)?;
-                let envelope = ibcmd_xml::decode_source_metadata_envelope_with_policy(
-                    &doc,
-                    profile.clone(),
-                    path,
-                    operation,
-                )
-                .map_err(|error| {
-                    EdtError::new(format!("{}: canonical metadata bridge: {error}", e.path))
-                })?;
-                let root = envelope.root().identity().uuid();
-                let stem = e.path.strip_suffix(".xml").unwrap_or(e.path);
-                let mut local_named_owners = Vec::new();
-                // Link separately stored metadata only through validated, explicit
-                // ChildObjects references. An incidental neighbouring path is no proof
-                // of ownership. The source decoder above rejects unknown bare kinds.
-                if let Some(descriptor) = doc.root().children().iter().find_map(|node| match node {
-                    ibcmd_xml::XmlNode::Element(element) => Some(element),
-                    _ => None,
-                }) && descriptor.name().local() != "Configuration"
-                {
-                    for child in descriptor
-                        .children()
-                        .iter()
-                        .filter_map(|node| match node {
-                            ibcmd_xml::XmlNode::Element(element)
-                                if element.name().local() == "ChildObjects" =>
-                            {
-                                Some(element)
-                            }
-                            _ => None,
-                        })
-                        .flat_map(|children| children.children())
-                        .filter_map(|node| match node {
-                            ibcmd_xml::XmlNode::Element(element)
-                                if element.attributes().is_empty() =>
-                            {
-                                Some(element)
-                            }
-                            _ => None,
-                        })
+    for file_index in 0..inventory.len() {
+        let e = inventory.file(file_index);
+        if !inventory.metadata_file(file_index)? {
+            continue;
+        }
+        metadata_paths.insert(e.path);
+        let bytes = inventory.read(file_index)?;
+        let doc = ibcmd_xml::XmlReader::from_slice(&bytes).map_err(EdtError::source)?;
+        // Filesystem paths and diagnostic segments have different bounds.
+        // Use the stable source-tree index; retain the exact physical path in
+        // errors below rather than truncating Cyrillic names or relaxing the
+        // common model's bounded diagnostic strings.
+        let path = ObjectPath::new_with_policy(
+            vec![
+                PathSegment::name_with_policy("source_files", operation)
+                    .map_err(EdtError::source)?,
+                PathSegment::index(u32::try_from(file_index).map_err(EdtError::source)?),
+            ],
+            operation,
+        )
+        .map_err(EdtError::source)?;
+        let envelope = ibcmd_xml::decode_source_metadata_envelope_with_policy(
+            &doc,
+            profile.clone(),
+            path,
+            operation,
+        )
+        .map_err(|error| {
+            EdtError::new(format!("{}: canonical metadata bridge: {error}", e.path))
+        })?;
+        let root = envelope.root().identity().uuid();
+        let stem = e.path.strip_suffix(".xml").unwrap_or(e.path);
+        owners.insert(stem.to_string(), root);
+        // Link separately stored metadata only through validated, explicit
+        // ChildObjects references. An incidental neighbouring path is no proof
+        // of ownership. The source decoder above rejects unknown bare kinds.
+        if let Some(descriptor) = doc.root().children().iter().find_map(|node| match node {
+            ibcmd_xml::XmlNode::Element(element) => Some(element),
+            _ => None,
+        }) && descriptor.name().local() != "Configuration"
+        {
+            for child in descriptor
+                .children()
+                .iter()
+                .filter_map(|node| match node {
+                    ibcmd_xml::XmlNode::Element(element)
+                        if element.name().local() == "ChildObjects" =>
                     {
-                        let collection = match child.name().local() {
-                            "Form" => "Forms",
-                            "Template" => "Templates",
-                            "Subsystem" => "Subsystems",
-                            "Recalculation" => "Recalculations",
-                            "Table" => "Tables",
-                            _ => continue,
-                        };
-                        let name = child
-                            .children()
-                            .iter()
-                            .filter_map(|node| match node {
-                                ibcmd_xml::XmlNode::Text(text) => Some(text.value()),
-                                _ => None,
-                            })
-                            .collect::<String>();
-                        if !name.is_empty() {
-                            local_named_owners.push((format!("{stem}/{collection}/{name}"), root));
-                        }
+                        Some(element)
                     }
+                    _ => None,
+                })
+                .flat_map(|children| children.children())
+                .filter_map(|node| match node {
+                    ibcmd_xml::XmlNode::Element(element) if element.attributes().is_empty() => {
+                        Some(element)
+                    }
+                    _ => None,
+                })
+            {
+                let collection = match child.name().local() {
+                    "Form" => "Forms",
+                    "Template" => "Templates",
+                    "Subsystem" => "Subsystems",
+                    "Recalculation" => "Recalculations",
+                    "Table" => "Tables",
+                    _ => continue,
+                };
+                let name = child
+                    .children()
+                    .iter()
+                    .filter_map(|node| match node {
+                        ibcmd_xml::XmlNode::Text(text) => Some(text.value()),
+                        _ => None,
+                    })
+                    .collect::<String>();
+                if !name.is_empty() {
+                    named_owners.push((format!("{stem}/{collection}/{name}"), root));
                 }
-                Ok((e.path, stem.to_string(), envelope, local_named_owners))
-            })
-            .collect();
-        for item in decoded {
-            let (file_path, stem, envelope, local_named_owners) = item?;
-            metadata_paths.insert(file_path);
-            let root = envelope.root().identity().uuid();
-            owners.insert(stem, root);
-            named_owners.extend(local_named_owners);
-            for object in std::iter::once(envelope.root()).chain(envelope.descendants()) {
-                if uuids.insert(object.identity().uuid()) {
-                    model_budget.add_object(object).map_err(EdtError::source)?;
-                    objects.push(object.clone());
-                } else {
-                    return Err(EdtError::new(format!(
-                        "{}: duplicate canonical metadata UUID",
-                        file_path
-                    )));
-                }
+            }
+        }
+        for object in std::iter::once(envelope.root()).chain(envelope.descendants()) {
+            if uuids.insert(object.identity().uuid()) {
+                model_budget.add_object(object).map_err(EdtError::source)?;
+                objects.push(object.clone());
+            } else {
+                return Err(EdtError::new(format!(
+                    "{}: duplicate canonical metadata UUID",
+                    e.path
+                )));
             }
         }
     }
@@ -1767,7 +1055,7 @@ pub(crate) fn body_root(bytes: &[u8]) -> Result<(String, String), EdtError> {
 }
 
 fn same_body(a: &SourceEntry, b: &SourceEntry) -> Result<bool, EdtError> {
-    if !disk::paths_equivalent(a.path().as_str(), b.path().as_str()) {
+    if a.path() != b.path() {
         return Ok(false);
     }
     same_body_bytes(a.path().as_str(), a.bytes(), b.bytes())
@@ -1798,55 +1086,10 @@ pub(crate) fn same_body_bytes(path: &str, a: &[u8], b: &[u8]) -> Result<bool, Ed
             )
         })
     {
-        // XML 1.0 normalizes physical CRLF and CR before parsing.
-        // Keep numeric character references untouched.
-        let normalized = |input: &[u8]| {
-            let text = std::str::from_utf8(input).map_err(EdtError::source)?;
-            let xml = text.replace("\r\n", "\n").replace('\r', "\n");
-            morph1c_pipeline::dcs_qname_semantic_bytes(xml.as_bytes()).map_err(EdtError::new)
-        };
-        return Ok(normalized(a)? == normalized(b)?);
-    }
-    let graphical_scheme_path =
-        (parts.len() == 3 && parts[0] == "BusinessProcesses" && parts[2] == "Flowchart.scheme")
-            || (parts.len() == 3 && parts[0] == "CommonTemplates" && parts[2] == "Template.scheme")
-            || (parts.len() == 5 && parts[2] == "Templates" && parts[4] == "Template.scheme");
-    if graphical_scheme_path
-        && body_root(a).is_ok_and(|root| {
-            root == (
-                "GraphicalSchema".into(),
-                "http://v8.1c.ru/8.3/xcf/scheme".into(),
-            )
-        })
-        && body_root(b).is_ok_and(|root| {
-            root == (
-                "GraphicalSchema".into(),
-                "http://v8.1c.ru/8.3/xcf/scheme".into(),
-            )
-        })
-    {
-        let normalize_edt_scheme = |bytes: &[u8]| -> Option<Vec<u8>> {
-            if bytes.starts_with(b"\xef\xbb\xbf") {
-                return None;
-            }
-            if !bytes.contains(&b'\r') {
-                return Some(bytes.to_vec());
-            }
-            for (i, &ch) in bytes.iter().enumerate() {
-                if ch == b'\r' && bytes.get(i + 1) != Some(&b'\n') {
-                    return None;
-                }
-                if ch == b'\n' && (i == 0 || bytes[i - 1] != b'\r') {
-                    return None;
-                }
-            }
-            let text = std::str::from_utf8(bytes).ok()?;
-            Some(text.replace("\r\n", "\n").into_bytes())
-        };
-        return Ok(matches!(
-            (normalize_edt_scheme(a), normalize_edt_scheme(b)),
-            (Some(left), Some(right)) if left == right
-        ));
+        return Ok(
+            morph1c_pipeline::dcs_qname_semantic_bytes(a).map_err(EdtError::new)?
+                == morph1c_pipeline::dcs_qname_semantic_bytes(b).map_err(EdtError::new)?,
+        );
     }
     if relative == format!("Ext/{}", formats_xml::md_picture::RESOURCE) {
         return Ok(formats_xml::md_picture::same_resource(a, b));
@@ -1913,27 +1156,6 @@ pub(crate) fn same_body_bytes(path: &str, a: &[u8], b: &[u8]) -> Result<bool, Ed
                 == formats_xml::form::read_chart_sidecar(b).map_err(EdtError::source)?,
         );
     }
-    if chart_sidecar_path && parts.last().copied() == Some("PlannerSettings.pnrs") {
-        // The strict planner codec accounts for every source node and attribute.
-        // Compare the complete typed settings; the sparse EDT sidecar and the dense
-        // Designer inline block are two serializations of the same model.
-        return Ok(
-            formats_xml::form::read_planner_sidecar(a).map_err(EdtError::source)?
-                == formats_xml::form::read_planner_sidecar(b).map_err(EdtError::source)?,
-        );
-    }
-
-    let list_settings_path =
-        parts.last().copied() == Some("ListSettings.dcss") && parts.contains(&"ExtInfo");
-    if list_settings_path {
-        // The total typed sidecar reader consumes every node; equality of the typed
-        // settings (transient source-spelling facets are serde-skipped) proves the two
-        // spellings carry the same values, including the current-EDT ordering variants.
-        let left = formats_xml::form::read_list_settings_dcss(a).map_err(EdtError::source)?;
-        let right = formats_xml::form::read_list_settings_dcss(b).map_err(EdtError::source)?;
-        return Ok(serde_json::to_value(&left).map_err(EdtError::source)?
-            == serde_json::to_value(&right).map_err(EdtError::source)?);
-    }
     let additional_index_format = match parts.as_slice() {
         [_, _, "AdditionalIndexes.aindex"] => Some(Format::Edt),
         [_, _, "Ext", "AdditionalIndexes.xml"] => Some(Format::Designer),
@@ -1951,12 +1173,10 @@ pub(crate) fn same_body_bytes(path: &str, a: &[u8], b: &[u8]) -> Result<bool, Ed
         // The strict typed codec consumes the complete known sidecar, including
         // every value and ordered item. Empty-element/indentation spelling is
         // physical; unknown fields, attributes and namespaces remain errors.
-        let left = formats_xml::form::read_conditional_appearance_dcssca_with_framing(a)
-            .map_err(EdtError::source)?;
-        let right = formats_xml::form::read_conditional_appearance_dcssca_with_framing(b)
-            .map_err(EdtError::source)?;
-        return Ok(left.items == right.items
-            && left.envelope_without_lf_pal == right.envelope_without_lf_pal);
+        return Ok(formats_xml::form::read_conditional_appearance_dcssca(a)
+            .map_err(EdtError::source)?
+            == formats_xml::form::read_conditional_appearance_dcssca(b)
+                .map_err(EdtError::source)?);
     }
     let mobile_format = match path {
         "Ext/MobileClientSignature.bin"
@@ -2011,7 +1231,6 @@ pub(crate) fn same_body_bytes(path: &str, a: &[u8], b: &[u8]) -> Result<bool, Ed
                 | "MainSectionCommandInterface"
                 | "ClientApplicationInterface"
                 | "HomePageWorkArea"
-                | "StandaloneContent"
                 | "Rights"
                 | "Form"
                 | "DataCompositionSchema"
@@ -2126,47 +1345,6 @@ pub(crate) fn same_body_bytes(path: &str, a: &[u8], b: &[u8]) -> Result<bool, Ed
                     == Some("form:ColumnGroupExtInfo")
                 && !mixed
                 && !preserve_space;
-            let edt_form = path.first().copied() == Some("{http://g5.1c.ru/v8/dt/form}Form");
-            let edt_control = attrs
-                .get("{http://www.w3.org/2001/XMLSchema-instance}type")
-                .and_then(|value| value.split_once(':'))
-                .filter(|(prefix, _)| {
-                    namespaces.get(*prefix).map(String::as_str)
-                        == Some("http://g5.1c.ru/v8/dt/form")
-                })
-                .map(|(_, class)| class);
-            let sparse_edt_default = if !edt_form || mixed || preserve_space {
-                None
-            } else if path.len() == 1 {
-                Some(("{}autoTitle", "false"))
-            } else if name == "{}items"
-                && matches!(edt_control, Some("FormField" | "FormGroup" | "Table"))
-            {
-                Some(("{}visible", "false"))
-            } else if name == "{}items" && edt_control == Some("Button") {
-                Some(("{}representation", "Text"))
-            } else if path.len() >= 3
-                && path[path.len() - 2] == "{}items"
-                && name == "{}extInfo"
-                && edt_control == Some("UsualGroupExtInfo")
-                && attrs.len() == 1
-            {
-                // EDT FormPackageImpl declares this slot as EBoolean with
-                // its implicit false default. The XML codec may omit it.
-                Some(("{}showTitle", "false"))
-            } else if path.len() == 4
-                && path[1..] == ["{}parameters", "{}valueType", "{}stringQualifiers"]
-                && attrs.is_empty()
-                && e.children()
-                    .iter()
-                    .filter(|node| matches!(node, XmlNode::Element(_)))
-                    .count()
-                    == 1
-            {
-                Some(("{}length", "0"))
-            } else {
-                None
-            };
             // Original SDK empty Picture import leaves this exact containment
             // null; its 8.5.1 writer materializes the empty node. No other slot
             // or nonempty picture shares this equivalence.
@@ -2223,14 +1401,6 @@ pub(crate) fn same_body_bytes(path: &str, a: &[u8], b: &[u8]) -> Result<bool, Ed
                         {
                             continue;
                         }
-                        if let Some((property, default)) = sparse_edt_default
-                            && value == serde_json::json!([property, {}, [["text", default]]])
-                            && e.children().iter().filter(|node| matches!(node,
-                                XmlNode::Element(child) if expanded(child.name(), false).is_ok_and(|name| name == property)
-                            )).count() == 1
-                        {
-                            continue;
-                        }
                         if nullable_choice_picture
                             && (value
                                 == serde_json::json!([
@@ -2262,14 +1432,6 @@ pub(crate) fn same_body_bytes(path: &str, a: &[u8], b: &[u8]) -> Result<bool, Ed
                                 "text",
                                 digits.strip_suffix(".0").unwrap_or(&digits)
                             ]));
-                        } else if edt_form
-                            && let Some(serde_json::Value::Array(previous)) = children.last_mut()
-                            && previous.first().and_then(serde_json::Value::as_str) == Some("text")
-                            && let Some(serde_json::Value::String(value)) = previous.get_mut(1)
-                        {
-                            // Entity references may split XML character data into
-                            // several reader events without changing the text.
-                            value.push_str(t.value());
                         } else {
                             children.push(serde_json::json!(["text", t.value()]));
                         }
@@ -2284,19 +1446,8 @@ pub(crate) fn same_body_bytes(path: &str, a: &[u8], b: &[u8]) -> Result<bool, Ed
             }
             Ok(serde_json::json!([name, attrs, children]))
         }
-        let edt_form = root_a.0 == "Form" && root_a.1 == "http://g5.1c.ru/v8/dt/form";
-        let read_body = |bytes: &[u8]| {
-            if edt_form && bytes.contains(&b'\r') {
-                // XML normalizes physical line endings before resolving character references.
-                let xml = std::str::from_utf8(bytes).map_err(EdtError::source)?;
-                let xml = xml.replace("\r\n", "\n").replace('\r', "\n");
-                ibcmd_xml::XmlReader::from_slice(xml.as_bytes()).map_err(EdtError::source)
-            } else {
-                ibcmd_xml::XmlReader::from_slice(bytes).map_err(EdtError::source)
-            }
-        };
-        let da = read_body(a)?;
-        let db = read_body(b)?;
+        let da = ibcmd_xml::XmlReader::from_slice(a).map_err(EdtError::source)?;
+        let db = ibcmd_xml::XmlReader::from_slice(b).map_err(EdtError::source)?;
         // These are the source-family codec bodies whose structured emitters
         // explicitly define indentation/BOM/EOL conventions. Unknown XML bodies
         // must remain byte-exact; this is not a general XML comparison mode.
@@ -2307,7 +1458,6 @@ pub(crate) fn same_body_bytes(path: &str, a: &[u8], b: &[u8]) -> Result<bool, Ed
                     | "MainSectionCommandInterface"
                     | "ClientApplicationInterface"
                     | "HomePageWorkArea"
-                    | "StandaloneContent"
                     | "Rights"
                     | "Form"
                     | "DataCompositionSchema"
@@ -2333,13 +1483,8 @@ pub(crate) fn same_body_bytes(path: &str, a: &[u8], b: &[u8]) -> Result<bool, Ed
             "xml".to_string(),
             "http://www.w3.org/XML/1998/namespace".to_string(),
         )]);
-        let left = normalized(da.root(), &namespaces, false, &[], false)?;
-        let right = normalized(db.root(), &namespaces, false, &[], false)?;
-        if left == right {
-            return Ok(true);
-        }
-        // Fall through to the typed form equivalence below: a dialect-lexical presence
-        // difference may still carry the same typed form body.
+        return Ok(normalized(da.root(), &namespaces, false, &[], false)?
+            == normalized(db.root(), &namespaces, false, &[], false)?);
     }
     if path.ends_with(".bsl") || path.ends_with(".html") {
         let normalize = |bytes: &[u8]| {
@@ -2349,326 +1494,12 @@ pub(crate) fn same_body_bytes(path: &str, a: &[u8], b: &[u8]) -> Result<bool, Ed
         };
         return Ok(normalize(a).is_some() && normalize(a) == normalize(b));
     }
-
-    let form_dialect = if parts.last().copied() == Some("Form.form") {
-        Some(formats_xml::form::FormDialect::Edt)
-    } else if parts.len() >= 2
-        && parts.last().copied() == Some("Form.xml")
-        && parts[parts.len() - 2] == "Ext"
-        && (parts.first().copied() == Some("CommonForms") || parts.contains(&"Forms"))
-    {
-        Some(formats_xml::form::FormDialect::Designer)
-    } else {
-        None
-    };
-    if let Some(dialect) = form_dialect
-        && let (Ok(left), Ok(right)) = (
-            formats_xml::form::read_form(dialect, a),
-            formats_xml::form::read_form(dialect, b),
-        )
-    {
-        // Both bodies are read by the SAME total, node-claiming form reader. Equal typed
-        // bodies (serde-skipped source-spelling facets aside) mean the writer normalized
-        // only dialect-lexical presence spellings — no typed content was lost.
-        return Ok(serde_json::to_value(&left).map_err(EdtError::source)?
-            == serde_json::to_value(&right).map_err(EdtError::source)?);
-    }
     Ok(false)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn edt_predefined_failure_keeps_the_type_error_before_valid_siblings() {
-        let root = tempfile::tempdir().unwrap();
-        let dir = root.path().join("ChartsOfCharacteristicTypes/Probe");
-        std::fs::create_dir_all(&dir).unwrap();
-        let descriptor = dir.join("Probe.mdo");
-        for wide in [false, true] {
-            let sibling = if wide {
-                r#"<items id="a1000000-0000-4000-8000-000000001202">
-                   <name>Next</name><type><types>Boolean</types></type></items>"#
-            } else {
-                ""
-            };
-            let xml = format!(
-                r#"<?xml version="1.0" encoding="UTF-8"?>
-<mdclass:ChartOfCharacteristicTypes xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass"
-    uuid="a1000000-0000-4000-8000-000000001200">
-  <name>Probe</name>
-  <type><types>Boolean</types></type>
-  <predefined>
-    <items id="a1000000-0000-4000-8000-000000001201">
-      <name>First</name><type><types>UnknownType</types></type>
-    </items>{sibling}
-  </predefined>
-</mdclass:ChartOfCharacteristicTypes>"#
-            );
-            std::fs::write(&descriptor, xml).unwrap();
-            let error = read_codec(Format::Edt, root.path(), FormatVersion::new(2, 20))
-                .err()
-                .unwrap()
-                .to_string();
-            assert_eq!(error.matches("unknown EDT type-id").count(), 1, "{error}");
-            assert!(error.contains("UnknownType"), "{error}");
-            assert_eq!(error.contains("source cell(s)"), wide, "{error}");
-        }
-    }
-
-    #[test]
-    fn dcs_normalizes_physical_line_breaks_but_preserves_character_references() {
-        let path = "CommonTemplates/Example/Ext/Template.xml";
-        let xml = |line: &str| {
-            format!(
-                r#"<DataCompositionSchema xmlns="http://v8.1c.ru/8.1/data-composition-system/schema"><query>one{line}two</query></DataCompositionSchema>"#
-            )
-        };
-        let same =
-            |line: &str| same_body_bytes(path, xml("\n").as_bytes(), xml(line).as_bytes()).unwrap();
-        assert!(same("\r\n"));
-        assert!(same("\r"));
-        assert!(!same(" "));
-        assert!(!same("&#13;"));
-    }
-
-    fn admission_options(edt_version: &str, xml_dialect: &str) -> ConversionOptions {
-        ConversionOptions {
-            edt_version: edt_version.to_owned(),
-            xml_dialect: xml_dialect.to_owned(),
-            runtime_version: None,
-        }
-    }
-
-    #[test]
-    fn admits_all_witnessed_2025_and_2026_series_and_patch_variants() {
-        for edt_version in [
-            "2025.1",
-            "2025.1.5",
-            "2025.2",
-            "2025.2.6",
-            "2026.1",
-            "2026.1.3",
-            "2026.2",
-            "2026.2.2",
-            "2026.2.2+21",
-        ] {
-            let version = options(&admission_options(edt_version, "2.20")).unwrap();
-            assert_eq!((version.major, version.minor), (2, 20), "{edt_version}");
-        }
-    }
-
-    #[test]
-    fn keeps_admitting_the_existing_2025_project_models() {
-        for edt_version in ["2025.2.3", "2025.2.3+30"] {
-            for (dialect, expected) in [("2.20", (2, 20)), ("2.21", (2, 21))] {
-                let version = options(&admission_options(edt_version, dialect)).unwrap();
-                assert_eq!(
-                    (version.major, version.minor),
-                    expected,
-                    "{edt_version}/{dialect}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn refuses_unwitnessed_or_malformed_edt_model_spellings() {
-        // `2024.2`, `2025.9.9`, `2026.9.1`, and `2027.1` are canonical spellings
-        // outside the admitted series (`2025.1`, `2025.2`, `2026.1`, `2026.2`);
-        // the rest are not valid versions of this axis.
-        for edt_version in [
-            "latest",
-            "2026",
-            "2026.2.2.x",
-            "2024.2",
-            "2025.9.9",
-            "2026.9.1",
-            "2027.1",
-            "",
-        ] {
-            let error = options(&admission_options(edt_version, "2.20")).unwrap_err();
-            assert!(
-                error
-                    .to_string()
-                    .contains("unsupported explicit EDT version"),
-                "{edt_version:?}: {error}"
-            );
-        }
-    }
-
-    #[test]
-    fn refuses_an_unsupported_xml_dialect_for_an_admitted_model() {
-        let error = options(&admission_options("2026.2.2", "2.19")).unwrap_err();
-        assert!(
-            error.to_string().contains("unsupported XML dialect"),
-            "{error}"
-        );
-    }
-
-    #[test]
-    fn accepts_the_witnessed_eclipse_workspace_runtime_prefs_control() {
-        // Witnessed in a genuine EDT 2026.2.x project: the Eclipse workspace
-        // line-separator setting contributes no Designer metadata.
-        let witness = b"eclipse.preferences.version=1\nline.separator=\\n\n";
-        let path = ".settings/org.eclipse.core.runtime.prefs";
-        assert!(validate_control(path, witness).unwrap().is_none());
-        assert!(is_workspace_auxiliary(path));
-    }
-
-    #[test]
-    fn refuses_unwitnessed_eclipse_workspace_runtime_prefs_controls() {
-        let path = ".settings/org.eclipse.core.runtime.prefs";
-        for bytes in [
-            b"eclipse.preferences.version=1\nline.separator=\\n\nextra.key=1\n".as_slice(),
-            b"eclipse.preferences.version=1\nline.separator=crlf\n".as_slice(),
-            b"line.separator=\\n\n".as_slice(),
-            b"eclipse.preferences.version=1\nline.separator=\\n\nextra.line\n".as_slice(),
-        ] {
-            assert!(
-                validate_control(path, bytes).is_err(),
-                "{:?}",
-                String::from_utf8_lossy(bytes)
-            );
-        }
-    }
-
-    #[test]
-    fn accepts_finder_metadata_without_ignoring_settings_controls() {
-        // `.DS_Store` is Finder OS metadata, not a 1C source. Only the exact
-        // name is accepted; `.settings/*` stays content-gated fail-closed.
-        assert!(is_workspace_auxiliary(".DS_Store"));
-        assert!(is_known_project_control(".DS_Store"));
-        for path in [
-            "DT-INF/PROJECT.PMF",
-            ".project",
-            ".settings/org.eclipse.core.resources.prefs",
-        ] {
-            assert!(is_known_project_control(path), "{path}");
-        }
-        assert!(!is_workspace_auxiliary(".settings"));
-        assert!(!is_known_project_control(".settings/unknown.prefs"));
-        assert!(!is_known_project_control(".DS_Store.bak"));
-        assert!(!is_known_project_control("notes.bin"));
-        // Project controls are never Designer metadata, so they cannot enter
-        // the XML output tree as a descriptor or interface source.
-        let store = SourceEntry::from_bytes(
-            SourcePath::new(".DS_Store").unwrap(),
-            b"\0\0\0\x01Bud1".to_vec(),
-        )
-        .unwrap();
-        assert!(!metadata_file(&store).unwrap());
-        assert!(!interfaces::is_edt_interface_path(".DS_Store"));
-    }
-
-    #[test]
-    fn clean_edt_orders_single_owner_native_event_groups_by_identifier() {
-        use morph1c_core::ir::{FormBody, FormEvent, form::NativeFormEventOrder};
-
-        let mut body = FormBody::new();
-        body.events = ["OnCreateAtServer", "ChoiceProcessing"]
-            .into_iter()
-            .map(|name| FormEvent {
-                name: name.to_owned(),
-                handler: format!("Handle{name}"),
-            })
-            .collect();
-        let original_events = body.events.clone();
-        project_form_root_event_order(&mut body);
-        let order = body.native_event_order.as_ref().unwrap();
-        assert_eq!(order.root, ["OnCreateAtServer", "ChoiceProcessing"]);
-        assert_eq!(order.merged, ["ChoiceProcessing", "OnCreateAtServer"]);
-        assert_eq!(body.events, original_events);
-
-        let native_source_order = NativeFormEventOrder {
-            merged: order.root.clone(),
-            ..order.clone()
-        };
-        body.native_event_order = Some(native_source_order.clone());
-        project_form_root_event_order(&mut body);
-        assert_eq!(body.native_event_order, Some(native_source_order));
-
-        body.native_event_order = None;
-        body.events[1].name = "UnknownEvent".to_owned();
-        project_form_root_event_order(&mut body);
-        assert!(body.native_event_order.is_none());
-    }
-
-    #[test]
-    fn clean_edt_uses_the_managed_record_identifier_for_activation_processing() {
-        use morph1c_core::ir::{FormBody, FormEvent};
-
-        let mut body = FormBody::new();
-        body.events = ["OnCreateAtServer", "ActivationProcessing"]
-            .into_iter()
-            .map(|name| FormEvent {
-                name: name.to_owned(),
-                handler: format!("Handle{name}"),
-            })
-            .collect();
-        project_form_root_event_order(&mut body);
-        assert!(body.native_event_order.is_none());
-
-        body.events.reverse();
-        project_form_root_event_order(&mut body);
-        assert_eq!(
-            body.native_event_order.unwrap().merged,
-            ["OnCreateAtServer", "ActivationProcessing"],
-        );
-    }
-
-    #[test]
-    fn compares_adjacent_edt_form_text_across_entity_boundaries() {
-        let raw = include_str!("../tests/fixtures/extension-adoption/form-quoted-label.form");
-        let escaped = raw.replace(r#"Use "one" mode."#, "Use &quot;one&quot; mode.");
-        let path = "ExchangePlans/Probe/Forms/Probe/Form.form";
-        assert!(same_body_bytes(path, raw.as_bytes(), escaped.as_bytes()).unwrap());
-        let literal_entity = escaped.replace("&quot;", "&amp;quot;");
-        assert!(!same_body_bytes(path, raw.as_bytes(), literal_entity.as_bytes()).unwrap());
-    }
-
-    #[test]
-    fn compares_physical_line_endings_in_localized_edt_form_values() {
-        let source =
-            include_str!("../tests/fixtures/extension-adoption/form-localized-multiline.form")
-                .replace("\r\n", "\n");
-        let rendered = source.replace("\n", "\r\n").replace("&gt;", ">");
-        let path = "Catalogs/Probe/Forms/Probe/Form.form";
-        assert!(same_body_bytes(path, source.as_bytes(), rendered.as_bytes()).unwrap());
-        let carriage_returns = rendered.replace("\r\n", "\r");
-        assert!(same_body_bytes(path, source.as_bytes(), carriage_returns.as_bytes()).unwrap());
-        let referenced = source.replace("\n</value>", "&#13;\n</value>");
-        assert!(!same_body_bytes(path, referenced.as_bytes(), rendered.as_bytes()).unwrap());
-    }
-
-    #[test]
-    fn recognizes_the_observed_explicit_edt_form_defaults() {
-        let explicit =
-            include_str!("../tests/fixtures/extension-adoption/sparse-form-defaults.form");
-        let omitted = explicit
-            .replace("<visible>false</visible>", "")
-            .replace("<representation>Text</representation>", "")
-            .replace("<autoTitle>false</autoTitle>", "")
-            .replace("<length>0</length>", "");
-        let path = "Documents/Probe/Forms/Probe/Form.form";
-        assert!(same_body_bytes(path, explicit.as_bytes(), omitted.as_bytes()).unwrap());
-        for (old, new) in [
-            ("<visible>false", "<visible>true"),
-            ("<autoTitle>false", "<autoTitle>true"),
-            ("<representation>Text", "<representation>Picture"),
-            ("<length>0", "<length>8"),
-        ] {
-            assert!(
-                !same_body_bytes(
-                    path,
-                    explicit.replace(old, new).as_bytes(),
-                    omitted.as_bytes(),
-                )
-                .unwrap()
-            );
-        }
-    }
 
     #[test]
     fn current_data_path_body_closure_checks_complete_body_and_declared_identity() {
@@ -3448,69 +2279,6 @@ mod tests {
             )
             .is_err()
         );
-    }
-
-    #[test]
-    fn planner_sidecar_uses_typed_semantic_comparison() {
-        let path = "src/Catalogs/Probe/Forms/Form/Attributes/Planner/ExtInfo/PlannerSettings.pnrs";
-        let source = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<planner:PlannerSettings xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xmlns:core=\"http://g5.1c.ru/v8/dt/mcore\" xmlns:planner=\"http://g5.1c.ru/v8/dt/planner/model\">\r\n  <periodicVariantUnit>Day</periodicVariantUnit>\r\n</planner:PlannerSettings>\r\n";
-        assert!(
-            same_body_bytes(
-                path,
-                source.as_bytes(),
-                source.replace("\r\n", "\n").as_bytes()
-            )
-            .unwrap()
-        );
-        assert!(
-            !same_body_bytes(
-                path,
-                source.as_bytes(),
-                source.replace("Day", "Month").as_bytes()
-            )
-            .unwrap()
-        );
-        assert!(
-            !same_body_bytes(
-                "Other/PlannerSettings.pnrs",
-                source.as_bytes(),
-                source.replace("\r\n", "\n").as_bytes()
-            )
-            .unwrap()
-        );
-        assert!(
-            same_body_bytes(
-                path,
-                source.as_bytes(),
-                source
-                    .replace("</periodicVariantUnit>", "</periodicVariantUnit><unknown/>")
-                    .as_bytes()
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn only_edt_usual_group_show_title_can_omit_false() {
-        let source = r#"<form:Form xmlns:form="http://g5.1c.ru/v8/dt/form" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><items xsi:type="form:FormGroup"><extInfo xsi:type="form:UsualGroupExtInfo"><group>HorizontalIfPossible</group><showTitle>false</showTitle><showLeftMargin>true</showLeftMargin></extInfo></items></form:Form>"#;
-        let sparse = source.replace("<showTitle>false</showTitle>", "");
-        let same = |left: &str, right: &str| {
-            same_body(&body("Form.form", left), &body("Form.form", right)).unwrap()
-        };
-        assert!(same(source, &sparse));
-        for changed in [
-            source.replace("<showTitle>false", "<showTitle>true"),
-            source.replace("<showTitle>", "<showTitle extra='keep'>"),
-            source.replace("<showTitle>", "<showTitle xml:space='preserve'>"),
-            source.replace("</showTitle>", "</showTitle><showTitle>false</showTitle>"),
-        ] {
-            assert!(!same(&changed, &sparse));
-        }
-        let page = source.replace("UsualGroupExtInfo", "PageGroupExtInfo");
-        assert!(!same(
-            &page,
-            &page.replace("<showTitle>false</showTitle>", "")
-        ));
     }
 
     #[test]

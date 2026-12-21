@@ -5,7 +5,7 @@
 //! platform's own dump of the adopted objects
 //! (`_onecdec/make_adopted_fixtures.py`).
 
-use crate::common;
+mod common;
 
 use std::{fs, path::Path};
 

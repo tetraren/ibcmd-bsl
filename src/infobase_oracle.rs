@@ -26,7 +26,9 @@ use crate::infobase::{
     import_config, prepare_output_dir, read_settings, resolve_connection, settings_string_at,
     settings_value,
 };
-use crate::module_blob::{parse_common_module_properties, parse_simple_metadata_xml_properties};
+use crate::module_blob::{
+    parse_common_module_xml_properties, parse_simple_metadata_xml_properties,
+};
 use crate::source::scan_sources_with_prefixes;
 
 #[derive(Debug, Serialize)]
@@ -119,7 +121,6 @@ pub fn roundtrip_config(
     args: &InfobaseConfigRoundtripArgs,
 ) -> Result<InfobaseConfigRoundtripReport> {
     let config = resolve_connection(ConnectionRequest {
-        db_path: None,
         settings: args.settings.as_deref(),
         native_config: None,
         format: args.format,
@@ -154,8 +155,7 @@ pub fn roundtrip_config(
         &args.password_env,
     )?;
 
-    let ibcmd =
-        crate::dump_sources::resolve_ibcmd(args.ibcmd.as_deref(), config.legacy_source_version()?)?;
+    let ibcmd = crate::dump_sources::resolve_ibcmd(args.ibcmd.as_deref())?;
     let work_root = absolute_path(&args.work_dir)?;
     fs::create_dir_all(&work_root)
         .with_context(|| format!("failed to create {}", work_root.display()))?;
@@ -182,8 +182,6 @@ pub fn roundtrip_config(
         None
     } else {
         Some(export_config(&InfobaseConfigExportArgs {
-            chart_series_names: crate::mssql_dump::MoxelChartSeriesAutomaticName::Stored,
-            db_path: None,
             settings: args.settings.clone(),
             native_config: None,
             format: args.format,
@@ -199,7 +197,6 @@ pub fn roundtrip_config(
             password: infobase_password.clone(),
             password_env: args.password_env.clone(),
             sqlcmd: args.sqlcmd.clone(),
-            trust_server_certificate: false,
             extension: None,
             overwrite: args.overwrite,
             count_files: true,
@@ -220,7 +217,6 @@ pub fn roundtrip_config(
     })?;
 
     let import = import_config(&InfobaseConfigImportArgs {
-        db_path: None,
         settings: args.settings.clone(),
         native_config: None,
         format: args.format,
@@ -236,19 +232,16 @@ pub fn roundtrip_config(
         password: infobase_password.clone(),
         password_env: args.password_env.clone(),
         sqlcmd: args.sqlcmd.clone(),
-        trust_server_certificate: false,
         replace_config_save: true,
         allow_non_lab: args.allow_non_lab,
         batch_size: args.batch_size,
         path_prefix: args.path_prefix.clone(),
         files: Vec::new(),
-        native_files: None,
         script_output: args.script_output.clone(),
         // A clone of the source database: its own rows are patched.
         stage_mode: InfobaseImportStageMode::Patch,
         // A research sweep measures what the stage does; it is not refused.
         verify: InfobaseImportVerify::Off,
-        edt_source_profile: None,
         source_dir: baseline_dir.clone(),
     })?;
 
@@ -295,16 +288,8 @@ pub fn roundtrip_config(
         Vec::new()
     };
     let selected_after_apply_file_name_count = selected_after_apply_file_names.len();
-    let target_trust_server_certificate = crate::settings::Settings::load(None)?
-        .trust_server_certificate(crate::settings::DatabaseTarget::new(
-            Some(&config.db_server),
-            &target_db,
-        ))
-        .value;
     let after_apply_export = export_config_report(
         &ConnectionConfig {
-            file_infobase: None,
-            postgres_snapshot: None,
             dbms: config.dbms.clone(),
             db_server: config.db_server.clone(),
             db_name: target_db.clone(),
@@ -315,7 +300,6 @@ pub fn roundtrip_config(
             format: config.format,
             legacy_adapter: config.legacy_adapter.clone(),
             xml_version_given: config.xml_version_given,
-            trust_server_certificate: target_trust_server_certificate,
         },
         args.sqlcmd.as_deref(),
         &args.db_pwd_env,
@@ -358,7 +342,6 @@ pub fn roundtrip_config(
 
 pub fn sweep_config(args: &InfobaseConfigSweepArgs) -> Result<InfobaseConfigSweepReport> {
     let config = resolve_connection(ConnectionRequest {
-        db_path: None,
         settings: args.settings.as_deref(),
         native_config: None,
         format: args.format,
@@ -384,8 +367,6 @@ pub fn sweep_config(args: &InfobaseConfigSweepArgs) -> Result<InfobaseConfigSwee
 
     if args.source_dir.is_none() {
         export_config(&InfobaseConfigExportArgs {
-            chart_series_names: crate::mssql_dump::MoxelChartSeriesAutomaticName::Stored,
-            db_path: None,
             settings: args.settings.clone(),
             native_config: None,
             format: args.format,
@@ -401,7 +382,6 @@ pub fn sweep_config(args: &InfobaseConfigSweepArgs) -> Result<InfobaseConfigSwee
             password: args.password.clone(),
             password_env: args.password_env.clone(),
             sqlcmd: args.sqlcmd.clone(),
-            trust_server_certificate: false,
             extension: None,
             overwrite: args.overwrite,
             count_files: true,
@@ -824,7 +804,7 @@ fn selected_dump_file_names_for_path(
         let bytes = fs::read(source_root.join(relative))
             .with_context(|| format!("failed to read {}", source_root.join(relative).display()))?;
         if path.starts_with("CommonModules/") {
-            let properties = parse_common_module_properties(&bytes)?;
+            let properties = parse_common_module_xml_properties(&bytes)?;
             return Ok(vec![properties.uuid]);
         }
         let properties = parse_simple_metadata_xml_properties(&bytes)?;
@@ -947,7 +927,7 @@ fn load_selected_source_owner(
         .replace('\\', "/")
         .starts_with("CommonModules/")
     {
-        let properties = parse_common_module_properties(&bytes)?;
+        let properties = parse_common_module_xml_properties(&bytes)?;
         Some(SelectedSourceOwner {
             kind: "CommonModule".to_string(),
             uuid: properties.uuid,
@@ -1153,14 +1133,14 @@ mod tests {
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    fn temp_root(prefix: &str) -> crate::test_scratch::TestScratch {
+    fn temp_root(prefix: &str) -> PathBuf {
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
         let root = std::env::temp_dir().join(format!("{prefix}-{}-{stamp}", std::process::id()));
         fs::create_dir_all(&root).unwrap();
-        crate::test_scratch::TestScratch::adopt(root)
+        root
     }
 
     #[test]

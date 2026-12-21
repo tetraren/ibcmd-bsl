@@ -2,32 +2,19 @@
 
 #![forbid(unsafe_code)]
 
-mod comparison;
-pub mod config_dump_info;
 pub mod dcs;
-pub mod dcs_parameters;
 pub mod dcs_schema;
 pub mod dcs_storage;
 pub mod dcs_template;
 mod dialect;
-pub mod edits;
-pub mod extension_root;
 mod form_choice_parameters;
-mod help_html_entities;
-pub mod help_search_text;
-pub mod import_forms;
-pub mod import_synonyms;
 pub mod metadata;
-pub mod names;
 mod node;
 pub mod palette;
 mod reader;
-mod source_comparison;
-pub mod source_defaults;
 pub mod source_tree;
 mod writer;
 
-pub use comparison::equal_ignoring_structural_line_endings;
 pub use dcs::{
     DCS_WRITER_EVIDENCE, DCS_WRITER_EVIDENCE_INVALID_CODE, DCS_WRITER_EVIDENCE_PENDING_CODE,
     DCS_WRITER_EVIDENCE_RELEASE, DcsChildParseOutcome, DcsListSettingsTailError,
@@ -70,8 +57,7 @@ pub use dcs_schema::{
 };
 pub use dcs_storage::{
     DcsStorageDocuments, DcsStorageTypeResolver, DcsStorageTypeSpelling,
-    compile_dcs_schema_storage_documents, dcs_source_dialect_equivalent,
-    dcs_source_is_current_edt_lf, dcs_template_source_equivalent,
+    compile_dcs_schema_storage_documents,
 };
 pub use dcs_template::{
     DcsSchemaTemplateDocuments, DcsSchemaTemplateError, DcsSchemaTemplateOwnedDocuments,
@@ -80,7 +66,7 @@ pub use dcs_template::{
     compile_dcs_schema_template_source_documents,
     compile_dcs_schema_template_source_documents_with_references,
     compile_dcs_schema_template_source_documents_with_resolvers,
-    detach_dcs_settings_from_source_variants, verify_stored_dcs_schema_documents,
+    detach_dcs_settings_from_source_variants,
 };
 pub use dialect::{
     BomRule, DetectionCandidate, DialectDescriptor, DialectDetection, DialectError,
@@ -89,7 +75,6 @@ pub use dialect::{
     NamespaceMatcher, ParseDialectIdError, PropertyOrderRule, RootSignature, RuleProvenance,
     XmlEncoding, bundled_dialect_registry,
 };
-pub use edits::{XmlEditElement, XmlEditError, XmlEdits};
 pub use form_choice_parameters::{
     FormChoiceParametersEmitError, emit_form_choice_parameter_links, emit_form_choice_parameters,
 };
@@ -97,8 +82,7 @@ pub use metadata::{
     CctTemplateChildrenError, CharacteristicsXmlError, MetadataDecodeError, MetadataEncodeError,
     MetadataEnvelope, MetadataFamilyCodec, MetadataOrderError, MetadataRegistry,
     MetadataRegistryError, append_cct_template_children, bundled_metadata_registry,
-    decode_empty_external_data_source, decode_external_data_source_graph,
-    decode_external_data_source_with_functions, decode_metadata_envelope,
+    decode_empty_external_data_source, decode_metadata_envelope,
     decode_metadata_envelope_with_dialect, decode_source_metadata_envelope,
     decode_source_metadata_envelope_with_policy, order_metadata_features,
     order_produced_type_values, register_business_process_codec, register_catalog_codec,
@@ -118,8 +102,6 @@ pub use node::{
     XmlRawNode, XmlText,
 };
 pub use reader::{XmlError, XmlErrorCause, XmlReader};
-pub use source_comparison::diagnostic::readback_difference;
-pub use source_comparison::{equal_ignoring_source_formatting, source_elements_equal};
 pub use writer::{LexicalPolicy, WriteError, XmlWriter};
 
 /// Standalone EDT-derived schema registry consumed by XML family writers.

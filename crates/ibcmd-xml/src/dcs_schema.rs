@@ -2978,6 +2978,7 @@ enum RewriteMode {
 struct RewriteContext<'a> {
     policy: &'a DcsInnerSchemaPolicy,
     reference_types: &'a BTreeMap<String, String>,
+    reference_type_names: BTreeSet<&'a str>,
     type_set_types: &'a BTreeMap<String, String>,
     opaque_type_ids: &'a BTreeSet<String>,
     style_item_names: &'a BTreeMap<String, String>,
@@ -3079,7 +3080,7 @@ struct RewriteState {
     /// own decompiled source XML never carries an empty `<appearance/>` or
     /// `<inputParameters/>` -- the element is missing altogether, matching
     /// the same pattern `dcsset:outputParameters` has in the settings
-    /// document (see `DcsEmptyElementAction` in `crates/ibcmd-form-body/src/dcs.rs`).
+    /// document (see `DcsEmptyElementAction` in `src/mssql_dump/dcs.rs`).
     omit_if_empty: bool,
     /// Whether this is a `dcscor:value` typed as `DesignTimeValue`. If an
     /// open/close spelling proves empty at the closing tag, the source form is
@@ -3526,11 +3527,51 @@ const TABLE_CELL_APPEARANCE_EXPANDED_NAME: &str =
 const DATA_UI_STYLE_NAMESPACE_URI: &str = "http://v8.1c.ru/8.1/data/ui/style";
 const XSI_TYPE_EXPANDED_NAME: &str = "{http://www.w3.org/2001/XMLSchema-instance}type";
 const DATA_UI_COLOR_EXPANDED_NAME: &str = "{http://v8.1c.ru/8.1/data/ui}Color";
+const DATA_UI_PICTURE_EXPANDED_NAME: &str = "{http://v8.1c.ru/8.1/data/ui}Picture";
 const DATA_CORE_TYPE_EXPANDED_NAME: &str = "{http://v8.1c.ru/8.1/data/core}Type";
 const DESIGN_TIME_VALUE_EXPANDED_NAME: &str =
     "{http://v8.1c.ru/8.1/data-composition-system/core}DesignTimeValue";
 const CURRENT_CONFIG_ANY_REF_EXPANDED_NAME: &str =
     "{http://v8.1c.ru/8.1/data/enterprise/current-config}AnyRef";
+const CURRENT_CONFIG_EXPANDED_PREFIX: &str =
+    "{http://v8.1c.ru/8.1/data/enterprise/current-config}";
+
+fn is_dangling_current_config_ref_type(
+    reference_type_names: &BTreeSet<&str>,
+    expanded: &str,
+) -> bool {
+    let Some(local) = expanded.strip_prefix(CURRENT_CONFIG_EXPANDED_PREFIX) else {
+        return false;
+    };
+    let Some((kind_ref, name)) = local.split_once('.') else {
+        return false;
+    };
+    if name.is_empty() || name.contains('.') {
+        return false;
+    }
+    if !matches!(
+        kind_ref,
+        "CatalogRef"
+            | "DocumentRef"
+            | "EnumRef"
+            | "ChartOfCharacteristicTypesRef"
+            | "ChartOfAccountsRef"
+            | "ChartOfCalculationTypesRef"
+            | "ExchangePlanRef"
+            | "BusinessProcessRef"
+            | "TaskRef"
+    ) {
+        return false;
+    }
+    if reference_type_names.contains(local) {
+        return false;
+    }
+    let family_prefix = format!("{kind_ref}.");
+    reference_type_names
+        .range(family_prefix.as_str()..)
+        .next()
+        .is_some_and(|first| first.starts_with(family_prefix.as_str()))
+}
 
 /// Expands a prefixed attribute name against the scopes in effect. An
 /// unprefixed attribute is in no namespace, which is never what a caller
@@ -3756,9 +3797,11 @@ pub fn rewrite_dcs_primary_schema_storage_document(
     let policy = policy()?;
     let body = storage_document_body(bytes, "primary schema")?;
     let tokens = scan_raw_tokens(body)?;
+    let reference_type_names = reference_types.values().map(String::as_str).collect();
     let context = RewriteContext {
         policy: &policy,
         reference_types,
+        reference_type_names,
         type_set_types,
         opaque_type_ids,
         style_item_names,
@@ -3858,9 +3901,11 @@ pub fn rewrite_dcs_terminal_area_template_storage_fragment(
         }
     }
     let selected = RefCell::new(BTreeSet::new());
+    let reference_type_names = reference_types.values().map(String::as_str).collect();
     let context = RewriteContext {
         policy: &policy,
         reference_types,
+        reference_type_names,
         type_set_types,
         opaque_type_ids,
         style_item_names,
@@ -4043,7 +4088,7 @@ fn rewrite_tokens(
                 let closing = tag.starts_with("</");
                 let mut resolved_type_qname: Option<String> = None;
                 if let Some(value) = pending.take() {
-                    let Some(state) = frames.last() else {
+                    let Some(state) = frames.last_mut() else {
                         if !value.trim().is_empty() {
                             return Err(DcsInnerSchemaError::Malformed("text outside root".into()));
                         }
@@ -4063,52 +4108,72 @@ fn rewrite_tokens(
                         }
                         RewriteFrame::TypeId | RewriteFrame::AppIndex => {}
                         _ if state.text == RewriteTextKind::TypeQName => {
-                            let mut resolved = rewrite_qname_value(
-                                policy,
-                                &scopes,
-                                &state.renamed,
-                                "xsi:type",
-                                value,
-                            )?;
-                            // The configuration's "any reference" type set is
-                            // stored under one name and published under
-                            // another. `DataProcessors/
-                            // ЗаменаИОбъединениеЭлементов/Templates/
-                            // ОсновнаяСхемаКомпоновкиДанных` and
-                            // `Reports/ИспользованиеСчетовИСубконто
-                            // МеждународныйУчет/Templates/ПоказателиОтчетов`
-                            // of ERP УХ 3.2.12.6 both store
-                            // `<TypeSet …>dNp1:AnyRef</TypeSet>` and the
-                            // platform exports `dNp1:AnyIBRef`. Over every
-                            // `.xml` of ERP УХ 3.2.12.6, 1С:УТ 11.5.27.75,
-                            // БСП demo/base 3.1.12.297, Документооборот КОРП
-                            // 3.0.21.3, MDM_Management, Web_Service and WMS5
-                            // the platform writes `AnyIBRef` 1 379 times --
-                            // 1 321 in forms and 58 in templates -- and
-                            // `AnyRef` not once, in either `<Type>` or
-                            // `<TypeSet>`, so the storage spelling is not one
-                            // the source direction ever carries. The uuid
-                            // form of the same type set already resolves to
-                            // `AnyIBRef` through the type index; only the
-                            // lexical one fell through untouched.
-                            if expanded_qname(&scopes, value).as_deref()
-                                == Some(CURRENT_CONFIG_ANY_REF_EXPANDED_NAME)
+                            let expanded = expanded_qname(&scopes, value);
+                            // Native 1C omits `<v8:Type>` entries that reference a
+                            // metadata object removed from the configuration (e.g.
+                            // `DocumentRef.<DeletedDoc>`), while keeping valid
+                            // entries in the same `<v8:Type>` list intact.
+                            if state.literal_type_start.is_some()
+                                && expanded.as_deref().is_some_and(|expanded| {
+                                    is_dangling_current_config_ref_type(
+                                        &context.reference_type_names,
+                                        expanded,
+                                    )
+                                })
                             {
-                                let renamed = {
-                                    let (prefix, _) = split_prefix(&resolved);
-                                    if prefix.is_empty() {
-                                        "AnyIBRef".to_owned()
-                                    } else {
-                                        format!("{prefix}:AnyIBRef")
-                                    }
-                                };
-                                resolved = renamed;
+                                state.omit_if_empty = true;
+                                state.literal_type_start = None;
+                            } else {
+                                let mut resolved = rewrite_qname_value(
+                                    policy,
+                                    &scopes,
+                                    &state.renamed,
+                                    "xsi:type",
+                                    value,
+                                )?;
+                                // The configuration's "any reference" type set is
+                                // stored under one name and published under
+                                // another. `DataProcessors/
+                                // ЗаменаИОбъединениеЭлементов/Templates/
+                                // ОсновнаяСхемаКомпоновкиДанных` and
+                                // `Reports/ИспользованиеСчетовИСубконто
+                                // МеждународныйУчет/Templates/ПоказателиОтчетов`
+                                // of ERP УХ 3.2.12.6 both store
+                                // `<TypeSet …>dNp1:AnyRef</TypeSet>` and the
+                                // platform exports `dNp1:AnyIBRef`. Over every
+                                // `.xml` of ERP УХ 3.2.12.6, 1С:УТ 11.5.27.75,
+                                // БСП demo/base 3.1.12.297, Документооборот КОРП
+                                // 3.0.21.3, MDM_Management, Web_Service and WMS5
+                                // the platform writes `AnyIBRef` 1 379 times --
+                                // 1 321 in forms and 58 in templates -- and
+                                // `AnyRef` not once, in either `<Type>` or
+                                // `<TypeSet>`, so the storage spelling is not one
+                                // the source direction ever carries. The uuid
+                                // form of the same type set already resolves to
+                                // `AnyIBRef` through the type index; only the
+                                // lexical one fell through untouched.
+                                if expanded.as_deref() == Some(CURRENT_CONFIG_ANY_REF_EXPANDED_NAME)
+                                {
+                                    let target_local = type_set_types
+                                        .get("280f5f0e-9c8a-49cc-bf6d-4d296cc17a63")
+                                        .map(String::as_str)
+                                        .unwrap_or("AnyIBRef");
+                                    let renamed = {
+                                        let (prefix, _) = split_prefix(&resolved);
+                                        if prefix.is_empty() {
+                                            target_local.to_owned()
+                                        } else {
+                                            format!("{prefix}:{target_local}")
+                                        }
+                                    };
+                                    resolved = renamed;
+                                }
+                                out.push_str(&resolved);
+                                // The source-direction QName is what the builtin
+                                // sort-bounds table is keyed by, so it is kept for
+                                // the closing tag to record.
+                                resolved_type_qname = Some(resolved);
                             }
-                            out.push_str(&resolved);
-                            // The source-direction QName is what the builtin
-                            // sort-bounds table is keyed by, so it is kept for
-                            // the closing tag to record.
-                            resolved_type_qname = Some(resolved);
                         }
                         _ if state.text == RewriteTextKind::ColorValue => {
                             let rendered = rewrite_color_value(
@@ -4625,6 +4690,16 @@ fn rewrite_tokens(
                         }
                     }
                 }
+                let is_data_ui_picture = start
+                    .attributes
+                    .iter()
+                    .filter(|(key, _)| *key != "xmlns" && !key.starts_with("xmlns:"))
+                    .any(|(key, value)| {
+                        expanded_attribute_name(&scopes, key).as_deref()
+                            == Some(XSI_TYPE_EXPANDED_NAME)
+                            && expanded_qname(&scopes, value).as_deref()
+                                == Some(DATA_UI_PICTURE_EXPANDED_NAME)
+                    });
                 let mut rendered = String::new();
                 let mut rendered_attribute_count = 0usize;
                 for (key, value) in &start.attributes {
@@ -4654,29 +4729,35 @@ fn rewrite_tokens(
                         }
                         format!("{source}:{attribute_local}")
                     };
-                    // The one attribute whose value is a stored reference
-                    // rather than a QName or a literal: a `{data/ui}Font`'s
-                    // `ref`, which names a configuration `StyleItem` by uuid
-                    // in storage and by name in the source direction.
-                    let emitted_value =
+                    // The attribute whose value is a stored `0:<uuid>` reference
+                    // rather than a QName or a literal: a `{data/ui}Font`'s `ref`
+                    // names a configuration `StyleItem` by uuid in storage and by
+                    // name in the source direction, whereas a `{data/ui}Picture`'s
+                    // `ref` names a picture (when dangling/unresolved, preserve it
+                    // physically rather than rejecting it as a missing StyleItem).
+                    let emitted_value: String =
                         if emitted_key == "ref" && style_item_reference_uuid(value).is_some() {
-                            let rendered = rewrite_style_item_reference(
-                                &declared_source,
-                                &source_scopes,
-                                depth,
-                                local_declarations + 1,
-                                style_item_names,
-                                value,
-                            )?;
-                            if let Some(declaration) = rendered.declaration {
-                                declarations.push_str(&declaration);
-                                local_declarations += 1;
-                                declared_source.push((
-                                    DATA_UI_STYLE_NAMESPACE_URI.to_owned(),
-                                    format!("d{depth}p{local_declarations}"),
-                                ));
+                            if is_data_ui_picture {
+                                value.to_string()
+                            } else {
+                                let rendered = rewrite_style_item_reference(
+                                    &declared_source,
+                                    &source_scopes,
+                                    depth,
+                                    local_declarations + 1,
+                                    style_item_names,
+                                    value,
+                                )?;
+                                if let Some(declaration) = rendered.declaration {
+                                    declarations.push_str(&declaration);
+                                    local_declarations += 1;
+                                    declared_source.push((
+                                        DATA_UI_STYLE_NAMESPACE_URI.to_owned(),
+                                        format!("d{depth}p{local_declarations}"),
+                                    ));
+                                }
+                                rendered.value
                             }
-                            rendered.value
                         } else {
                             rewrite_qname_value(policy, &scopes, &renamed, &emitted_key, value)?
                         };
@@ -4702,7 +4783,7 @@ fn rewrite_tokens(
                 // A `nestedSchema` carries its own `settingsVariant` inside
                 // the primary document, so the settings writer's own
                 // `outputParameters` rule (`DcsEmptyElementAction::OmitIfEmpty`
-                // in `crates/ibcmd-form-body/src/dcs.rs`) has to hold here as well: it is
+                // in `src/mssql_dump/dcs.rs`) has to hold here as well: it is
                 // the same element in the same namespace, kept as an empty
                 // placeholder by storage and written by no platform source.
                 let omittable_empty = (element_prefix.is_empty()
@@ -5708,8 +5789,7 @@ mod tests {
         // 66061d435748072b14f3bbc9a55e54d91b1e016831d574fc2732dd2cd53e99f6
         // (verified against this exact slice outside this crate, which has
         // no sha2 dependency; pinned sha256 checks for this corpus live in
-        // crates/ibcmd-compiler/src/compiler/bodies/dcs.rs and
-        // src/mssql_dump/dcs.rs instead).
+        // src/compiler/bodies/dcs.rs and src/mssql_dump/dcs.rs instead).
         assert_eq!(primary.len(), 4743);
 
         let schema = parse_dcs_inner_schema_storage_document(
@@ -6869,5 +6949,99 @@ mod tests {
                     | Err(DcsInnerSchemaError::Malformed(_))
             ));
         }
+    }
+
+    #[test]
+    fn terminal_area_template_preserves_dangling_picture_uuid_ref() {
+        let terminal = concat!(
+            "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n",
+            "<SchemaFile xmlns=\"\" xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">\r\n",
+            "\t<dataCompositionSchema xmlns=\"http://v8.1c.ru/8.1/data-composition-system/schema\">\r\n",
+            "\t\t<template>\r\n",
+            "\t\t\t<name>Legend</name>\r\n",
+            "\t\t\t<template xmlns:dcsat=\"http://v8.1c.ru/8.1/data-composition-system/area-template\" xsi:type=\"dcsat:AreaTemplate\">\r\n",
+            "\t\t\t\t<dcsat:item xsi:type=\"dcsat:TableRow\">\r\n",
+            "\t\t\t\t\t<dcsat:tableCell>\r\n",
+            "\t\t\t\t\t\t<dcsat:appIndex>0</dcsat:appIndex>\r\n",
+            "\t\t\t\t\t</dcsat:tableCell>\r\n",
+            "\t\t\t\t</dcsat:item>\r\n",
+            "\t\t\t</template>\r\n",
+            "\t\t</template>\r\n",
+            "\t</dataCompositionSchema>\r\n",
+            "\t<appearance xmlns=\"http://v8.1c.ru/8.1/data-composition-system/area-template\" xsi:type=\"TableCellAppearance\">\r\n",
+            "\t\t<item xmlns=\"http://v8.1c.ru/8.1/data-composition-system/core\">\r\n",
+            "\t\t\t<parameter>Картинка</parameter>\r\n",
+            "\t\t\t<value xmlns:d4p1=\"http://v8.1c.ru/8.1/data/ui\" xsi:type=\"d4p1:Picture\" ref=\"0:e91118e9-d054-41a1-bfe9-343179718f33\"/>\r\n",
+            "\t\t</item>\r\n",
+            "\t</appearance>\r\n",
+            "</SchemaFile>"
+        );
+        let rewritten = rewrite_dcs_terminal_area_template_storage_fragment(
+            terminal.as_bytes(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+        )
+        .expect("dangling picture ref should not be rejected as a missing StyleItem")
+        .expect("terminal fragment should be emitted");
+        let text = std::str::from_utf8(&rewritten).unwrap();
+        assert!(
+            text.contains(r#"xsi:type="v8ui:Picture" ref="0:e91118e9-d054-41a1-bfe9-343179718f33""#),
+            "unexpected terminal fragment: {text}"
+        );
+    }
+
+    #[test]
+    fn primary_schema_omits_dangling_current_config_ref_type() {
+        let primary = concat!(
+            "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n",
+            "<SchemaFile xmlns=\"\" xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">\r\n",
+            "\t<dataCompositionSchema xmlns=\"http://v8.1c.ru/8.1/data-composition-system/schema\">\r\n",
+            "\t\t<parameter>\r\n",
+            "\t\t\t<name>Doc</name>\r\n",
+            "\t\t\t<valueType>\r\n",
+            "\t\t\t\t<Type xmlns=\"http://v8.1c.ru/8.1/data/core\" xmlns:d5p1=\"http://v8.1c.ru/8.1/data/enterprise/current-config\">d5p1:DocumentRef.ExistingDoc</Type>\r\n",
+            "\t\t\t\t<Type xmlns=\"http://v8.1c.ru/8.1/data/core\" xmlns:d5p1=\"http://v8.1c.ru/8.1/data/enterprise/current-config\">d5p1:DocumentRef.DeletedDoc</Type>\r\n",
+            "\t\t\t</valueType>\r\n",
+            "\t\t</parameter>\r\n",
+            "\t</dataCompositionSchema>\r\n",
+            "</SchemaFile>"
+        );
+        let reference_types = BTreeMap::from([(
+            "11111111-1111-1111-1111-111111111111".to_owned(),
+            "DocumentRef.ExistingDoc".to_owned(),
+        )]);
+        let rewritten = rewrite_dcs_primary_schema_storage_document(
+            primary.as_bytes(),
+            &reference_types,
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+            &[],
+        )
+        .expect("primary schema with dangling DocumentRef should rewrite");
+        let text = std::str::from_utf8(&rewritten).unwrap();
+        assert!(text.contains("DocumentRef.ExistingDoc"), "text: {text}");
+        assert!(
+            !text.contains("DocumentRef.DeletedDoc"),
+            "dangling DocumentRef must be omitted: {text}"
+        );
+        // When the type index has no DocumentRef family at all (e.g., synthetic
+        // unit tests with an empty index), types are preserved untouched.
+        let untouched = rewrite_dcs_primary_schema_storage_document(
+            primary.as_bytes(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+            &[],
+        )
+        .expect("empty index should keep types intact");
+        assert!(
+            std::str::from_utf8(&untouched)
+                .unwrap()
+                .contains("DocumentRef.DeletedDoc")
+        );
     }
 }

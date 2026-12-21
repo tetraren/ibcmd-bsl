@@ -16,12 +16,6 @@ pub struct DcsField {
     pub data_path: String,
     /// Имя поля (`field` ⟺ `dcssch:field`).
     pub field: String,
-    /// Параметры выбора поля (`inputParameters` ⟺ `dcssch:inputParameters`, ПОВТОРЯЕМЫЙ;
-    /// ZUP-witness DocumentJournal.НесчастныеСлучаи.ФормаСписка / СпецоценкаУсловийТруда).
-    /// Каждый — имя параметра + список пар «имя-значение» ([`DcsChoiceParameter`]).
-    /// Пусто ⇒ тег отсутствует. Позиция: ПОСЛЕ `field`, ДО `title`/`presentationExpression`.
-    #[serde(default)]
-    pub input_parameters: Vec<DcsInputParameter>,
     /// Выражение представления поля, если задано (`presentationExpression` ⟺
     /// `dcssch:presentationExpression`; witness CommonForm.ДокументыПоДоговору
     /// `НСтр(Дополнительно)`). Простой текст-выражение; идёт за `field`. ОБА формата несут ⇒
@@ -59,27 +53,6 @@ pub struct DcsField {
     /// отсутствует. Позиция: ПОСЛЕ appearance. См. [`DcsAvailableValue`].
     #[serde(default)]
     pub available_values: Vec<DcsAvailableValue>,
-}
-
-/// Параметр выбора DCS-поля (EDT `<inputParameters><items><parameter><value>Имя` +
-/// `<values xsi:type="core_1:DataCompositionChoiceParameters">` ⟺ Designer
-/// `<dcssch:inputParameters><dcscor:item><dcscor:parameter>Имя` +
-/// `<dcscor:value xsi:type="dcscor:ChoiceParameters">`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct DcsInputParameter {
-    /// Имя параметра выбора (напр. `ПараметрыВыбора`).
-    pub parameter: String,
-    /// Пары «имя параметра выбора» → типизированное значение.
-    pub choice_parameters: Vec<DcsChoiceParameter>,
-}
-
-/// Пара «имя-значение» внутри параметра выбора DCS-поля (EDT `<items><name>` +
-/// `<value xsi:type="core:…Value">` ⟺ Designer `<dcscor:item><dcscor:choiceParameter>` +
-/// `<dcscor:value xsi:type>`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct DcsChoiceParameter {
-    pub name: String,
-    pub value: DcsParamValue,
 }
 
 /// Доступное значение DCS-поля (EDT `<availableValues>` ⟺ Designer `<dcssch:availableValue>`):
@@ -260,10 +233,6 @@ pub enum DcsParamValue {
 /// (227 сайдкаров на 229 динсписков SSL; ×2 без файла — ровно те, у кого Designer-тег пуст).
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct DcsListSettings {
-    /// Declaration-bound current EDT sidecar framing only. Legacy/new settings
-    /// keep CRLF; this source-only facet never enters semantic serialization.
-    #[serde(skip)]
-    pub source_edt_lf: bool,
     /// ERP-флавор конверта `.dcss`: корень БЕЗ `xmlns:pal` (ценз ERP 3673/3673; SSL несёт
     /// pal). Presence-бит для byte-exact re-emit; `false` = SSL-флавор.
     /// Source-only namespace spelling; retained for same-format emission,
@@ -310,12 +279,7 @@ impl DcsListSettings {
     /// Настроек НЕТ ни одной (все регионы пусты) — сериализуется как Designer `<ListSettings/>`
     /// и НЕ порождает EDT-сайдкара `.dcss` (платформа файл не создаёт).
     pub fn is_empty(&self) -> bool {
-        // The lexical LF facet cannot create semantic settings or a sidecar.
-        let empty = Self {
-            source_edt_lf: self.source_edt_lf,
-            ..Self::default()
-        };
-        *self == empty
+        *self == Self::default()
     }
 
     /// Настройки — ПЛАТФОРМЕННЫЙ ДЕФОЛТ: три пустые группы (filter/order/conditionalAppearance),
@@ -562,11 +526,6 @@ pub enum DcsItem {
         /// Ordered group identity, present in UH native and EDT sidecar.
         #[serde(default)]
         user_setting_id: Option<String>,
-        /// Представление пользовательской настройки группы (`dcsset:userSettingPresentation`;
-        /// witnessed current-EDT ZUP ListSettings). `None` ⇒ отсутствует. Позиция: ПОСЛЕ
-        /// `userSettingID` (последний ребёнок).
-        #[serde(default)]
-        user_setting_presentation: Option<DcsPresentation>,
     },
     /// `dcsset:OrderItemAuto`: авто-упорядочивание — ПУСТОЙ самозакрытый
     /// `<dcsset:item xsi:type="dcsset:OrderItemAuto"/>` (witness ERP — 23/23 без детей).

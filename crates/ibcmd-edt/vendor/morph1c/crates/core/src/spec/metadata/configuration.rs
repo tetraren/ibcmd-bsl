@@ -95,7 +95,7 @@ pub const F_DEFAULT_REPORT_SETTINGS_FORM: FieldId = FieldId(26);
 pub const F_DEFAULT_REPORT_APPEARANCE_TEMPLATE: FieldId = FieldId(27);
 /// `defaultDynamicListSettingsForm` — Designer-only ref. Default "".
 pub const F_DEFAULT_DYNAMIC_LIST_SETTINGS_FORM: FieldId = FieldId(28);
-/// `defaultSearchForm` — optional EDT form reference. Default "".
+/// `defaultSearchForm` — Designer-only ref. Default "".
 pub const F_DEFAULT_SEARCH_FORM: FieldId = FieldId(29);
 /// `defaultDataHistoryChangeHistoryForm` — Designer-only ref. Default "".
 pub const F_DEFAULT_DH_CHANGE_HISTORY_FORM: FieldId = FieldId(30);
@@ -323,7 +323,7 @@ fn build_fields() -> Vec<FieldSpec> {
         dref(F_FORM_DATA_SETTINGS_STORAGE, "formDataSettingsStorage"),
         dref(F_DYNAMIC_LISTS_USER_SETTINGS_STORAGE, "dynamicListsUserSettingsStorage"),
         dref(F_URL_EXTERNAL_DATA_STORAGE, "urlExternalDataStorage"),
-        FieldSpec::with_default(F_CONTENT, "content", ValueKind::List, empty_list()),
+        dref(F_CONTENT, "content"),
         dref(F_DEFAULT_REPORT_FORM, "defaultReportForm"),
         dref(F_DEFAULT_REPORT_VARIANT_FORM, "defaultReportVariantForm"),
         dref(F_DEFAULT_REPORT_SETTINGS_FORM, "defaultReportSettingsForm"),
@@ -384,10 +384,8 @@ fn build_fields() -> Vec<FieldSpec> {
         loc(F_COPYRIGHT, "copyright"),
         loc(F_VENDOR_INFORMATION_ADDRESS, "vendorInformationAddress"),
         loc(F_CONFIGURATION_INFORMATION_ADDRESS, "configurationInformationAddress"),
-        // EDT's implicit defaults are Automatic / AutoFree (witnessed on native
-        // 1C:EDT 2025.2.3: omitted when equal to default, emitted for Managed/NotAutoFree).
-        denum(F_DATA_LOCK_CONTROL_MODE, "dataLockControlMode", "Automatic"),
-        denum(F_OBJECT_AUTONUMERATION_MODE, "objectAutonumerationMode", "AutoFree"),
+        neutral_enum(F_DATA_LOCK_CONTROL_MODE, "dataLockControlMode"),
+        neutral_enum(F_OBJECT_AUTONUMERATION_MODE, "objectAutonumerationMode"),
         neutral_enum(F_MODALITY_USE_MODE, "modalityUseMode"),
         denum(F_SYNC_PLATFORM_CALL_USE_MODE, "synchronousPlatformExtensionAndAddInCallUseMode", "Use"),
         // interfaceCompatibilityMode: EDT sparse-опускает при `Taxi` (min_const) → канон-

@@ -249,9 +249,7 @@ pub(crate) fn fetch_extension_image(
 
 /// The staged rows of one namespace as content-addressed rows, and the digest
 /// of the staged `configinfo` that roots them.
-pub(crate) fn staged_cas_rows(
-    staged: Vec<(String, i32, Vec<u8>)>,
-) -> Result<(CasHash, Vec<CasStorageRow>)> {
+fn staged_cas_rows(staged: Vec<(String, i32, Vec<u8>)>) -> Result<(CasHash, Vec<CasStorageRow>)> {
     let mut root = None;
     let mut rows = Vec::with_capacity(staged.len());
     for (logical_name, part_no, packed) in staged {
@@ -297,7 +295,7 @@ fn write_lab_rows_out(fetched: &[(&MssqlExtensionInfo, StorageImage)]) -> Result
     Ok(())
 }
 
-pub(crate) fn prepare_atomic_staging_root(output: &Path) -> Result<PathBuf> {
+fn prepare_atomic_staging_root(output: &Path) -> Result<PathBuf> {
     let parent = output.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
     let staging = parent.join(format!(".ibcmd-rs-extension-export-{}", Uuid::new_v4()));
@@ -513,7 +511,6 @@ mod tests {
             "ibcmd-rs-extension-publish-test-{}",
             Uuid::new_v4()
         ));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
         let output = root.join("output");
         let staging = root.join("staging");
         fs::create_dir_all(&output).unwrap();
@@ -525,5 +522,6 @@ mod tests {
 
         assert!(!output.join("stale.txt").exists());
         assert_eq!(fs::read(output.join("fresh.txt")).unwrap(), b"fresh");
+        fs::remove_dir_all(root).unwrap();
     }
 }

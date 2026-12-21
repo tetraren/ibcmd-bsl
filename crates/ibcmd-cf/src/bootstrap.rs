@@ -10,35 +10,30 @@ use std::{
     ffi::OsString,
     fmt,
     fs::{self, File, OpenOptions},
-    io::{Read, Seek, SeekFrom, Write},
+    io::{Read, Seek, Write},
     path::{Path, PathBuf},
 };
 
 use ibcmd_core::{
     artifact::StorageProfileId,
     limits::ResourceLimits,
-    source_policy::SourceOperationPolicy,
     storage::{
-        CompressionKind, MultipartIdentity, OpaqueStorageMetadata, Sha256Digest, StorageBuildError,
-        StorageEntry, StorageImage, StorageKey, StorageName, StorageOrigin, StoragePatch,
-        StoragePatchBuildError, StoragePatchOperationError, StoragePatchPreflightError,
-        StoragePayloads, StorageProvenance,
+        CompressionKind, MultipartIdentity, OpaqueStorageMetadata, StorageBuildError, StorageEntry,
+        StorageImage, StorageKey, StorageName, StorageOrigin, StoragePatch,
+        StoragePatchPreflightError, StoragePayloads, StorageProvenance,
     },
 };
 use ibcmd_v8::{
     format::Revision,
     format15, format16,
     writer::{
-        Format16Document, Format16Element, Format16Payload, make_element_header,
-        make_element_header_checked, write_format15_streamed,
+        Format15Document, Format15Element, Format16Document, Format16Element, Format16Payload,
+        make_element_header, write_format15,
     },
 };
 
 use crate::{
-    archive::{
-        CfArchiveMetadata, CfDataState, CfEntryAttributes, CfEntryAttributesError,
-        decode_archive_uniform, decode_packed_archive_with_policy,
-    },
+    archive::{CfDataState, CfEntryAttributes, CfEntryAttributesError, decode_archive_uniform},
     payload::{PayloadDecodeError, PayloadDecoder, PayloadEncoding},
     preamble::{
         Format16ArchiveWriterError, PreambleMode, SemanticPreamble, SemanticPreambleEntry,
@@ -47,8 +42,12 @@ use crate::{
     writer::CfWriteReport,
 };
 
-mod streamed;
-pub use streamed::publish_bootstrap_with_streams;
+#[path = "bootstrap_file.rs"]
+mod file_backed;
+pub use file_backed::{
+    BootstrapFileParent, publish_bootstrap_with_file_parents_from_compiled_xml_new,
+    publish_bootstrap_with_file_parents_new,
+};
 
 const TEMPORARY_ATTEMPTS: u32 = 1_024;
 const REQUIRED_SPECIAL_ENTRIES: [&str; 3] = ["root", "version", "versions"];
@@ -163,64 +162,30 @@ pub fn assemble_bootstrap_artifact(
     profile: BootstrapCfProfile,
     limits: ResourceLimits,
 ) -> Result<BootstrapArtifact, BootstrapError> {
-    assemble_bootstrap_artifact_with_policy(
-        patch,
-        profile,
-        limits,
-        SourceOperationPolicy::Bounded,
-        &mut || Ok(()),
-    )
-}
-
-pub fn assemble_bootstrap_artifact_with_policy(
-    patch: StoragePatch,
-    profile: BootstrapCfProfile,
-    limits: ResourceLimits,
-    policy: SourceOperationPolicy,
-    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
-) -> Result<BootstrapArtifact, BootstrapError> {
-    check().map_err(BootstrapError::Storage)?;
     if profile.page_size == 0 {
         return Err(BootstrapError::ZeroPageSize);
     }
-    if policy == SourceOperationPolicy::Bounded {
-        patch.preflight().map_err(BootstrapError::PatchBlocked)?;
-    } else {
-        patch
-            .preflight_checked(check)
-            .map_err(patch_operation_error)?;
-    }
+    patch.preflight().map_err(BootstrapError::PatchBlocked)?;
     if profile.extension && profile.revision != Revision::Format15 {
         return Err(BootstrapError::InvalidPackageLayout {
             reason: "CFE bootstrap requires format15",
         });
     }
-    require_special_entries(&patch, profile.extension, check)?;
+    require_special_entries(&patch, profile.extension)?;
 
     let address_bytes = match profile.revision {
         Revision::Format15 => format15::ELEMENT_ADDRESS_SIZE,
         Revision::Format16 => format16::ELEMENT_ADDRESS_SIZE,
     };
     let origin_profile = profile.storage_profile.clone();
-    let mut decoder = PayloadDecoder::with_policy(limits, policy);
-    let mut entries = Vec::new();
-    reserve_entries(
-        &mut entries,
-        patch.len(),
-        policy,
-        "CF bootstrap storage image",
-    )?;
-    let compiled = if policy == SourceOperationPolicy::Bounded {
-        patch
-            .into_compiled()
-            .map_err(BootstrapError::PatchBlocked)?
-    } else {
-        patch
-            .into_compiled_checked(check)
-            .map_err(patch_operation_error)?
-    };
-    for (index, compiled) in compiled.into_iter().enumerate() {
-        check().map_err(BootstrapError::Storage)?;
+    let mut decoder = PayloadDecoder::new(limits);
+    let mut entries = Vec::with_capacity(patch.len());
+    for (index, compiled) in patch
+        .into_compiled()
+        .map_err(BootstrapError::PatchBlocked)?
+        .into_iter()
+        .enumerate()
+    {
         let (target, payload) = compiled.into_parts();
         let key = target.key().as_str();
         if target.multipart() != MultipartIdentity::single() {
@@ -232,7 +197,7 @@ pub fn assemble_bootstrap_artifact_with_policy(
             });
         }
         let unpacked = decoder
-            .decode_with_check(PayloadEncoding::RawDeflate, payload.bytes(), check)
+            .decode(PayloadEncoding::RawDeflate, payload.bytes())
             .map_err(|source| BootstrapError::Payload {
                 index,
                 key: key.to_owned(),
@@ -242,44 +207,16 @@ pub fn assemble_bootstrap_artifact_with_policy(
         let attributes = CfEntryAttributes::new(CfDataState::Present, vec![0; address_bytes])
             .map_err(BootstrapError::Attributes)?
             .encode();
-        let name =
-            StorageName::new_with_policy(key, policy, check).map_err(BootstrapError::Storage)?;
-        let key_name =
-            StorageKey::new_with_policy(key, policy, check).map_err(BootstrapError::Storage)?;
-        let (metadata, payloads, provenance) = if policy == SourceOperationPolicy::Source {
-            (
-                OpaqueStorageMetadata::from_owned_with_policy(
-                    attributes,
-                    make_element_header_checked(key)
-                        .map_err(|error| writer15_error(error, policy))?,
-                    policy,
-                    check,
-                )
-                .map_err(BootstrapError::Storage)?,
-                StoragePayloads::from_owned_packed(payload, unpacked, check)
-                    .map_err(BootstrapError::Storage)?,
-                target
-                    .provenance()
-                    .try_clone_owned(check)
-                    .map_err(BootstrapError::Storage)?,
-            )
-        } else {
-            (
-                OpaqueStorageMetadata::new(attributes, make_element_header(key))
-                    .map_err(BootstrapError::Storage)?,
-                StoragePayloads::new(payload.bytes().to_vec(), unpacked)
-                    .map_err(BootstrapError::Storage)?,
-                target.provenance().clone(),
-            )
-        };
         let entry = StorageEntry::new(
-            name,
-            key_name,
+            StorageName::new(key).map_err(BootstrapError::Storage)?,
+            StorageKey::new(key).map_err(BootstrapError::Storage)?,
             MultipartIdentity::single(),
-            metadata,
-            payloads,
+            OpaqueStorageMetadata::new(attributes, make_element_header(key))
+                .map_err(BootstrapError::Storage)?,
+            StoragePayloads::new(payload.bytes().to_vec(), unpacked)
+                .map_err(BootstrapError::Storage)?,
             CompressionKind::raw_deflate(),
-            StorageOrigin::new(origin_profile.clone(), provenance),
+            StorageOrigin::new(origin_profile.clone(), target.provenance().clone()),
         )
         .map_err(BootstrapError::Storage)?;
         entries.push(entry);
@@ -287,40 +224,23 @@ pub fn assemble_bootstrap_artifact_with_policy(
     // The image holds packed and unpacked payloads of every entry; its
     // budget follows what it holds (an ERP-sized tree passes the 512 MiB
     // floor) instead of refusing a tree the patch already accepted.
-    let image = if policy == SourceOperationPolicy::Source {
-        StorageImage::from_owned_entries(entries, check).map_err(BootstrapError::Storage)?
-    } else {
-        let retained: usize = entries
-            .iter()
-            .map(|entry| {
-                entry.payloads().packed().bytes().len() + entry.payloads().unpacked().bytes().len()
-            })
-            .sum();
-        StorageImage::with_retained_byte_limit(entries, retained.saturating_mul(2))
-            .map_err(BootstrapError::Storage)?
-    };
-    check().map_err(BootstrapError::Storage)?;
+    let retained: usize = entries
+        .iter()
+        .map(|entry| {
+            entry.payloads().packed().bytes().len() + entry.payloads().unpacked().bytes().len()
+        })
+        .sum();
+    let image = StorageImage::with_retained_byte_limit(entries, retained.saturating_mul(2))
+        .map_err(BootstrapError::Storage)?;
     Ok(BootstrapArtifact { profile, image })
 }
 
-fn require_special_entries(
-    patch: &StoragePatch,
-    extension: bool,
-    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
-) -> Result<(), BootstrapError> {
-    let mut present = [false; 4];
-    let names = ["root", "version", "versions", "configinfo"];
-    for entry in patch.entries() {
-        check().map_err(BootstrapError::Storage)?;
-        for (name, has) in names.iter().zip(&mut present) {
-            *has |= entry.target().key().as_str() == *name;
-        }
-    }
+fn require_special_entries(patch: &StoragePatch, extension: bool) -> Result<(), BootstrapError> {
     let has = |name: &str| {
-        names
+        patch
+            .entries()
             .iter()
-            .zip(present)
-            .any(|(key, found)| *key == name && found)
+            .any(|entry| entry.target().key().as_str() == name)
     };
     if extension && REQUIRED_SPECIAL_ENTRIES.iter().any(|name| has(name))
         || !extension && has("configinfo")
@@ -335,35 +255,13 @@ fn require_special_entries(
         &REQUIRED_SPECIAL_ENTRIES
     };
     for &required in required_entries {
-        if !has(required) {
+        if !patch
+            .entries()
+            .iter()
+            .any(|entry| entry.target().key().as_str() == required)
+        {
             return Err(BootstrapError::MissingSpecialEntry { key: required });
         }
-    }
-    Ok(())
-}
-
-fn patch_operation_error(error: StoragePatchOperationError) -> BootstrapError {
-    match error {
-        StoragePatchOperationError::Blocked(error) => BootstrapError::PatchBlocked(error),
-        StoragePatchOperationError::Build(error) => BootstrapError::PatchBuild(error),
-    }
-}
-
-fn reserve_entries<T>(
-    entries: &mut Vec<T>,
-    count: usize,
-    policy: SourceOperationPolicy,
-    resource: &'static str,
-) -> Result<(), BootstrapError> {
-    if policy == SourceOperationPolicy::Source {
-        entries.try_reserve_exact(count).map_err(|error| {
-            BootstrapError::Storage(StorageBuildError::AllocationFailed {
-                resource,
-                reason: error.to_string(),
-            })
-        })?;
-    } else {
-        entries.reserve_exact(count);
     }
     Ok(())
 }
@@ -373,59 +271,31 @@ pub fn write_bootstrap_artifact<W: Write>(
     target: &mut W,
     artifact: &BootstrapArtifact,
 ) -> Result<CfWriteReport, BootstrapError> {
-    write_bootstrap_artifact_with_policy(
-        target,
-        artifact,
-        SourceOperationPolicy::Bounded,
-        &mut || Ok(()),
-    )
-}
-
-pub fn write_bootstrap_artifact_with_policy<W: Write>(
-    target: &mut W,
-    artifact: &BootstrapArtifact,
-    policy: SourceOperationPolicy,
-    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
-) -> Result<CfWriteReport, BootstrapError> {
-    write_artifact(target, artifact, &[], policy, check)
-}
-
-fn write_artifact<W: Write>(
-    target: &mut W,
-    artifact: &BootstrapArtifact,
-    streams: &[streamed::PackedRow<'_>],
-    policy: SourceOperationPolicy,
-    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
-) -> Result<CfWriteReport, BootstrapError> {
-    check().map_err(BootstrapError::Storage)?;
-    let mut elements = Vec::new();
-    reserve_entries(
-        &mut elements,
-        artifact.image.entries().len() + streams.len(),
-        policy,
-        "CF bootstrap elements",
-    )?;
-    for entry in artifact.image.entries() {
-        elements.push(Format16Element::preserved(
-            copy_bytes(entry.raw_header(), policy, check)?,
-            Some(Format16Payload::from_bytes(entry.packed_payload())),
-        ));
-    }
-    for row in streams {
-        elements.push(Format16Element::named(
-            row.key.as_str(),
-            Some(row.payload()),
-        ));
-    }
-    let mut document = Format16Document::new(artifact.profile.storage_version, elements);
-    document.page_size = artifact.profile.page_size;
-    document.reserved = artifact.profile.reserved;
-    let revision = artifact.profile.revision;
-    let entries_written = document.elements.len();
-    let bytes_written = with_checked_write(target, policy, check, |mut target| match revision {
-        Revision::Format15 => write_format15_streamed(&mut target, document)
-            .map(|report| report.bytes_written)
-            .map_err(|error| writer15_error(error, policy)),
+    match artifact.profile.revision {
+        Revision::Format15 => {
+            let mut document = Format15Document::new(
+                artifact.profile.storage_version,
+                artifact
+                    .image
+                    .entries()
+                    .iter()
+                    .map(|entry| {
+                        Format15Element::preserved(
+                            entry.raw_header().to_vec(),
+                            Some(entry.packed_payload().to_vec()),
+                        )
+                    })
+                    .collect(),
+            );
+            document.page_size = artifact.profile.page_size;
+            document.reserved = artifact.profile.reserved;
+            let report = write_format15(target, &document).map_err(BootstrapError::Format15)?;
+            Ok(CfWriteReport {
+                revision: Revision::Format15,
+                bytes_written: report.bytes_written,
+                entries_written: report.entries_written,
+            })
+        }
         Revision::Format16 => {
             let mut preamble = SemanticPreamble::new(
                 artifact.profile.storage_version,
@@ -436,136 +306,32 @@ fn write_artifact<W: Write>(
             );
             preamble.page_size = format15::DEFAULT_PAGE_SIZE;
             preamble.reserved = artifact.profile.reserved;
-            write_format16_archive(
-                &mut target,
-                &PreambleMode::generate(preamble),
-                &mut document,
-            )
-            .map(|report| report.bytes_written())
-            .map_err(|error| writer16_error(error, policy))
+            let mut document = Format16Document::new(
+                artifact.profile.storage_version,
+                artifact
+                    .image
+                    .entries()
+                    .iter()
+                    .map(|entry| {
+                        Format16Element::preserved(
+                            entry.raw_header().to_vec(),
+                            Some(Format16Payload::from_bytes(entry.packed_payload())),
+                        )
+                    })
+                    .collect(),
+            );
+            document.page_size = artifact.profile.page_size;
+            document.reserved = artifact.profile.reserved;
+            let report =
+                write_format16_archive(target, &PreambleMode::generate(preamble), &mut document)
+                    .map_err(BootstrapError::Format16)?;
+            Ok(CfWriteReport {
+                revision: Revision::Format16,
+                bytes_written: report.bytes_written(),
+                entries_written: report.primary.entries_written,
+            })
         }
-    })?;
-    Ok(CfWriteReport {
-        revision,
-        bytes_written,
-        entries_written,
-    })
-}
-
-fn copy_bytes(
-    bytes: &[u8],
-    policy: SourceOperationPolicy,
-    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
-) -> Result<Vec<u8>, BootstrapError> {
-    if policy == SourceOperationPolicy::Bounded {
-        return Ok(bytes.to_vec());
     }
-    check().map_err(BootstrapError::Storage)?;
-    let mut result = Vec::new();
-    reserve_entries(
-        &mut result,
-        bytes.len(),
-        policy,
-        "CF bootstrap writer buffer",
-    )?;
-    for chunk in bytes.chunks(8192) {
-        check().map_err(BootstrapError::Storage)?;
-        result.extend_from_slice(chunk);
-    }
-    Ok(result)
-}
-
-fn writer_allocation(resource: &'static str, reason: String) -> BootstrapError {
-    BootstrapError::Storage(StorageBuildError::AllocationFailed { resource, reason })
-}
-
-fn writer15_error(
-    error: ibcmd_v8::writer::WriterError,
-    policy: SourceOperationPolicy,
-) -> BootstrapError {
-    if policy == SourceOperationPolicy::Source
-        && matches!(
-            &error,
-            ibcmd_v8::writer::WriterError::Io {
-                kind: std::io::ErrorKind::OutOfMemory,
-                ..
-            }
-        )
-    {
-        writer_allocation("Format15 bootstrap writer", error.to_string())
-    } else {
-        BootstrapError::Format15(error)
-    }
-}
-fn writer16_error(
-    error: Format16ArchiveWriterError,
-    policy: SourceOperationPolicy,
-) -> BootstrapError {
-    if policy == SourceOperationPolicy::Source
-        && matches!(
-            &error,
-            Format16ArchiveWriterError::Primary(ibcmd_v8::writer::Format16WriterError::Io {
-                kind: std::io::ErrorKind::OutOfMemory,
-                ..
-            }) | Format16ArchiveWriterError::Preamble(crate::preamble::PreambleError::Writer(
-                ibcmd_v8::writer::WriterError::Io {
-                    kind: std::io::ErrorKind::OutOfMemory,
-                    ..
-                }
-            )) | Format16ArchiveWriterError::Output {
-                kind: std::io::ErrorKind::OutOfMemory
-            }
-        )
-    {
-        writer_allocation("Format16 bootstrap writer", error.to_string())
-    } else {
-        BootstrapError::Format16(error)
-    }
-}
-
-struct CheckedWriter<'a, W> {
-    target: &'a mut W,
-    check: &'a mut dyn FnMut() -> Result<(), StorageBuildError>,
-    failure: Option<StorageBuildError>,
-}
-impl<W: Write> Write for CheckedWriter<'_, W> {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        if self.failure.is_none() {
-            self.failure = (self.check)().err();
-        }
-        if self.failure.is_some() {
-            // Never return Interrupted here: Write::write_all retries that
-            // kind. The first typed cause is latched and recovered below.
-            return Err(std::io::Error::other("checked bootstrap write refused"));
-        }
-        self.target.write(&bytes[..bytes.len().min(8192)])
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.target.flush()
-    }
-}
-
-fn with_checked_write<W: Write, T>(
-    target: &mut W,
-    policy: SourceOperationPolicy,
-    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
-    write: impl FnOnce(&mut dyn Write) -> Result<T, BootstrapError>,
-) -> Result<T, BootstrapError> {
-    if policy == SourceOperationPolicy::Bounded {
-        return write(target);
-    }
-    let mut writer = CheckedWriter {
-        target,
-        check,
-        failure: None,
-    };
-    let result = write(&mut writer);
-    if let Some(error) = writer.failure {
-        return Err(BootstrapError::Storage(error));
-    }
-    let value = result?;
-    (writer.check)().map_err(BootstrapError::Storage)?;
-    Ok(value)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -590,7 +356,20 @@ pub fn validate_bootstrap_artifact<R: Read + Seek>(
         PayloadEncoding::RawDeflate,
     )
     .map_err(BootstrapError::Reopen)?;
-    validate_layout(archive.metadata(), &artifact.profile)?;
+    if archive.metadata().revision() != artifact.profile.revision {
+        return Err(BootstrapError::LayoutMismatch { field: "revision" });
+    }
+    if archive.metadata().page_size() != artifact.profile.page_size {
+        return Err(BootstrapError::LayoutMismatch { field: "page_size" });
+    }
+    if archive.metadata().storage_version() != artifact.profile.storage_version {
+        return Err(BootstrapError::LayoutMismatch {
+            field: "storage_version",
+        });
+    }
+    if archive.metadata().reserved() != artifact.profile.reserved {
+        return Err(BootstrapError::LayoutMismatch { field: "reserved" });
+    }
     let actual = archive.image().entries();
     let expected = artifact.image.entries();
     if actual.len() != expected.len() {
@@ -629,114 +408,6 @@ pub fn validate_bootstrap_artifact<R: Read + Seek>(
     })
 }
 
-fn validate_layout(
-    metadata: &CfArchiveMetadata,
-    profile: &BootstrapCfProfile,
-) -> Result<(), BootstrapError> {
-    if metadata.revision() != profile.revision {
-        return Err(BootstrapError::LayoutMismatch { field: "revision" });
-    }
-    if metadata.page_size() != profile.page_size {
-        return Err(BootstrapError::LayoutMismatch { field: "page_size" });
-    }
-    if metadata.storage_version() != profile.storage_version {
-        return Err(BootstrapError::LayoutMismatch {
-            field: "storage_version",
-        });
-    }
-    if metadata.reserved() != profile.reserved {
-        return Err(BootstrapError::LayoutMismatch { field: "reserved" });
-    }
-    Ok(())
-}
-
-/// Source reopen compares the packed archive and one completely decoded row
-/// at a time. It does not construct another complete unpacked StorageImage.
-pub fn validate_bootstrap_artifact_with_policy<R: Read + Seek>(
-    source: R,
-    artifact: &BootstrapArtifact,
-    limits: ResourceLimits,
-    policy: SourceOperationPolicy,
-    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
-) -> Result<BootstrapValidationReport, BootstrapError> {
-    check().map_err(BootstrapError::Storage)?;
-    if policy == SourceOperationPolicy::Bounded {
-        return validate_bootstrap_artifact(source, artifact, limits);
-    }
-    let archive = decode_packed_archive_with_policy(
-        source,
-        limits,
-        artifact.profile.storage_profile.clone(),
-        policy,
-        check,
-    )
-    .map_err(BootstrapError::Reopen)?;
-    validate_layout(archive.metadata(), &artifact.profile)?;
-    let actual = archive.entries();
-    let expected = artifact.image.entries();
-    if actual.len() != expected.len() {
-        return Err(BootstrapError::EntryCountMismatch {
-            expected: expected.len(),
-            actual: actual.len(),
-        });
-    }
-    let mut decoder = PayloadDecoder::with_policy(limits, policy);
-    for (index, (expected, actual)) in expected.iter().zip(actual).enumerate() {
-        check().map_err(BootstrapError::Storage)?;
-        let key = expected.logical_key().as_str();
-        if actual.name() != key {
-            return Err(BootstrapError::EntryMismatch {
-                index,
-                key: key.to_owned(),
-                field: "logical_key",
-            });
-        }
-        let decoded = decoder
-            .decode_with_check(PayloadEncoding::RawDeflate, actual.payload(), check)
-            .map_err(|source| BootstrapError::Payload {
-                index,
-                key: key.to_owned(),
-                source,
-            })?;
-        if !equal_checked(actual.payload(), expected.packed_payload(), check)? {
-            return Err(BootstrapError::EntryMismatch {
-                index,
-                key: key.to_owned(),
-                field: "packed_payload",
-            });
-        }
-        if !equal_checked(decoded.bytes(), expected.unpacked_payload(), check)? {
-            return Err(BootstrapError::EntryMismatch {
-                index,
-                key: key.to_owned(),
-                field: "unpacked_payload",
-            });
-        }
-    }
-    check().map_err(BootstrapError::Storage)?;
-    Ok(BootstrapValidationReport {
-        revision: artifact.profile.revision,
-        entries_validated: expected.len(),
-    })
-}
-
-fn equal_checked(
-    actual: &[u8],
-    expected: &[u8],
-    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
-) -> Result<bool, BootstrapError> {
-    if actual.len() != expected.len() {
-        return Ok(false);
-    }
-    for (a, b) in actual.chunks(8192).zip(expected.chunks(8192)) {
-        check().map_err(BootstrapError::Storage)?;
-        if a != b {
-            return Ok(false);
-        }
-    }
-    Ok(true)
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AtomicBootstrapReport {
     pub write: CfWriteReport,
@@ -752,177 +423,65 @@ pub fn publish_bootstrap_patch_new(
     destination: impl AsRef<Path>,
     limits: ResourceLimits,
 ) -> Result<AtomicBootstrapReport, BootstrapError> {
-    publish_bootstrap_patch_new_with_policy(
-        patch,
-        profile,
-        destination,
-        limits,
-        SourceOperationPolicy::Bounded,
-        &mut || Ok(()),
-    )
-}
-
-pub fn publish_bootstrap_patch_new_with_policy(
-    patch: StoragePatch,
-    profile: BootstrapCfProfile,
-    destination: impl AsRef<Path>,
-    limits: ResourceLimits,
-    policy: SourceOperationPolicy,
-    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
-) -> Result<AtomicBootstrapReport, BootstrapError> {
-    let guarded = publish_bootstrap_patch_new_guarded_with_policy(
-        patch,
-        profile,
-        destination,
-        limits,
-        policy,
-        check,
-        &mut UncheckedPublication,
-    )?;
-    if let Some(warning) = guarded.cleanup_warning {
-        return Err(BootstrapError::PublishedCleanup(warning));
-    }
-    Ok(guarded.receipt)
-}
-
-/// A caller's physical custody proof for an atomic publication. The caller
-/// binds the parent and the exclusively-created temporary handle, and can
-/// refuse a replaced path before reopen, commit or cleanup.
-pub trait BootstrapPublicationCustody {
-    fn check_parent(&self) -> Result<(), StorageBuildError>;
-    fn bind_temporary(&mut self, path: &Path, file: &File) -> Result<(), StorageBuildError>;
-    fn check_temporary(&self, path: &Path, opened: Option<&File>) -> Result<(), StorageBuildError>;
-    fn check_published(&self, path: &Path) -> Result<(), StorageBuildError>;
-    /// Optional input preimage check at the commit boundary. Cleanup of a
-    /// still-owned temporary output must not depend on the input preimage.
-    fn before_publish(&self) -> Result<(), StorageBuildError> {
-        Ok(())
-    }
-}
-
-struct UncheckedPublication;
-impl BootstrapPublicationCustody for UncheckedPublication {
-    fn check_parent(&self) -> Result<(), StorageBuildError> {
-        Ok(())
-    }
-    fn bind_temporary(&mut self, _: &Path, _: &File) -> Result<(), StorageBuildError> {
-        Ok(())
-    }
-    fn check_temporary(&self, _: &Path, _: Option<&File>) -> Result<(), StorageBuildError> {
-        Ok(())
-    }
-    fn check_published(&self, _: &Path) -> Result<(), StorageBuildError> {
-        Ok(())
-    }
-}
-
-#[derive(Debug)]
-pub struct GuardedBootstrapReport {
-    pub receipt: AtomicBootstrapReport,
-    /// Exclusive publication and its identity verification succeeded. An
-    /// uncleared temporary name is not a rollback of that committed output.
-    pub cleanup_warning: Option<String>,
-}
-
-pub fn publish_bootstrap_patch_new_guarded_with_policy(
-    patch: StoragePatch,
-    profile: BootstrapCfProfile,
-    destination: impl AsRef<Path>,
-    limits: ResourceLimits,
-    policy: SourceOperationPolicy,
-    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
-    custody: &mut dyn BootstrapPublicationCustody,
-) -> Result<GuardedBootstrapReport, BootstrapError> {
     // Crucially, complete patch/payload preflight happens before even looking
     // for a temporary output name.
-    let artifact = assemble_bootstrap_artifact_with_policy(patch, profile, limits, policy, check)?;
-    publish_artifact(
-        &artifact,
-        &[],
+    let artifact = assemble_bootstrap_artifact(patch, profile, limits)?;
+    publish_bootstrap_artifact_new(&artifact, destination, limits)
+}
+
+/// Publishes an already preflighted artifact once, through the same checked
+/// temporary file and no-overwrite commit as patch publication.
+pub fn publish_bootstrap_artifact_new(
+    artifact: &BootstrapArtifact,
+    destination: impl AsRef<Path>,
+    limits: ResourceLimits,
+) -> Result<AtomicBootstrapReport, BootstrapError> {
+    publish_preflighted_new(
         destination.as_ref(),
-        limits,
-        policy,
-        check,
-        custody,
+        |temporary| write_bootstrap_artifact(temporary, artifact),
+        |reopened| validate_bootstrap_artifact(reopened, artifact, limits),
     )
 }
 
-fn publish_artifact(
-    artifact: &BootstrapArtifact,
-    streams: &[streamed::PackedRow<'_>],
+fn publish_preflighted_new(
     destination: &Path,
-    limits: ResourceLimits,
-    policy: SourceOperationPolicy,
-    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
-    custody: &mut dyn BootstrapPublicationCustody,
-) -> Result<GuardedBootstrapReport, BootstrapError> {
-    check().map_err(BootstrapError::Storage)?;
-    custody.check_parent().map_err(BootstrapError::Storage)?;
-    let (temporary_path, temporary) = create_temporary(destination)?;
-    let mut guard = TemporaryGuard::new(temporary_path.clone(), custody);
-    // Consume the writer in its own scope: an early error or unwind must
-    // release its no-delete-share handle before the cleanup guard runs.
-    let (write, published_bytes) = (|mut temporary: File| {
-        guard.bind(&temporary).map_err(BootstrapError::Storage)?;
-        let write = write_artifact(&mut temporary, artifact, streams, policy, check)?;
-        check().map_err(BootstrapError::Storage)?;
-        temporary
-            .flush()
-            .map_err(|error| atomic_io("flush temporary output", error))?;
-        temporary
-            .sync_all()
-            .map_err(|error| atomic_io("synchronize temporary output", error))?;
-        let published_bytes = temporary
-            .metadata()
-            .map_err(|error| atomic_io("inspect temporary output", error))?
-            .len();
-        Ok::<_, BootstrapError>((write, published_bytes))
-    })(temporary)?;
+    write_temporary: impl FnOnce(&mut File) -> Result<CfWriteReport, BootstrapError>,
+    validate_reopened: impl FnOnce(File) -> Result<BootstrapValidationReport, BootstrapError>,
+) -> Result<AtomicBootstrapReport, BootstrapError> {
+    destination_absent(destination)?;
+    let filename = destination
+        .file_name()
+        .filter(|name| !name.is_empty())
+        .ok_or(BootstrapError::InvalidDestination)?;
+    let parent = destination
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let (temporary_path, mut temporary) = create_temporary(parent, filename)?;
+    let mut guard = TemporaryGuard::new(temporary_path.clone());
+
+    let write = write_temporary(&mut temporary)?;
+    temporary
+        .flush()
+        .map_err(|error| atomic_io("flush temporary output", error))?;
+    temporary
+        .sync_all()
+        .map_err(|error| atomic_io("synchronize temporary output", error))?;
+    let published_bytes = temporary
+        .metadata()
+        .map_err(|error| atomic_io("inspect temporary output", error))?
+        .len();
+    drop(temporary);
+
+    let reopened =
+        File::open(&temporary_path).map_err(|error| atomic_io("reopen temporary output", error))?;
+    let validation = validate_reopened(reopened)?;
     if write.bytes_written != published_bytes {
         return Err(BootstrapError::LayoutMismatch {
             field: "reported_output_length",
         });
     }
 
-    let mut reopened = guard.open_read()?;
-    let validated_digest = exact_file_digest(&mut reopened, published_bytes, check)?;
-    reopened
-        .seek(SeekFrom::Start(0))
-        .map_err(|error| atomic_io("seek temporary output", error))?;
-    let validation = if streams.is_empty() {
-        validate_bootstrap_artifact_with_policy(&mut reopened, artifact, limits, policy, check)?
-    } else {
-        streamed::validate(&reopened, artifact, streams, limits)?
-    };
-    if exact_file_digest(&mut reopened, published_bytes, check)? != validated_digest {
-        return Err(BootstrapError::LayoutMismatch {
-            field: "validated_output_digest",
-        });
-    }
-    guard
-        .verify(Some(&reopened))
-        .map_err(BootstrapError::Storage)?;
-    drop(reopened);
-
-    // Publication is the commit point. No cancellation error is emitted
-    // after this irreversible, no-clobber link has succeeded.
-    check().map_err(BootstrapError::Storage)?;
-    guard
-        .custody
-        .before_publish()
-        .map_err(BootstrapError::Storage)?;
-    // The input/report callback may take arbitrarily long. Re-read the
-    // entire staged byte stream, not only its identity or logical records,
-    // and keep its regular read handle through the final exclusive link.
-    check().map_err(BootstrapError::Storage)?;
-    let mut held = guard.open_read()?;
-    if exact_file_digest(&mut held, published_bytes, check)? != validated_digest {
-        return Err(BootstrapError::LayoutMismatch {
-            field: "validated_output_digest",
-        });
-    }
-    guard.verify(Some(&held)).map_err(BootstrapError::Storage)?;
-    check().map_err(BootstrapError::Storage)?;
     match fs::hard_link(&temporary_path, destination) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -930,42 +489,13 @@ fn publish_artifact(
         }
         Err(error) => return Err(atomic_io("publish temporary output", error)),
     }
+    fs::remove_file(&temporary_path)
+        .map_err(|error| atomic_io("remove published temporary link", error))?;
     guard.published = true;
-    // Commit already happened; check the actual destination's identity and
-    // exact bytes without returning a misleading cancellation/rollback.
-    (|| -> Result<(), BootstrapError> {
-        guard
-            .custody
-            .check_published(destination)
-            .map_err(BootstrapError::Storage)?;
-        let mut published = open_regular_read(destination)?;
-        if exact_file_digest(&mut published, published_bytes, &mut || Ok(()))? != validated_digest {
-            return Err(BootstrapError::LayoutMismatch {
-                field: "published_output_digest",
-            });
-        }
-        guard
-            .custody
-            .check_published(destination)
-            .map_err(BootstrapError::Storage)?;
-        Ok(())
-    })()
-    .map_err(|error| {
-        BootstrapError::PublishedUnverified(format!(
-            "{}: {error}; temporary retained at {}",
-            destination.display(),
-            temporary_path.display()
-        ))
-    })?;
-    drop(held);
-    let cleanup_warning = guard.remove_owned().err();
-    Ok(GuardedBootstrapReport {
-        receipt: AtomicBootstrapReport {
-            write,
-            validation,
-            published_bytes,
-        },
-        cleanup_warning,
+    Ok(AtomicBootstrapReport {
+        write,
+        validation,
+        published_bytes,
     })
 }
 
@@ -977,16 +507,10 @@ fn destination_absent(path: &Path) -> Result<(), BootstrapError> {
     }
 }
 
-fn create_temporary(destination: &Path) -> Result<(PathBuf, File), BootstrapError> {
-    destination_absent(destination)?;
-    let filename = destination
-        .file_name()
-        .filter(|name| !name.is_empty())
-        .ok_or(BootstrapError::InvalidDestination)?;
-    let parent = destination
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
+fn create_temporary(
+    parent: &Path,
+    filename: &std::ffi::OsStr,
+) -> Result<(PathBuf, File), BootstrapError> {
     for attempt in 0..TEMPORARY_ATTEMPTS {
         let mut candidate_name = OsString::from(".");
         candidate_name.push(filename);
@@ -995,19 +519,11 @@ fn create_temporary(destination: &Path) -> Result<(PathBuf, File), BootstrapErro
             std::process::id()
         ));
         let candidate = parent.join(candidate_name);
-        let mut options = OpenOptions::new();
-        options.read(true).write(true).create_new(true);
-        #[cfg(unix)]
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
         {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt;
-            options.share_mode(1);
-        }
-        match options.open(&candidate) {
             Ok(file) => return Ok((candidate, file)),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(atomic_io("create temporary output", error)),
@@ -1016,141 +532,24 @@ fn create_temporary(destination: &Path) -> Result<(PathBuf, File), BootstrapErro
     Err(BootstrapError::TemporaryNameExhausted)
 }
 
-fn regular_file(path: &Path) -> Result<(), BootstrapError> {
-    let metadata =
-        fs::symlink_metadata(path).map_err(|error| atomic_io("inspect output file kind", error))?;
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if metadata.file_attributes() & 0x400 != 0 {
-            return Err(BootstrapError::LayoutMismatch {
-                field: "output_file_kind",
-            });
-        }
-    }
-    if !metadata.file_type().is_file() {
-        return Err(BootstrapError::LayoutMismatch {
-            field: "output_file_kind",
-        });
-    }
-    Ok(())
-}
-
-fn open_regular_read(path: &Path) -> Result<File, BootstrapError> {
-    regular_file(path)?;
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        options.share_mode(1);
-    }
-    let file = options
-        .open(path)
-        .map_err(|error| atomic_io("reopen temporary output", error))?;
-    if !file
-        .metadata()
-        .map_err(|error| atomic_io("inspect opened output", error))?
-        .is_file()
-    {
-        return Err(BootstrapError::LayoutMismatch {
-            field: "output_file_kind",
-        });
-    }
-    Ok(file)
-}
-
-fn exact_file_digest(
-    file: &mut File,
-    byte_len: u64,
-    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
-) -> Result<Sha256Digest, BootstrapError> {
-    if file
-        .metadata()
-        .map_err(|error| atomic_io("inspect output length", error))?
-        .len()
-        != byte_len
-    {
-        return Err(BootstrapError::LayoutMismatch {
-            field: "reported_output_length",
-        });
-    }
-    file.seek(SeekFrom::Start(0))
-        .map_err(|error| atomic_io("seek output digest", error))?;
-    let digest = Sha256Digest::for_exact_reader_checked(
-        file,
-        byte_len,
-        &mut || check().map_err(BootstrapError::Storage),
-        |error| atomic_io("read exact output digest", error),
-    )?;
-    if file
-        .metadata()
-        .map_err(|error| atomic_io("inspect output length", error))?
-        .len()
-        != byte_len
-    {
-        return Err(BootstrapError::LayoutMismatch {
-            field: "reported_output_length",
-        });
-    }
-    Ok(digest)
-}
-
-struct TemporaryGuard<'a> {
+struct TemporaryGuard {
     path: PathBuf,
     published: bool,
-    bound: bool,
-    custody: &'a mut dyn BootstrapPublicationCustody,
 }
 
-impl<'a> TemporaryGuard<'a> {
-    fn new(path: PathBuf, custody: &'a mut dyn BootstrapPublicationCustody) -> Self {
+impl TemporaryGuard {
+    fn new(path: PathBuf) -> Self {
         Self {
             path,
             published: false,
-            bound: false,
-            custody,
         }
-    }
-    fn bind(&mut self, file: &File) -> Result<(), StorageBuildError> {
-        self.custody.bind_temporary(&self.path, file)?;
-        self.bound = true;
-        Ok(())
-    }
-    fn verify(&self, opened: Option<&File>) -> Result<(), StorageBuildError> {
-        self.custody.check_parent()?;
-        self.custody.check_temporary(&self.path, opened)
-    }
-    fn open_read(&self) -> Result<File, BootstrapError> {
-        self.verify(None).map_err(BootstrapError::Storage)?;
-        let file = open_regular_read(&self.path)?;
-        self.verify(Some(&file)).map_err(BootstrapError::Storage)?;
-        Ok(file)
-    }
-    fn remove_owned(&self) -> Result<(), String> {
-        let remove = || -> Result<(), BootstrapError> {
-            self.verify(None).map_err(BootstrapError::Storage)?;
-            regular_file(&self.path)?;
-            fs::remove_file(&self.path)
-                .map_err(|error| atomic_io("remove temporary output", error))?;
-            destination_absent(&self.path)?;
-            Ok(())
-        };
-        remove().map_err(|error| format!("{}: {error}", self.path.display()))
     }
 }
 
-impl Drop for TemporaryGuard<'_> {
+impl Drop for TemporaryGuard {
     fn drop(&mut self) {
         if !self.published {
-            if !self.bound {
-                eprintln!(
-                    "[WARN] unbound temporary output retained: {}",
-                    self.path.display()
-                );
-            } else if let Err(error) = self.remove_owned() {
-                eprintln!("[WARN] temporary output cleanup requires verification: {error}");
-            }
+            let _ = fs::remove_file(&self.path);
         }
     }
 }
@@ -1164,13 +563,10 @@ fn atomic_io(operation: &'static str, error: std::io::Error) -> BootstrapError {
 
 #[derive(Debug)]
 pub enum BootstrapError {
-    PublishedUnverified(String),
-    PublishedCleanup(String),
     InvalidPackageLayout {
         reason: &'static str,
     },
     PatchBlocked(StoragePatchPreflightError),
-    PatchBuild(StoragePatchBuildError),
     MissingSpecialEntry {
         key: &'static str,
     },
@@ -1191,7 +587,7 @@ pub enum BootstrapError {
     Format15(ibcmd_v8::writer::WriterError),
     Format16(Format16ArchiveWriterError),
     Reopen(crate::archive::ArchiveDecodeError),
-    StreamedValidation(crate::writer::RepackValidationError),
+    StreamReopen(ibcmd_v8::reader::ReaderError),
     LayoutMismatch {
         field: &'static str,
     },
@@ -1216,21 +612,10 @@ pub enum BootstrapError {
 impl fmt::Display for BootstrapError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::PublishedUnverified(reason) => write!(
-                formatter,
-                "exclusive output link was published, but its final identity could not be confirmed: {reason}; inspect the destination"
-            ),
-            Self::PublishedCleanup(reason) => write!(
-                formatter,
-                "output was published; temporary cleanup remains unresolved: {reason}"
-            ),
             Self::InvalidPackageLayout { reason } => {
                 write!(formatter, "invalid bootstrap package layout: {reason}")
             }
             Self::PatchBlocked(source) => write!(formatter, "bootstrap patch is blocked: {source}"),
-            Self::PatchBuild(source) => {
-                write!(formatter, "bootstrap patch processing failed: {source}")
-            }
             Self::MissingSpecialEntry { key } => {
                 write!(formatter, "bootstrap patch has no required `{key}` entry")
             }
@@ -1255,8 +640,8 @@ impl fmt::Display for BootstrapError {
             Self::Format15(source) => source.fmt(formatter),
             Self::Format16(source) => source.fmt(formatter),
             Self::Reopen(source) => write!(formatter, "generated CF cannot be reopened: {source}"),
-            Self::StreamedValidation(source) => {
-                write!(formatter, "streamed CF validation failed: {source}")
+            Self::StreamReopen(source) => {
+                write!(formatter, "streamed CF cannot be reopened: {source}")
             }
             Self::LayoutMismatch { field } => {
                 write!(formatter, "generated CF layout changed `{field}`")
@@ -1287,14 +672,13 @@ impl Error for BootstrapError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::PatchBlocked(source) => Some(source),
-            Self::PatchBuild(source) => Some(source),
             Self::Payload { source, .. } => Some(source),
             Self::Attributes(source) => Some(source),
             Self::Storage(source) => Some(source),
             Self::Format15(source) => Some(source),
             Self::Format16(source) => Some(source),
             Self::Reopen(source) => Some(source),
-            Self::StreamedValidation(source) => Some(source),
+            Self::StreamReopen(source) => Some(source),
             _ => None,
         }
     }
@@ -1375,58 +759,6 @@ mod tests {
             .collect(),
         )
         .unwrap()
-    }
-
-    #[test]
-    fn streamed_bootstrap_reopens_both_formats_and_removes_its_spool_on_error() {
-        use ibcmd_v8::reader::StreamingReader;
-        use std::{collections::BTreeMap, io};
-
-        let rows = || {
-            BTreeMap::from([
-                (StorageKey::new("a.0").unwrap(), b"first".as_slice()),
-                (StorageKey::new("b.0").unwrap(), b"second".as_slice()),
-            ])
-        };
-        for revision in [Revision::Format15, Revision::Format16] {
-            let dir = TempDirectory::new("streams");
-            let destination = dir.0.join("result.cf");
-            let failed = publish_bootstrap_with_streams(
-                compiled_patch(),
-                profile(revision),
-                &destination,
-                0,
-                rows(),
-                |bytes, writer| {
-                    writer.write_all(bytes)?;
-                    Err(io::Error::other("source interrupted"))
-                },
-            );
-            assert!(failed.is_err());
-            assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 0);
-            let result = publish_bootstrap_with_streams(
-                compiled_patch(),
-                profile(revision),
-                &destination,
-                0,
-                rows(),
-                |bytes, writer| writer.write_all(bytes),
-            )
-            .unwrap();
-            assert_eq!(result.validation.entries_validated, 6);
-            assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
-            let mut reader =
-                StreamingReader::open(File::open(destination).unwrap(), ResourceLimits::default())
-                    .unwrap();
-            for (key, body) in rows() {
-                let packed = reader.read_named_data(key.as_str()).unwrap().unwrap();
-                let mut plain = Vec::new();
-                flate2::read::DeflateDecoder::new(&packed[..])
-                    .read_to_end(&mut plain)
-                    .unwrap();
-                assert_eq!(plain, body);
-            }
-        }
     }
 
     #[test]
@@ -1533,290 +865,6 @@ mod tests {
                     REQUIRED_SPECIAL_ENTRIES
                 );
             }
-        }
-    }
-
-    #[test]
-    fn source_bootstrap_retains_exact_bytes_under_tiny_compatibility_limits() {
-        let tiny = ResourceLimits::new(1, 1, 1, 1, 1).unwrap();
-        for revision in [Revision::Format15, Revision::Format16] {
-            assert!(
-                assemble_bootstrap_artifact(compiled_patch(), profile(revision), tiny).is_err()
-            );
-            let bounded = assemble_bootstrap_artifact(
-                compiled_patch(),
-                profile(revision),
-                ResourceLimits::default(),
-            )
-            .unwrap();
-            let source = assemble_bootstrap_artifact_with_policy(
-                compiled_patch(),
-                profile(revision),
-                tiny,
-                SourceOperationPolicy::Source,
-                &mut || Ok(()),
-            )
-            .unwrap();
-            let mut bounded_bytes = Vec::new();
-            write_bootstrap_artifact(&mut bounded_bytes, &bounded).unwrap();
-            let mut source_bytes = Vec::new();
-            write_bootstrap_artifact_with_policy(
-                &mut source_bytes,
-                &source,
-                SourceOperationPolicy::Source,
-                &mut || Ok(()),
-            )
-            .unwrap();
-            assert_eq!(source_bytes, bounded_bytes);
-            let validation = validate_bootstrap_artifact_with_policy(
-                Cursor::new(&source_bytes),
-                &source,
-                tiny,
-                SourceOperationPolicy::Source,
-                &mut || Ok(()),
-            )
-            .unwrap();
-            assert_eq!(validation.entries_validated, 4);
-            assert!(
-                validate_bootstrap_artifact(Cursor::new(&source_bytes), &source, tiny).is_err()
-            );
-        }
-    }
-
-    #[test]
-    fn source_writer16_preserves_typed_allocation_errors_at_every_writer_boundary() {
-        use crate::preamble::PreambleError;
-        use ibcmd_v8::writer::{Format16WriterError, WriterError};
-        use std::io::ErrorKind;
-
-        // Construct exact reachable writer errors, not a physical OOM. The
-        // normal semantic preamble uses the fallible Format15 writer too.
-        for error in [
-            Format16ArchiveWriterError::Primary(Format16WriterError::Io {
-                operation: "reserve primary plan",
-                kind: ErrorKind::OutOfMemory,
-            }),
-            Format16ArchiveWriterError::Preamble(PreambleError::Writer(WriterError::Io {
-                operation: "reserve semantic preamble",
-                kind: ErrorKind::OutOfMemory,
-            })),
-            Format16ArchiveWriterError::Output {
-                kind: ErrorKind::OutOfMemory,
-            },
-        ] {
-            let cause = error.to_string();
-            let source = writer16_error(error.clone(), SourceOperationPolicy::Source);
-            assert!(
-                matches!(source,
-                BootstrapError::Storage(StorageBuildError::AllocationFailed { resource: "Format16 bootstrap writer", reason }) if reason == cause),
-                "Source did not preserve typed allocation cause: {cause}"
-            );
-            let bounded = writer16_error(error.clone(), SourceOperationPolicy::Bounded);
-            assert!(matches!(bounded, BootstrapError::Format16(actual) if actual == error));
-        }
-        for error in [
-            Format16ArchiveWriterError::Preamble(PreambleError::Writer(WriterError::Io {
-                operation: "preamble write",
-                kind: ErrorKind::PermissionDenied,
-            })),
-            Format16ArchiveWriterError::Primary(Format16WriterError::Io {
-                operation: "primary write",
-                kind: ErrorKind::WriteZero,
-            }),
-            Format16ArchiveWriterError::Output {
-                kind: ErrorKind::InvalidData,
-            },
-            Format16ArchiveWriterError::Preamble(PreambleError::GeneratedTooLarge {
-                actual: 11,
-                maximum: 10,
-            }),
-            Format16ArchiveWriterError::ArtifactSizeOverflow,
-        ] {
-            for policy in [
-                SourceOperationPolicy::Bounded,
-                SourceOperationPolicy::Source,
-            ] {
-                assert!(
-                    matches!(writer16_error(error.clone(), policy), BootstrapError::Format16(actual) if actual == error)
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn source_bootstrap_typed_write_interruption_does_not_publish_or_leave_temporary_file() {
-        for revision in [Revision::Format15, Revision::Format16] {
-            let temp = TempDirectory::new("source-cancel");
-            let destination = temp.0.join("configuration.cf");
-            let error = publish_bootstrap_patch_new_with_policy(
-                compiled_patch(),
-                profile(revision),
-                &destination,
-                ResourceLimits::default(),
-                SourceOperationPolicy::Source,
-                &mut || {
-                    // Wait until the actual staged writer has published at least
-                    // one byte, rather than cancelling before any temporary file.
-                    if fs::read_dir(&temp.0)
-                        .unwrap()
-                        .any(|entry| entry.unwrap().metadata().unwrap().len() > 0)
-                    {
-                        Err(StorageBuildError::Interrupted(
-                            "staged source write test".into(),
-                        ))
-                    } else {
-                        Ok(())
-                    }
-                },
-            )
-            .unwrap_err();
-            assert!(matches!(
-                error,
-                BootstrapError::Storage(StorageBuildError::Interrupted(_))
-            ));
-            assert!(!destination.exists());
-            assert_eq!(fs::read_dir(&temp.0).unwrap().count(), 0);
-        }
-    }
-
-    #[test]
-    fn changed_source_preimage_refuses_before_link_and_cleans_owned_temporary() {
-        struct ChangedSource<'a>(&'a Path);
-        impl BootstrapPublicationCustody for ChangedSource<'_> {
-            fn check_parent(&self) -> Result<(), StorageBuildError> {
-                Ok(())
-            }
-            fn bind_temporary(&mut self, _: &Path, _: &File) -> Result<(), StorageBuildError> {
-                Ok(())
-            }
-            fn check_temporary(&self, _: &Path, _: Option<&File>) -> Result<(), StorageBuildError> {
-                Ok(())
-            }
-            fn check_published(&self, _: &Path) -> Result<(), StorageBuildError> {
-                unreachable!()
-            }
-            fn before_publish(&self) -> Result<(), StorageBuildError> {
-                let files = fs::read_dir(self.0)
-                    .unwrap()
-                    .collect::<Result<Vec<_>, _>>()
-                    .unwrap();
-                assert_eq!(files.len(), 1);
-                assert!(files[0].metadata().unwrap().len() > 0);
-                Err(StorageBuildError::Interrupted(
-                    "changed source preimage".into(),
-                ))
-            }
-        }
-        for revision in [Revision::Format15, Revision::Format16] {
-            let scratch = TempDirectory::new("source-preimage");
-            let output = scratch.0.join("output.cf");
-            let error = publish_bootstrap_patch_new_guarded_with_policy(
-                compiled_patch(),
-                profile(revision),
-                &output,
-                ResourceLimits::default(),
-                SourceOperationPolicy::Source,
-                &mut || Ok(()),
-                &mut ChangedSource(&scratch.0),
-            )
-            .unwrap_err();
-            assert!(
-                matches!(error, BootstrapError::Storage(StorageBuildError::Interrupted(reason)) if reason == "changed source preimage")
-            );
-            assert!(!output.exists());
-            assert_eq!(fs::read_dir(&scratch.0).unwrap().count(), 0);
-        }
-    }
-
-    enum CommitFault {
-        Contents,
-        Cancel,
-    }
-
-    struct PrecommitFault<'a> {
-        fault: CommitFault,
-        cancelled: &'a std::cell::Cell<bool>,
-        temporary: Option<PathBuf>,
-    }
-
-    impl BootstrapPublicationCustody for PrecommitFault<'_> {
-        fn check_parent(&self) -> Result<(), StorageBuildError> {
-            Ok(())
-        }
-        fn bind_temporary(&mut self, path: &Path, _: &File) -> Result<(), StorageBuildError> {
-            self.temporary = Some(path.to_owned());
-            Ok(())
-        }
-        fn check_temporary(&self, path: &Path, _: Option<&File>) -> Result<(), StorageBuildError> {
-            assert_eq!(self.temporary.as_deref(), Some(path));
-            Ok(())
-        }
-        fn check_published(&self, _: &Path) -> Result<(), StorageBuildError> {
-            Ok(())
-        }
-        fn before_publish(&self) -> Result<(), StorageBuildError> {
-            match self.fault {
-                CommitFault::Contents => {
-                    // Fault simulation on the exclusively owned test file:
-                    // its length and filesystem identity do not change.
-                    let path = self.temporary.as_ref().unwrap();
-                    let mut bytes = fs::read(path).unwrap();
-                    *bytes.last_mut().unwrap() ^= 1;
-                    fs::write(path, bytes).unwrap();
-                }
-                CommitFault::Cancel => self.cancelled.set(true),
-            }
-            Ok(())
-        }
-    }
-
-    fn precommit_fault(revision: Revision, fault: CommitFault) -> BootstrapError {
-        let scratch = TempDirectory::new("source-commit-fault");
-        let output = scratch.0.join("output.cf");
-        let cancelled = std::cell::Cell::new(false);
-        let mut custody = PrecommitFault {
-            fault,
-            cancelled: &cancelled,
-            temporary: None,
-        };
-        let error = publish_bootstrap_patch_new_guarded_with_policy(
-            compiled_patch(),
-            profile(revision),
-            &output,
-            ResourceLimits::default(),
-            SourceOperationPolicy::Source,
-            &mut || {
-                if cancelled.get() {
-                    Err(StorageBuildError::Interrupted(
-                        "commit boundary cancellation".into(),
-                    ))
-                } else {
-                    Ok(())
-                }
-            },
-            &mut custody,
-        )
-        .unwrap_err();
-        assert!(!output.exists());
-        assert_eq!(fs::read_dir(&scratch.0).unwrap().count(), 0);
-        error
-    }
-
-    #[test]
-    fn guarded_bootstrap_refuses_changed_contents_after_callback() {
-        for revision in [Revision::Format15, Revision::Format16] {
-            let error = precommit_fault(revision, CommitFault::Contents);
-            assert!(matches!(error, BootstrapError::LayoutMismatch { .. }));
-        }
-    }
-
-    #[test]
-    fn guarded_bootstrap_refuses_cancelled_commit_boundary() {
-        for revision in [Revision::Format15, Revision::Format16] {
-            let error = precommit_fault(revision, CommitFault::Cancel);
-            assert!(
-                matches!(error, BootstrapError::Storage(StorageBuildError::Interrupted(reason)) if reason == "commit boundary cancellation")
-            );
         }
     }
 

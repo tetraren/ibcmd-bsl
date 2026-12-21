@@ -35,7 +35,6 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use crate::cli::{InfobaseConfigSourceVersion, MssqlStageSourceObjectsArgs};
-use crate::module_blob::MetadataSourceContext;
 use crate::mssql_dump::{FileSink, StagedRow, StateBase, export_staged_state};
 use crate::plan::{
     SourceDiffLeafDifference, SourceDiffLeafDifferenceKind, diff_indexed_xml_values,
@@ -61,8 +60,6 @@ const SHOWN_VALUE_CHARS: usize = 70;
 pub(crate) enum StageKind {
     /// The target holds the configuration: its rows patched from the tree.
     Patch,
-    /// A sparse descriptor must round-trip before the patch can replace compilation.
-    SparsePatch,
     /// Every row compiled from the tree.
     BaseFree,
 }
@@ -145,9 +142,6 @@ pub(crate) enum TreeFiles<'a> {
     /// need): the files are hashed beside the export, which needs the model
     /// and not the disk for most of its time.
     Listed(&'a [PathBuf]),
-    /// Immutable source bytes held by a sparse operation. A differing output
-    /// is compared to those bytes, never to a reopened mutable path.
-    Held(&'a BTreeMap<String, Arc<Vec<u8>>>),
     /// The stage knows nothing: the guard lists the tree itself.
     Unlisted,
 }
@@ -157,7 +151,6 @@ pub(crate) struct GuardRequest<'a> {
     pub kind: StageKind,
     pub source_root: &'a Path,
     pub tree: TreeFiles<'a>,
-    pub original: Option<&'a MetadataSourceContext>,
     /// The rows of the target the stage deletes (its `deleted` row): not in
     /// the state the apply leaves.
     pub removed: &'a [String],
@@ -169,7 +162,7 @@ pub(crate) struct GuardRequest<'a> {
 
 /// Whether the guard runs: as `verify` says, unless `IBCMD_RS_STAGE_VERIFY`
 /// forces it off (`0`, `off`, `no`) or on (`1`, `on`, `yes`) for a script.
-pub(crate) fn wanted(verify: bool) -> bool {
+pub(super) fn wanted(verify: bool) -> bool {
     wanted_with(std::env::var(VERIFY_ENV).ok().as_deref(), verify)
 }
 
@@ -205,21 +198,18 @@ fn state_base<'a>(
 
 /// The guard for a patch stage: its rows over the target's Config.
 pub(super) fn verify_patch_stage(
-    kind: StageKind,
     args: &MssqlStageSourceObjectsArgs,
     sql: &SqlExec,
     manifest: &SourceManifest,
-    original: Option<&MetadataSourceContext>,
     rows: &[super::BulkStageRow<'_>],
     removed: &[String],
 ) -> Result<StageVerification> {
     let base_dir = std::env::var_os("IBCMD_RS_BASE_ROWS_DIR").map(PathBuf::from);
     verify_staged_state(
         &GuardRequest {
-            kind,
+            kind: StageKind::Patch,
             source_root: &args.source_root,
             tree: TreeFiles::Scanned(manifest),
-            original,
             removed,
             // A partial import of files (#363) is checked on those files:
             // the directory need not hold the rest of the objects' files.
@@ -243,64 +233,25 @@ pub(super) fn verify_patch_stage(
 /// The guard for a base-free stage: its rows over what the target holds (an
 /// empty infobase's few rows), or over nothing when the stage reaches no
 /// database. `tree_files` is the list of files the stage walked.
-mod bindings;
-pub(super) use bindings::Bindings;
-
-enum Comparison {
-    Default,
-    Active(Arc<Bindings>),
-    Retained(Arc<Bindings>),
-}
-
 pub(super) fn verify_base_free_stage(
     args: &MssqlStageSourceObjectsArgs,
     sql: Option<&SqlExec>,
     rows: &[super::BulkStageRow<'_>],
     tree_files: &[PathBuf],
-    proof: Option<Arc<Bindings>>,
 ) -> Result<StageVerification> {
     let base_dir = std::env::var_os("IBCMD_RS_BASE_ROWS_DIR").map(PathBuf::from);
-    let _engine = ibcmd_cancel::engine();
-    verify_comparison(
+    verify_staged_state(
         &GuardRequest {
             kind: StageKind::BaseFree,
             source_root: &args.source_root,
             tree: TreeFiles::Listed(tree_files),
-            original: None,
             removed: &[],
             path_prefix: &args.path_prefix,
             source_version: args.source_version,
         },
         state_base(base_dir.as_deref(), sql, &args.database, None),
         &staged_rows(rows),
-        proof.map_or(Comparison::Default, Comparison::Retained),
     )
-}
-
-pub(super) fn live_tree_differences(
-    args: &MssqlStageSourceObjectsArgs,
-    tree_files: &[PathBuf],
-    rows: &BTreeMap<String, Arc<Vec<u8>>>,
-    proof: Arc<Bindings>,
-) -> Result<Vec<FileDifference>> {
-    let _engine = ibcmd_cancel::engine();
-    let request = GuardRequest {
-        kind: StageKind::Patch,
-        source_root: &args.source_root,
-        tree: TreeFiles::Listed(tree_files),
-        original: None,
-        removed: &[],
-        path_prefix: &args.path_prefix,
-        source_version: args.source_version,
-    };
-    Ok(compare_state(
-        &request,
-        StateBase::Memory(rows),
-        &[],
-        Comparison::Active(proof),
-    )?
-    .0
-    .differences)
 }
 
 fn staged_rows<'a>(rows: &'a [super::BulkStageRow<'a>]) -> Vec<StagedRow<'a>> {
@@ -322,37 +273,12 @@ pub(crate) fn verify_staged_state(
     base: StateBase<'_>,
     staged: &[StagedRow<'_>],
 ) -> Result<StageVerification> {
-    let _engine = ibcmd_cancel::engine();
-    verify_staged_state_locked(request, base, staged)
-}
-
-/// For editor partial import, whose whole preflight already owns the engine.
-/// Do not reacquire the non-reentrant lock. In both entry points the staged
-/// export's process-wide offline rows and storage views are exclusively owned
-/// until the comparison completes.
-pub(crate) fn verify_staged_state_locked(
-    request: &GuardRequest<'_>,
-    base: StateBase<'_>,
-    staged: &[StagedRow<'_>],
-) -> Result<StageVerification> {
-    verify_comparison(request, base, staged, Comparison::Default)
-}
-
-fn verify_comparison(
-    request: &GuardRequest<'_>,
-    base: StateBase<'_>,
-    staged: &[StagedRow<'_>],
-    comparison: Comparison,
-) -> Result<StageVerification> {
     let started = Instant::now();
-    let (outcome, export) = compare_state(request, base, staged,comparison).map_err(|error| {
-        let advice = if request.kind == StageKind::SparsePatch {
-            SPARSE_PATCH_ADVICE
-        } else {
-            "Проверку можно отключить ключом --no-verify (тогда расхождения с деревом не обнаруживаются)."
-        };
+    let (outcome, export) = compare_state(request, base, staged).map_err(|error| {
         anyhow!(
-            "Не удалось проверить результат загрузки: {error:#}\nЗагрузка не выполнена, в ConfigSave ничего не записано. {advice}"
+            "Не удалось проверить результат загрузки: {error:#}\n\
+                 Загрузка не выполнена, в ConfigSave ничего не записано. Проверку можно отключить \
+                 ключом --no-verify (тогда расхождения с деревом не обнаруживаются)."
         )
     })?;
     let total_seconds = started.elapsed().as_secs_f64();
@@ -395,16 +321,13 @@ pub(super) fn compare_tree_with_target(
     args: &MssqlStageSourceObjectsArgs,
     sql: &SqlExec,
     manifest: &SourceManifest,
-    original: Option<&MetadataSourceContext>,
 ) -> Result<TargetComparison> {
-    let _engine = ibcmd_cancel::engine();
     let started = Instant::now();
     let base_dir = std::env::var_os("IBCMD_RS_BASE_ROWS_DIR").map(PathBuf::from);
     let request = GuardRequest {
         kind: StageKind::Patch,
         source_root: &args.source_root,
         tree: TreeFiles::Scanned(manifest),
-        original,
         removed: &[],
         path_prefix: &args.path_prefix,
         source_version: args.source_version,
@@ -418,7 +341,6 @@ pub(super) fn compare_tree_with_target(
             super::prefetched_base_rows(&args.database),
         ),
         &[],
-        Comparison::Default,
     )?;
     Ok(TargetComparison {
         differences: outcome.differences,
@@ -434,10 +356,9 @@ fn compare_state(
     request: &GuardRequest<'_>,
     base: StateBase<'_>,
     staged: &[StagedRow<'_>],
-    comparison: Comparison,
 ) -> Result<(Compared, crate::mssql_dump::StateExportReport)> {
     let output_root = std::env::temp_dir().join("ibcmd-rs-verified-state");
-    let mut comparer = match &request.tree {
+    let comparer = Arc::new(match &request.tree {
         TreeFiles::Scanned(manifest) => TreeComparer::new(
             &output_root,
             request.source_root,
@@ -454,48 +375,20 @@ fn compare_state(
             paths.to_vec(),
             request.path_prefix,
         ),
-        TreeFiles::Held(files) => TreeComparer::held(
-            &output_root,
-            request.source_root,
-            files,
-            request.path_prefix,
-        ),
         TreeFiles::Unlisted => TreeComparer::hashing(
             &output_root,
             request.source_root,
             source_listing::walk(request.source_root).files,
             request.path_prefix,
         ),
-    };
-    if let Some(original) = request.original {
-        original.require_original_unchanged()?;
-        comparer.bind_original(original)?;
-    }
-    let version = match request.source_version {
-        Some(version) => version,
-        None => {
-            let version = match request.original {
-                Some(original) => {
-                    let path = request.source_root.join("Configuration.xml");
-                    let bytes = super::read_stage_source(Some(original), &path)
-                        .with_context(|| format!("failed to read {}", path.display()))?;
-                    super::source_xml_version_from_bytes(&bytes)?
-                }
-                None => crate::metadata_model::export::tree_version(request.source_root),
-            };
-            version
-                .and_then(|text| {
-                    <InfobaseConfigSourceVersion as clap::ValueEnum>::from_str(text.trim(), true)
-                        .ok()
-                })
-                .unwrap_or(InfobaseConfigSourceVersion::V2_20)
-        }
-    };
-    // Delta comparisons against an existing target must still see a mode change.
-    comparer.comparison = comparison;
-    comparer.allow_reader_edition = request.kind == StageKind::BaseFree
-        && matches!(version, InfobaseConfigSourceVersion::V2_21);
-    let comparer = Arc::new(comparer);
+    });
+    let version = request.source_version.unwrap_or_else(|| {
+        crate::metadata_model::export::tree_version(request.source_root)
+            .and_then(|text| {
+                <InfobaseConfigSourceVersion as clap::ValueEnum>::from_str(text.trim(), true).ok()
+            })
+            .unwrap_or(InfobaseConfigSourceVersion::V2_20)
+    });
     let export = export_staged_state(
         base,
         staged,
@@ -505,9 +398,6 @@ fn compare_state(
         comparer.clone(),
     )?;
     let outcome = comparer.finish()?;
-    if let Some(original) = request.original {
-        original.require_original_unchanged()?;
-    }
     Ok((outcome, export))
 }
 
@@ -518,7 +408,6 @@ fn compare_state(
 struct TreeFile {
     /// Its sha256, when the stage scanned it; else the comparer reads the file.
     sha256: Option<String>,
-    held_bytes: Option<Arc<Vec<u8>>>,
 }
 
 /// The configuration files of a walk, in scope, keyed as the comparer keys
@@ -559,15 +448,7 @@ fn hash_tree(
     .map_err(|error| format!("{error:#}"))?;
     Ok(hashed
         .into_iter()
-        .map(|(relative, sha256)| {
-            (
-                relative,
-                TreeFile {
-                    sha256,
-                    held_bytes: None,
-                },
-            )
-        })
+        .map(|(relative, sha256)| (relative, TreeFile { sha256 }))
         .collect())
 }
 
@@ -583,12 +464,9 @@ struct Outcome {
 /// The sink of the verification export: each file the export would write is
 /// compared with the tree's file of the same relative path.
 struct TreeComparer {
-    allow_reader_edition: bool,
-    comparison: Comparison,
     output_root: PathBuf,
     tree_root: PathBuf,
     scope: Vec<String>,
-    original: Option<MetadataSourceContext>,
     /// The tree's files: known at once, or read by a thread that was started
     /// with the export (`pending`) and is waited for by the first file that
     /// needs it.
@@ -619,52 +497,15 @@ impl TreeComparer {
         let tree = files
             .into_iter()
             .filter(|(path, _)| in_scope(&scope, path))
-            .map(|(path, sha256)| {
-                (
-                    path,
-                    TreeFile {
-                        sha256,
-                        held_bytes: None,
-                    },
-                )
-            })
+            .map(|(path, sha256)| (path, TreeFile { sha256 }))
             .collect();
         Self {
             output_root: output_root.to_path_buf(),
             tree_root: tree_root.to_path_buf(),
             scope,
-            allow_reader_edition: false,
-            comparison: Comparison::Default,
-            original: None,
             tree: OnceLock::from(Ok(tree)),
             pending: Mutex::new(None),
             outcome: Mutex::new(Outcome::default()),
-        }
-    }
-
-    fn held(
-        output_root: &Path,
-        tree_root: &Path,
-        files: &BTreeMap<String, Arc<Vec<u8>>>,
-        path_prefix: &[String],
-    ) -> Self {
-        let comparer = Self::new(output_root, tree_root, Vec::new(), path_prefix);
-        let tree = files
-            .iter()
-            .filter(|(path, _)| in_scope(&comparer.scope, path))
-            .map(|(path, bytes)| {
-                (
-                    path.clone(),
-                    TreeFile {
-                        sha256: Some(sha256_hex(bytes)),
-                        held_bytes: Some(Arc::clone(bytes)),
-                    },
-                )
-            })
-            .collect();
-        Self {
-            tree: OnceLock::from(Ok(tree)),
-            ..comparer
         }
     }
 
@@ -690,9 +531,6 @@ impl TreeComparer {
             output_root: output_root.to_path_buf(),
             tree_root: tree_root.to_path_buf(),
             scope,
-            allow_reader_edition: false,
-            comparison: Comparison::Default,
-            original: None,
             tree: OnceLock::new(),
             pending: Mutex::new(Some(handle)),
             outcome: Mutex::new(Outcome::default()),
@@ -731,51 +569,6 @@ impl TreeComparer {
         )
     }
 
-    fn read_tree_file(&self, relative: &str) -> Result<crate::module_blob::SourceBytes> {
-        let path = relative
-            .split('/')
-            .fold(self.tree_root.clone(), |path, part| path.join(part));
-        super::read_stage_source(self.original.as_ref(), &path)
-            .with_context(|| format!("failed to read {}", path.display()))
-    }
-
-    fn bind_original(&mut self, original: &MetadataSourceContext) -> Result<()> {
-        let held = original
-            .original_source()
-            .context("missing held source census")?;
-        if !crate::mssql_source_change::held_root_paths_equal(
-            &fs::canonicalize(&self.tree_root)?,
-            held.canonical_root(),
-        ) {
-            anyhow::bail!("stage verification root differs from the held original");
-        }
-        let tree = self.tree()?;
-        let in_comparison = |path: &str| is_configuration_file(path) && in_scope(&self.scope, path);
-        let mut matched = 0;
-        for (relative, digest) in held
-            .original_digests()
-            .context("stage verification requires an original filesystem census")?
-            .filter(|(path, _)| in_comparison(path))
-        {
-            // A direct prefix can reach a file below a directory skipped by
-            // the recursive walk. Every scanned file must match its original.
-            if !tree.contains_key(relative) && !path_is_scanned(&self.scope, relative) {
-                continue;
-            }
-            let scanned_digest = tree.get(relative).and_then(|file| file.sha256.as_deref());
-            let held_digest = super::encode_hex(digest);
-            if !scanned_digest.is_some_and(|scanned| scanned.eq_ignore_ascii_case(&held_digest)) {
-                anyhow::bail!("scanned source differs from the held original: {relative}");
-            }
-            matched += 1;
-        }
-        if matched != tree.keys().filter(|path| in_comparison(path)).count() {
-            anyhow::bail!("stage verification found extra files outside the held census");
-        }
-        self.original = Some(original.clone());
-        Ok(())
-    }
-
     /// The differences, sorted by path, once the export is over: what the
     /// export produced and compared, and what the tree holds that it did not
     /// produce.
@@ -807,25 +600,6 @@ impl TreeComparer {
     }
 }
 
-fn path_is_scanned(scope: &[String], relative: &str) -> bool {
-    let walks_path = |path: &str| {
-        !Path::new(path)
-            .components()
-            .any(|part| crate::source::is_ignored(Path::new(part.as_os_str())))
-    };
-    if scope.is_empty() {
-        return walks_path(relative);
-    }
-    let lower = relative.to_ascii_lowercase();
-    scope.iter().any(|prefix| {
-        let prefix = prefix.to_ascii_lowercase();
-        lower == prefix
-            || lower == format!("{prefix}.xml")
-            || (lower.starts_with(&format!("{prefix}/"))
-                && walks_path(&relative[prefix.rfind('/').map_or(0, |index| index + 1)..]))
-    })
-}
-
 impl FileSink for TreeComparer {
     fn accept(&self, path: &Path, bytes: &[u8]) -> Result<()> {
         let Some(relative) = self.relative(path) else {
@@ -834,58 +608,20 @@ impl FileSink for TreeComparer {
         if is_generation_file(&relative) || !in_scope(&self.scope, &relative) {
             return Ok(());
         }
-        let compare = |source: &[u8]| {
-            match &self.comparison {
-                Comparison::Active(proof) => {
-                    if strict_source_content_equal(&relative, bytes, source) {
-                        if relative.ends_with("/Ext/Form.xml") {
-                            proof.record_form(&relative, sha256_hex(source));
-                        }
-                        return None;
-                    }
-                    proof.record_owner(&relative, bytes, source);
-                    return Some(Difference::Changed { leaves: Vec::new() });
-                }
-                Comparison::Retained(proof) => {
-                    if strict_source_content_equal(&relative, bytes, source)
-                        || proof.allows(&relative, bytes, source)
-                    {
-                        return None;
-                    }
-                    return Some(Difference::Changed {
-                        leaves: compare_content(&relative, bytes, source).unwrap_or_default(),
-                    });
-                }
-                Comparison::Default => {}
-            }
-
-            let leaves = compare_content(&relative, bytes, source)?;
-            if self.allow_reader_edition
-                && relative == "Configuration.xml"
-                && ibcmd_xml::metadata::matches_configuration_reader_edition(source, bytes)
-            {
-                return None;
-            }
-            Some(Difference::Changed { leaves })
-        };
         let difference = match self.tree()?.get(&relative) {
             None => Some(Difference::OnlyInState),
             Some(TreeFile {
                 sha256: Some(known),
-                ..
-            }) if *known == sha256_hex(bytes) => {
-                if let Comparison::Active(proof) = &self.comparison
-                    && relative.ends_with("/Ext/Form.xml")
-                {
-                    proof.record_form(&relative, known.clone());
-                }
-                None
+            }) if *known == sha256_hex(bytes) => None,
+            Some(_) => {
+                let tree_path = relative
+                    .split('/')
+                    .fold(self.tree_root.clone(), |path, part| path.join(part));
+                let tree_bytes = fs::read(&tree_path)
+                    .with_context(|| format!("failed to read {}", tree_path.display()))?;
+                compare_content(&relative, bytes, &tree_bytes)
+                    .map(|leaves| Difference::Changed { leaves })
             }
-            Some(TreeFile {
-                held_bytes: Some(original),
-                ..
-            }) => compare(original),
-            Some(_) => compare(&self.read_tree_file(&relative)?),
         };
         let mut outcome = self
             .outcome
@@ -984,14 +720,7 @@ fn compare_content(relative: &str, state: &[u8], tree: &[u8]) -> Option<Vec<Stri
         return None;
     }
     match content_kind(relative) {
-        ContentKind::Xml => {
-            compare_xml(state, tree)?;
-            let normalized = normalize_native_import_tree_xml(relative, tree);
-            if state == normalized.as_ref() {
-                return None;
-            }
-            compare_xml(state, normalized.as_ref())
-        }
+        ContentKind::Xml => compare_xml(state, tree),
         ContentKind::Text => compare_text(state, tree),
         ContentKind::Binary => Some(vec![format!(
             "содержимое отличается (в дереве {} байт, в собранной конфигурации {})",
@@ -999,91 +728,6 @@ fn compare_content(relative: &str, state: &[u8], tree: &[u8]) -> Option<Vec<Stri
             state.len()
         )]),
     }
-}
-
-/// Full source-publication proof. The indexed UI comparison below collapses
-/// scalar whitespace and some XML structure for diagnostics; it is not an
-/// equivalence contract for publishing a newly compiled artifact.
-pub(crate) fn strict_source_content_equal(relative: &str, state: &[u8], tree: &[u8]) -> bool {
-    if state == tree {
-        return true;
-    }
-    match content_kind(relative) {
-        ContentKind::Xml => {
-            if ibcmd_xml::equal_ignoring_source_formatting(state, tree) {
-                return true;
-            }
-            let normalized = normalize_native_import_tree_xml(relative, tree);
-            ibcmd_xml::equal_ignoring_source_formatting(state, normalized.as_ref())
-        }
-        ContentKind::Text => {
-            let normalize = |bytes: &[u8]| {
-                let bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
-                std::str::from_utf8(bytes)
-                    .ok()
-                    .map(|text| text.replace("\r\n", "\n"))
-            };
-            matches!((normalize(state), normalize(tree)), (Some(a), Some(b)) if a == b)
-        }
-        ContentKind::Binary => false,
-    }
-}
-
-/// Applies the exact canonicalizations that native `ibcmd config import`
-/// performs when importing legacy XML exported from a `.cf` database:
-/// 1. Dropping nil UUID `<Group>00000000-0000-0000-0000-000000000000</Group>`
-///    from `<GroupsOrder>` in `CommandInterface.xml`.
-/// 2. Dropping `<v8:item>` entries with empty `<v8:lang/>` inside
-///    `<xr:StandardTabularSection>` `<xr:Synonym>`.
-/// 3. Deduplicating duplicate `<Event name="...">` on a single form item
-///    (keeping the last handler).
-/// 4. Dropping shadowed `~List.Field~...` `<Field>` entries in `<UseAlways>`
-///    when plain `List.Field` is also present in the same `<UseAlways>`.
-/// 5. Resolving `<ReportResult xsi:type="xs:decimal">N</ReportResult>` and
-///    `<DetailsData xsi:type="xs:decimal">N</DetailsData>` to the referenced
-///    attribute name (or bare numeric id) and omitting `<BackColor>auto</BackColor>`
-///    on `<Button>`.
-fn normalize_native_import_tree_xml<'a>(
-    relative: &str,
-    tree: &'a [u8],
-) -> std::borrow::Cow<'a, [u8]> {
-    use ibcmd_xml::import_forms::{ImportDocument, normalize_with_shortcuts};
-    let mut out = ibcmd_xml::import_synonyms::without_empty_standard_tabular_synonyms(tree)
-        .map(std::borrow::Cow::Owned)
-        .unwrap_or(std::borrow::Cow::Borrowed(tree));
-    let lower = relative.replace('\\', "/").to_ascii_lowercase();
-    let kind = if lower.ends_with("commandinterface.xml") {
-        Some(ImportDocument::CommandInterface)
-    } else if lower.ends_with("/ext/form.xml") {
-        Some(ImportDocument::Form)
-    } else {
-        None
-    };
-    if let Some(kind) = kind
-        && let Some(normalized) = normalize_with_shortcuts(out.as_ref(), kind, host_form_shortcut)
-    {
-        out = std::borrow::Cow::Owned(normalized);
-    }
-    out
-}
-
-// Decode only known scalar shortcut slots. Require an exact native spelling
-// so a malformed source cannot compare equal through a permissive parser.
-fn host_form_shortcut(owner: &str, value: &str) -> Option<String> {
-    use ibcmd_1c_vocab::{ShortcutModifierStyle, parse_common_command_shortcut_value_with_style};
-    if !ibcmd_form_native::supports_portable_shortcut(owner) {
-        return None;
-    }
-    let raw = ibcmd_form_native::format_item_shortcut(owner, value)?;
-    let host = ShortcutModifierStyle::host();
-    let foreign = match host {
-        ShortcutModifierStyle::Windows => ShortcutModifierStyle::Macos,
-        ShortcutModifierStyle::Macos => ShortcutModifierStyle::Windows,
-    };
-    if parse_common_command_shortcut_value_with_style(&raw, foreign)? != value {
-        return None;
-    }
-    parse_common_command_shortcut_value_with_style(&raw, host)
 }
 
 fn compare_xml(state: &[u8], tree: &[u8]) -> Option<Vec<String>> {
@@ -1408,8 +1052,6 @@ fn compare_text(state: &[u8], tree: &[u8]) -> Option<Vec<String>> {
 // ---------------------------------------------------------------------------
 // The refusal.
 
-const SPARSE_PATCH_ADVICE: &str = "Для сборки изменённых описаний укажите в --base-dir полное дерево конфигурации и повторите загрузку тех же файлов.";
-
 /// The message of a refused import: a headline, the files (at most
 /// [`LISTED_FILES`]), what the stage can carry and what to do.
 fn refusal_text(
@@ -1453,10 +1095,6 @@ fn refusal_text(
         ));
     }
     match kind {
-        StageKind::SparsePatch => {
-            lines.push(SPARSE_PATCH_ADVICE.to_string());
-            return lines.join("\n");
-        }
         StageKind::Patch => {
             lines.push(
                 "Загрузка в базу, где конфигурация уже есть, собирает из дерева то, что в нём отличается от базы (описания объектов, новые и удалённые объекты, модули, формы, макеты, права ролей, командные интерфейсы), а остальные строки оставляет как в базе; перечисленное выше так не переносится."
@@ -1481,38 +1119,6 @@ fn refusal_text(
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn strict_source_proof_preserves_significant_xml_and_utf8_data() {
-        use super::{compare_content, strict_source_content_equal};
-        let xml_cases: &[(&[u8], &[u8])] = &[
-            (b"<r><x> keep </x></r>", b"<r><x>keep</x></r>"),
-            (
-                b"<r xmlns:a='urn:a' xmlns:b='urn:b'><a:v/></r>",
-                b"<r xmlns:a='urn:a' xmlns:b='urn:b'><b:v/></r>",
-            ),
-            (b"<r><x/><y/></r>", b"<r><y/><x/></r>"),
-            (b"<r><x></x><y/></r>", b"<r><y/></r>"),
-        ];
-        for (source, state) in xml_cases {
-            assert!(
-                compare_content("sample.xml", state, source).is_none(),
-                "the diagnostic projection does not retain this distinction"
-            );
-            assert!(!strict_source_content_equal("sample.xml", state, source));
-        }
-        assert!(compare_content("sample.bsl", &[0xff], &[0xfe]).is_none());
-        assert!(!strict_source_content_equal("sample.bsl", &[0xff], &[0xfe]));
-        assert!(strict_source_content_equal(
-            "sample.xml",
-            b"<r a='1' b='2'><x/><y> keep </y></r>",
-            b"\xef\xbb\xbf<r b='2' a='1'>\n <x></x><y> keep </y>\n</r>"
-        ));
-        assert!(strict_source_content_equal(
-            "sample.bsl",
-            b"\xef\xbb\xbfProcedure A()\r\nEndProcedure\r\n",
-            b"Procedure A()\nEndProcedure\n"
-        ));
-    }
     use super::*;
 
     fn xml(body: &str) -> Vec<u8> {
@@ -1702,7 +1308,6 @@ mod tests {
             ("Catalogs/A/Ext/ObjectModule.bsl", true),
             ("Ext/HomePageWorkArea.xml", true),
             ("Languages/Русский.xml", true),
-            ("Interfaces/OwnInterface.xml", true),
             ("ConfigDumpInfo.xml", false),
             ("README.md", false),
             ("notes/todo.txt", false),
@@ -1722,16 +1327,20 @@ mod tests {
         assert!(in_scope(&[], "Documents/Sale.xml"));
     }
 
-    fn comparer(
-        tree_files: &[(&str, &[u8])],
-        scope: &[&str],
-    ) -> (crate::test_scratch::TestScratch, TreeComparer) {
-        let root = crate::test_scratch::TestScratch::new("ibcmd-rs-stage-guard");
+    fn comparer(tree_files: &[(&str, &[u8])], scope: &[&str]) -> (TreeComparer, PathBuf) {
+        let root = std::env::temp_dir().join(format!(
+            "ibcmd-rs-stage-guard-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or_default()
+        ));
         let mut files = Vec::new();
         for (relative, bytes) in tree_files {
             let path = relative
                 .split('/')
-                .fold(root.to_path_buf(), |path, part| path.join(part));
+                .fold(root.clone(), |path, part| path.join(part));
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(&path, bytes).unwrap();
             files.push(crate::source::SourceFile {
@@ -1744,7 +1353,7 @@ mod tests {
             });
         }
         let manifest = SourceManifest {
-            root: root.to_path_buf(),
+            root: root.clone(),
             generated_at_unix: 0,
             files,
         };
@@ -1758,8 +1367,7 @@ mod tests {
             .map(|file| (file.path.clone(), Some(file.sha256.clone())))
             .collect();
         let comparer = TreeComparer::new(&root.join("virtual"), &root, listed, &scope);
-        // The comparer can hold a source handle that denies removing the directory.
-        (root, comparer)
+        (comparer, root)
     }
 
     fn produce(comparer: &TreeComparer, relative: &str, bytes: &[u8]) {
@@ -1770,149 +1378,8 @@ mod tests {
     }
 
     #[test]
-    fn stage_guard_checks_scanned_hashes_and_semantic_xml_against_the_held_original() {
-        const FILE: &str = "Catalogs/A.xml";
-        let contents = xml("<Root><Title>A</Title></Root>");
-        let (_root, mut comparer) = comparer(&[(FILE, &contents)], &[]);
-        let held = crate::mssql_source_change::HeldSourceRoot::open_compiler_operation(
-            &comparer.tree_root,
-        )
-        .unwrap();
-        let original = MetadataSourceContext::with_original_source(Arc::new(held));
-        let mut wrong_hash = TreeComparer::new(
-            &comparer.output_root,
-            &comparer.tree_root,
-            vec![(FILE.to_string(), Some(sha256_hex(b"different file")))],
-            &[],
-        );
-        let error = wrong_hash.bind_original(&original).unwrap_err();
-        assert!(error.to_string().contains(FILE));
-
-        let mut missing =
-            TreeComparer::new(&comparer.output_root, &comparer.tree_root, vec![], &[]);
-        assert!(
-            missing
-                .bind_original(&original)
-                .unwrap_err()
-                .to_string()
-                .contains(FILE)
-        );
-
-        let mut extra = TreeComparer::new(
-            &comparer.output_root,
-            &comparer.tree_root,
-            vec![
-                (FILE.to_string(), Some(sha256_hex(&contents))),
-                ("Catalogs/B.xml".to_string(), Some(sha256_hex(&contents))),
-            ],
-            &[],
-        );
-        assert!(
-            extra
-                .bind_original(&original)
-                .unwrap_err()
-                .to_string()
-                .contains("extra files")
-        );
-
-        comparer.bind_original(&original).unwrap();
-        produce(&comparer, FILE, &xml("<Root>\n  <Title>A</Title>\n</Root>"));
-        let result = comparer.finish().unwrap();
-        assert_eq!(result.identical, 1);
-        assert!(result.differences.is_empty());
-        original.require_original_unchanged().unwrap();
-    }
-
-    #[test]
-    fn stage_guard_keeps_matching_files_digest_only() {
-        #[derive(Debug)]
-        struct DigestOnlyOriginal {
-            root: PathBuf,
-            digest: [u8; 32],
-        }
-
-        impl crate::module_blob::OriginalSourceTree for DigestOnlyOriginal {
-            fn canonical_root(&self) -> &Path {
-                &self.root
-            }
-
-            fn original_digests(&self) -> Option<ibcmd_metadata_blob::OriginalSourceDigests<'_>> {
-                Some(Box::new(std::iter::once(("Catalogs/A.xml", &self.digest))))
-            }
-
-            fn read_original_path(&self, path: &Path) -> Result<Arc<Vec<u8>>> {
-                anyhow::bail!("comparison should not read the body of {}", path.display())
-            }
-
-            fn require_unchanged(&self) -> Result<()> {
-                Ok(())
-            }
-        }
-
-        let contents = xml("<Root/>");
-        let (_root, mut comparer) = comparer(&[("Catalogs/A.xml", &contents)], &[]);
-        let original = MetadataSourceContext::with_original_source(Arc::new(DigestOnlyOriginal {
-            root: fs::canonicalize(&comparer.tree_root).unwrap(),
-            digest: Sha256::digest(&contents).into(),
-        }));
-        comparer.bind_original(&original).unwrap();
-        produce(&comparer, "Catalogs/A.xml", &contents);
-        assert_eq!(comparer.finish().unwrap().identical, 1);
-    }
-
-    #[test]
-    fn stage_guard_checks_an_explicit_file_under_a_directory_the_walk_skips() {
-        const FILE: &str = "Catalogs/target/Ext/ObjectModule.bsl";
-        let contents = b"original module";
-        let (_root, comparer) = comparer(&[(FILE, contents)], &[]);
-        let held = crate::mssql_source_change::HeldSourceRoot::open_compiler_operation(
-            &comparer.tree_root,
-        )
-        .unwrap();
-        let original = MetadataSourceContext::with_original_source(Arc::new(held));
-        let mut walk = TreeComparer::new(&comparer.output_root, &comparer.tree_root, vec![], &[]);
-        walk.bind_original(&original).unwrap();
-
-        let mut explicit = TreeComparer::new(
-            &comparer.output_root,
-            &comparer.tree_root,
-            vec![(FILE.to_string(), Some(sha256_hex(b"different module")))],
-            &[FILE.to_string()],
-        );
-        assert!(
-            explicit
-                .bind_original(&original)
-                .unwrap_err()
-                .to_string()
-                .contains(FILE)
-        );
-    }
-
-    #[test]
-    fn held_selection_compares_original_bytes_not_a_reopened_source_path() {
-        let relative = "CommonModules/Owner/Ext/Module.bsl";
-        let (_scratch, old) = comparer(&[(relative, b"old\n")], &[relative]);
-        let held = BTreeMap::from([(relative.to_owned(), Arc::new(b"old\n".to_vec()))]);
-        let checked = TreeComparer::held(
-            &old.output_root,
-            &old.tree_root,
-            &held,
-            &[relative.to_owned()],
-        );
-        fs::write(old.tree_root.join(relative), b"new\n").unwrap();
-        produce(&checked, relative, b"new\n");
-        let outcome = checked.finish().unwrap();
-        assert_eq!(outcome.compared, 1);
-        assert_eq!(outcome.differences.len(), 1);
-        assert!(matches!(
-            outcome.differences[0].difference,
-            Difference::Changed { .. }
-        ));
-    }
-
-    #[test]
     fn the_comparer_sorts_out_identical_changed_missing_and_extra_files() {
-        let (_root, comparer) = comparer(
+        let (comparer, root) = comparer(
             &[
                 ("Configuration.xml", b"<a/>"),
                 ("Catalogs/A.xml", b"<a><x>1</x></a>"),
@@ -1951,11 +1418,12 @@ mod tests {
                 "only in state Catalogs/New.xml",
             ]
         );
+        fs::remove_dir_all(root).ok();
     }
 
     #[test]
     fn a_file_without_a_known_hash_is_read_and_compared() {
-        let (root, _) = comparer(
+        let (_, root) = comparer(
             &[
                 ("Catalogs/A.xml", b"<a><x>1</x></a>"),
                 ("Catalogs/B.xml", b"<b/>"),
@@ -1975,11 +1443,12 @@ mod tests {
         assert_eq!(result.identical, 1);
         assert_eq!(result.differences.len(), 1);
         assert_eq!(result.differences[0].path, "Catalogs/A.xml");
+        fs::remove_dir_all(root).ok();
     }
 
     #[test]
     fn a_walked_tree_is_hashed_beside_the_export_and_compared() {
-        let (root, _) = comparer(
+        let (_, root) = comparer(
             &[
                 ("Configuration.xml", b"<a/>"),
                 ("Catalogs/A.xml", b"<a><x>1</x></a>"),
@@ -2002,10 +1471,11 @@ mod tests {
             .collect::<Vec<_>>();
         // The readme is not a file of the configuration, the missing one is.
         assert_eq!(listed, ["Catalogs/A.xml", "Catalogs/Gone.xml"]);
+        fs::remove_dir_all(root).ok();
     }
 
     #[test]
-    fn the_folders_of_all_admitted_root_kinds_are_configuration_files_too() {
+    fn the_folders_of_the_8_5_kinds_are_configuration_files_too() {
         // PaletteColors is a top-level folder of a 2.21 tree; a base-free stage lists the walk of the
         // tree, and a folder the listing does not know left the export's files "in the database".
         let files: &[(&str, &[u8])] = &[
@@ -2015,24 +1485,23 @@ mod tests {
             ("ExternalDataSources/Source.xml", b"<s/>"),
             ("Bots/Bot.xml", b"<b/>"),
             ("IntegrationServices/Service.xml", b"<i/>"),
-            ("Interfaces/OwnInterface.xml", b"<interface/>"),
         ];
-        let (root, _) = comparer(files, &[]);
+        let (_, root) = comparer(files, &[]);
         let walked = source_listing::walk(&root);
         let comparer = TreeComparer::hashing(&root.join("virtual"), &root, walked.files, &[]);
         for (relative, bytes) in files {
             produce(&comparer, relative, bytes);
         }
         let result = comparer.finish().unwrap();
-        assert_eq!(result.compared, 7);
-        assert_eq!(result.identical, 7);
+        assert_eq!(result.compared, 6);
+        assert_eq!(result.identical, 6);
         assert!(result.differences.is_empty(), "{:?}", result.differences);
+        fs::remove_dir_all(root).ok();
     }
 
     #[test]
     fn new_root_kinds_cannot_bypass_the_guard_when_missing_or_changed() {
         for folder in [
-            "Interfaces",
             "PaletteColors",
             "Bots",
             "IntegrationServices",
@@ -2041,7 +1510,7 @@ mod tests {
             let changed = format!("{folder}/Changed.xml");
             let missing = format!("{folder}/Missing.xml");
             let extra = format!("{folder}/Extra.xml");
-            let (root, _) = comparer(&[(&changed, b"<old/>"), (&missing, b"<missing/>")], &[]);
+            let (_, root) = comparer(&[(&changed, b"<old/>"), (&missing, b"<missing/>")], &[]);
             let walked = source_listing::walk(&root);
             let comparer = TreeComparer::hashing(&root.join("virtual"), &root, walked.files, &[]);
             produce(&comparer, &changed, b"<new/>");
@@ -2070,12 +1539,13 @@ mod tests {
                     .any(|d| d.path == extra && matches!(d.difference, Difference::OnlyInState)),
                 "{folder}"
             );
+            fs::remove_dir_all(root).ok();
         }
     }
 
     #[test]
     fn a_path_prefix_limits_the_comparison() {
-        let (_root, comparer) = comparer(
+        let (comparer, root) = comparer(
             &[
                 ("Catalogs/A.xml", b"<a/>"),
                 ("Catalogs/A/Ext/ObjectModule.bsl", b"old"),
@@ -2094,6 +1564,7 @@ mod tests {
             result.differences[0].path,
             "Catalogs/A/Ext/ObjectModule.bsl"
         );
+        fs::remove_dir_all(root).ok();
     }
 
     #[test]
@@ -2159,7 +1630,7 @@ mod tests {
 
     use super::super::empty_stage::prepare_empty_stage;
 
-    fn scratch(label: &str) -> crate::test_scratch::TestScratch {
+    fn scratch(label: &str) -> PathBuf {
         let path = std::env::temp_dir().join(format!(
             "ibcmd-rs-stage-guard-{label}-{}-{}",
             std::process::id(),
@@ -2169,7 +1640,7 @@ mod tests {
                 .unwrap_or_default()
         ));
         fs::create_dir_all(&path).unwrap();
-        crate::test_scratch::TestScratch::adopt(path)
+        path
     }
 
     fn fixture() -> PathBuf {
@@ -2234,7 +1705,6 @@ mod tests {
 
     /// The tree the model exports for `rows` alone.
     fn exported_tree(rows: &BTreeMap<String, Vec<u8>>, folder: &Path) {
-        let _engine = ibcmd_cancel::engine();
         let output_root = std::env::temp_dir().join("ibcmd-rs-verified-state");
         let sink = Arc::new(WriteTo {
             output_root: output_root.clone(),
@@ -2256,7 +1726,6 @@ mod tests {
             kind,
             source_root: tree,
             tree: TreeFiles::Unlisted,
-            original: None,
             removed: &[],
             path_prefix: &[],
             source_version: Some(InfobaseConfigSourceVersion::V2_20),
@@ -2287,6 +1756,7 @@ mod tests {
         assert!(checked.checked_files >= 15, "{checked:?}");
         assert_eq!(checked.checked_files, checked.identical_files);
         assert_eq!(checked.state_rows, rows.len());
+        fs::remove_dir_all(work).ok();
     }
 
     fn a_change_the_stage_does_not_carry_is_refused_and_named() {
@@ -2326,6 +1796,7 @@ mod tests {
             message.contains("В ConfigSave ничего не записано."),
             "{message}"
         );
+        fs::remove_dir_all(work).ok();
     }
 
     fn a_change_the_stage_carries_passes() {
@@ -2371,6 +1842,7 @@ mod tests {
             &[],
         ));
         assert!(message.contains("ObjectModule.bsl"), "{message}");
+        fs::remove_dir_all(work).ok();
     }
 
     fn files_only_one_side_has_are_refused() {
@@ -2397,6 +1869,7 @@ mod tests {
             message.contains("  Languages/Русский.xml: файла нет в дереве, а в базе он остался бы"),
             "{message}"
         );
+        fs::remove_dir_all(work).ok();
     }
 
     fn a_tree_that_only_formats_differently_passes() {
@@ -2427,6 +1900,7 @@ mod tests {
             &staged(&rows),
         )
         .unwrap();
+        fs::remove_dir_all(work).ok();
     }
 
     /// The base-free stage switches process-wide writers into base-free mode
@@ -2471,212 +1945,5 @@ mod tests {
         assert!(wanted_with(Some("on"), false));
         assert!(wanted_with(Some("perhaps"), true));
         assert!(!wanted_with(Some("perhaps"), false));
-    }
-
-    #[test]
-    fn release_070_empty_synonym_languages_are_removed_in_every_position() {
-        let good = "<v8:item><v8:lang>ru</v8:lang><v8:content>Good</v8:content></v8:item>";
-        for empty_lang in ["<v8:lang/>", "<v8:lang></v8:lang>", "<v8:lang> </v8:lang>"] {
-            let empty = format!("<v8:item>{empty_lang}<v8:content>Drop</v8:content></v8:item>");
-            let wrap = |items: &str| {
-                format!(
-                    "<StandardTabularSections xmlns=\"http://v8.1c.ru/8.3/MDClasses\" xmlns:xr=\"http://v8.1c.ru/8.3/xcf/readable\" xmlns:v8=\"http://v8.1c.ru/8.1/data/core\"><xr:StandardTabularSection name=\"ExtDimensionTypes\"><xr:Synonym>{items}</xr:Synonym></xr:StandardTabularSection></StandardTabularSections>"
-                )
-            };
-            for items in [
-                format!("{good}{empty}"),
-                format!("{empty}{good}"),
-                format!("{empty}{good}{empty}"),
-            ] {
-                let state = wrap(good);
-                let tree = wrap(&items);
-                assert_eq!(
-                    compare_content(
-                        "ChartsOfAccounts/Test.xml",
-                        state.as_bytes(),
-                        tree.as_bytes()
-                    ),
-                    None,
-                    "{items}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn review_strict_import_is_structural_and_preserves_unknown_data() {
-        let path = "CommonForms/Test/Ext/Form.xml";
-        let form = |body: &str| format!("<Form>{body}</Form>");
-        let shadow = "<Field>~List.Owner~List.OwnerRu</Field>";
-        let comment = form(&format!(
-            "<Attributes><Attribute><UseAlways><!-- <Field>List.Owner</Field> -->\n{shadow}\n</UseAlways></Attribute></Attributes>"
-        ));
-        let lost = comment.replace(shadow, "");
-        assert!(compare_content(path, lost.as_bytes(), comment.as_bytes()).is_some());
-        let events = form(
-            "<Events><Event name=\"OnChange\">First\n</Event><Event name=\"OnChange\">Second</Event></Events>",
-        );
-        let expected = form("<Events><Event name=\"OnChange\">Second</Event></Events>");
-        assert_eq!(
-            compare_content(path, expected.as_bytes(), events.as_bytes()),
-            None
-        );
-        let button = form(
-            "<Button name=\"B\" id=\"2\"><BackColor>auto</BackColor><ChildItems><InputField><BackColor>auto</BackColor></InputField></ChildItems></Button>",
-        );
-        let expected = button.replacen("<BackColor>auto</BackColor>", "", 1);
-        assert_eq!(
-            compare_content(path, expected.as_bytes(), button.as_bytes()),
-            None
-        );
-        let refs = form(
-            "<ReportResult xsi:type=\"xs:decimal\">17</ReportResult><Attributes><Attribute id=\"17\" name=\"Result\"/></Attributes>",
-        );
-        let expected = refs.replace(
-            "<ReportResult xsi:type=\"xs:decimal\">17</ReportResult>",
-            "<ReportResult>Result</ReportResult>",
-        );
-        assert_eq!(
-            compare_content(path, expected.as_bytes(), refs.as_bytes()),
-            None
-        );
-        let cmi = b"<CommandInterface><GroupsOrder><Group> 00000000-0000-0000-0000-000000000000 </Group><Group>NavigationPanelOrdinary</Group></GroupsOrder></CommandInterface>";
-        let expected = b"<CommandInterface><GroupsOrder><Group>NavigationPanelOrdinary</Group></GroupsOrder></CommandInterface>";
-        assert_eq!(compare_content("CommandInterface.xml", expected, cmi), None);
-    }
-
-    #[test]
-    fn review_standard_synonyms_preserve_unknown_attributes_and_empty_shape() {
-        let source = "<StandardTabularSections xmlns=\"http://v8.1c.ru/8.3/MDClasses\" xmlns:xr=\"http://v8.1c.ru/8.3/xcf/readable\" xmlns:v8=\"http://v8.1c.ru/8.1/data/core\"><xr:StandardTabularSection><xr:Synonym><v8:item extra=\"keep\"><v8:lang/><v8:content>Drop</v8:content></v8:item></xr:Synonym></xr:StandardTabularSection></StandardTabularSections>";
-        let normalized =
-            normalize_native_import_tree_xml("ChartsOfAccounts/Test.xml", source.as_bytes());
-        assert_eq!(normalized.as_ref(), source.as_bytes());
-        let modeled = source.replace(" extra=\"keep\"", "");
-        let expected = modeled.replace(
-            "<xr:Synonym><v8:item><v8:lang/><v8:content>Drop</v8:content></v8:item></xr:Synonym>",
-            "<xr:Synonym/>",
-        );
-        assert_eq!(
-            compare_content(
-                "ChartsOfAccounts/Test.xml",
-                expected.as_bytes(),
-                modeled.as_bytes()
-            ),
-            None
-        );
-    }
-
-    #[test]
-    fn portable_form_shortcuts_compare_only_the_host_spelling() {
-        let path = "CommonForms/Probe/Ext/Form.xml";
-        let form = |key: &str| {
-            format!(
-                r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.21"><Commands><Command name="Probe" id="1"><Shortcut>{key}</Shortcut></Command></Commands></Form>"#
-            )
-        };
-        for (windows, mac) in [
-            ("Ctrl+S", "Cmd+S"),
-            ("Alt+D", "Option+D"),
-            ("Ctrl+Alt+Shift+Num +", "Cmd+Option+Shift+Num +"),
-        ] {
-            let (host, foreign) = if cfg!(target_os = "macos") {
-                (mac, windows)
-            } else {
-                (windows, mac)
-            };
-            let state = form(host);
-            let tree = form(foreign);
-            let equal =
-                |a: &str, b: &str| strict_source_content_equal(path, a.as_bytes(), b.as_bytes());
-            assert!(equal(&state, &tree), "{foreign}");
-            for (owner, accepted) in [
-                ("Page", true),
-                ("ContextMenu", false),
-                ("CalendarField", false),
-                ("Button", false),
-            ] {
-                let edit = |s: &str| {
-                    s.replace("Commands", "ChildItems")
-                        .replace("Command", owner)
-                };
-                assert_eq!(equal(&edit(&state), &edit(&tree)), accepted, "{owner}");
-            }
-            assert!(compare_content(path, state.as_bytes(), tree.as_bytes()).is_none());
-            assert!(!strict_source_content_equal(
-                "Other.xml",
-                state.as_bytes(),
-                tree.as_bytes()
-            ));
-            for bad in [
-                "Cmd+T",
-                "Option+T",
-                "Cmd+Shift+S",
-                "Ctrl+Option+S",
-                "Cmd+Cmd+S",
-                "Cmd+F13",
-                "S",
-            ] {
-                assert!(!equal(&state, &form(bad)), "{bad}");
-            }
-            for tag in [
-                "Title",
-                "Shortcut xmlns=\"urn:other\"",
-                "Shortcut extra=\"x\"",
-            ] {
-                let edit = |s: &str| {
-                    s.replace("<Shortcut>", &format!("<{tag}>")).replace(
-                        "</Shortcut>",
-                        &format!("</{}>", tag.split_whitespace().next().unwrap()),
-                    )
-                };
-                assert!(!equal(&edit(&state), &edit(&tree)));
-            }
-        }
-    }
-
-    #[test]
-    fn normalizes_native_import_canonicalizations_for_strict_verify() {
-        let cmi = br#"<CommandInterface><GroupsOrder><Group>00000000-0000-0000-0000-000000000000</Group><Group>NavigationPanelOrdinary</Group></GroupsOrder></CommandInterface>"#;
-        let normalized_cmi = String::from_utf8(
-            normalize_native_import_tree_xml("Subsystems/Test/Ext/CommandInterface.xml", cmi)
-                .into_owned(),
-        )
-        .unwrap();
-        assert!(!normalized_cmi.contains("00000000-0000-0000-0000-000000000000"));
-        assert!(normalized_cmi.contains("NavigationPanelOrdinary"));
-
-        let coa = br#"<StandardTabularSections xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" xmlns:v8="http://v8.1c.ru/8.1/data/core"><xr:StandardTabularSection name="ExtDimensionTypes"><xr:Synonym><v8:item><v8:lang/><v8:content>Title</v8:content></v8:item></xr:Synonym></xr:StandardTabularSection></StandardTabularSections>"#;
-        let normalized_coa = String::from_utf8(
-            normalize_native_import_tree_xml("ChartsOfAccounts/Test.xml", coa).into_owned(),
-        )
-        .unwrap();
-        assert!(!normalized_coa.contains("<v8:item>"));
-        assert!(!normalized_coa.contains("<v8:lang/>"));
-
-        let form = concat!(
-            "<Form>\r\n<ChildItems>\r\n",
-            "<InputField name=\"A\" id=\"1\">\r\n\t<Events>\r\n",
-            "\t\t<Event name=\"OnChange\">First</Event>\r\n",
-            "\t\t<Event name=\"OnChange\">Second</Event>\r\n",
-            "\t</Events>\r\n</InputField>\r\n",
-            "<Button name=\"B\" id=\"2\">\r\n\t<BackColor>auto</BackColor>\r\n</Button>\r\n",
-            "</ChildItems>\r\n<Attributes>\r\n<Attribute name=\"List\" id=\"1\">\r\n\t<UseAlways>\r\n",
-            "\t\t<Field>~List.DeletionMark~List.Mark</Field>\r\n",
-            "\t\t<Field>List.DeletionMark</Field>\r\n",
-            "\t\t<Field>~List.Owner~List.OwnerRu</Field>\r\n",
-            "\t</UseAlways>\r\n</Attribute>\r\n</Attributes>\r\n</Form>"
-        )
-        .as_bytes();
-        let normalized_form = String::from_utf8(
-            normalize_native_import_tree_xml("Reports/Test/Forms/Main/Ext/Form.xml", form)
-                .into_owned(),
-        )
-        .unwrap();
-        assert!(!normalized_form.contains(">First<"));
-        assert!(normalized_form.contains(">Second<"));
-        assert!(!normalized_form.contains("<BackColor>auto</BackColor>"));
-        assert!(!normalized_form.contains("~List.DeletionMark~List.Mark"));
-        assert!(normalized_form.contains("<Field>List.DeletionMark</Field>"));
-        assert!(normalized_form.contains("<Field>~List.Owner~List.OwnerRu</Field>"));
     }
 }

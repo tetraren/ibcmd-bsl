@@ -17,8 +17,7 @@ use crate::{EolStyle, parse, type_codec};
 use morph1c_core::ir::value::{PropertyValue, Token};
 use morph1c_core::ir::{
     AdditionalColumns, AutoCommandBar, ContextMenuBody, DcsAvailableValue, DcsCalculatedField,
-    DcsChoiceParameter, DcsCorValue, DcsField, DcsInputParameter, DcsItem, DcsListSettings,
-    DcsOrderExpression, DcsParamValue,
+    DcsCorValue, DcsField, DcsItem, DcsListSettings, DcsOrderExpression, DcsParamValue,
     DcsParameter, DcsPresentation, DcsRightValue, DcsSettingsGroup, DcsSettingsParameterValue,
     DcsUseRestriction, DecoratorBody, DecoratorRef, DocumentFormInfo, DynamicListAttrExt,
     DynamicListExt, FontRef, FormBody, FormCiItem, FormCommand, FormControlKind, FormDataAttribute,
@@ -71,19 +70,7 @@ pub fn read_form(dialect: FormDialect, bytes: &[u8]) -> Result<FormBody, FormErr
 }
 
 fn read_form_current(dialect: FormDialect, bytes: &[u8]) -> Result<FormBody, FormError> {
-    // The declaration separator binds structural framing independently of text.
-    let edt_lf = dialect == FormDialect::Edt
-        && bytes
-            .strip_prefix(edt_envelope().decl.as_bytes())
-            .is_some_and(|rest| rest.starts_with(b"\n"));
-    // LF-framed current EDT sources do not expand authored text LF into CRLF.
-    // Preserve explicit CR characters in their typed values; keep legacy CRLF
-    // decoding on its existing normalization policy.
-    let descriptor = if edt_lf {
-        crate::read::with_verbatim_in_text_eol(|| parse(bytes))
-    } else {
-        parse(bytes)
-    }?;
+    let descriptor = parse(bytes)?;
     let env = descriptor.bytes_env;
     let want = match dialect {
         FormDialect::Edt => edt_envelope(),
@@ -95,8 +82,7 @@ fn read_form_current(dialect: FormDialect, bytes: &[u8]) -> Result<FormBody, For
             env.bom
         )));
     }
-
-    if env.eol != EolStyle::Crlf && !edt_lf {
+    if env.eol != EolStyle::Crlf {
         return Err(FormError::Envelope(format!(
             "must be CRLF, found {:?}",
             env.eol
@@ -125,7 +111,6 @@ fn read_form_current(dialect: FormDialect, bytes: &[u8]) -> Result<FormBody, For
             Ok(body)
         }
     }?;
-    body.source_edt_lf = edt_lf;
     // Both readers have already rejected every unclaimed node/attribute.
     body.source_xml221_default_presence = super::wire_order::capture_xml221_default_presence(dialect, &root)?;
     body.source_wire_order = Some(super::wire_order::capture(dialect, &root, &body)?);
@@ -183,15 +168,7 @@ fn validate_qname_bindings(
             ));
         }
         if let Some((prefix, local)) = attribute.value.split_once(':') {
-            // `core` — ДИАЛЕКТ-ФИКСИРОВАННЫЙ префикс EDT-модели (`http://g5.1c.ru/v8/dt/mcore`;
-            // ридеры сопоставляют литералы `core:…` без QName-резолва). Current-EDT 2026.2
-            // writer ОПУСКАЕТ `xmlns:core` в форме, где core-prefix появляется только на
-            // `picture` команды (`StdPicture.MarkToDelete`; ZUP-witness
-            // ВК_РегистрацияСтороннихЛиц.ФормаДокумента) — принимаем необъявленный `core`
-            // как well-known mcore-namespace, прочие unbound-префиксы по-прежнему §1.0-отказ.
-            let bound = namespaces.get(prefix).is_some_and(|uri| !uri.is_empty())
-                || prefix == "core";
-            if local.is_empty() || !bound {
+            if local.is_empty() || !namespaces.get(prefix).is_some_and(|uri| !uri.is_empty()) {
                 return Err(FormError::Envelope("xsi:type uses an unbound QName".into()));
             }
         }

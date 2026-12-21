@@ -27,9 +27,6 @@ use ibcmd_core::{
 pub(crate) mod compiled;
 mod external;
 pub(crate) mod index;
-mod seed;
-pub use seed::build_external;
-pub(crate) use seed::build_external_in;
 
 pub use index::{archive_versions, write_tree_index};
 
@@ -52,62 +49,6 @@ pub struct TreeDiff {
     pub changed: Vec<String>,
     pub added: Vec<String>,
     pub removed: Vec<String>,
-}
-
-/// Other edits may depend on generated types omitted by a sparse register.
-/// Keep the installed descriptor for type resolution without staging its row.
-pub(crate) struct ExtensionCompileContext<'a> {
-    pub(crate) main: &'a crate::mssql_dump::extension::ResolvedIndexes,
-    pub(crate) restored: crate::extension::adopted_type_witness::DescriptorOverrides,
-}
-
-pub(crate) enum CompileContext<'a> {
-    Extension(ExtensionCompileContext<'a>),
-    External(&'a str),
-}
-
-impl<'a> ExtensionCompileContext<'a> {
-    pub(crate) fn new(main: &'a crate::mssql_dump::extension::ResolvedIndexes) -> Self {
-        Self {
-            main,
-            restored: Default::default(),
-        }
-    }
-}
-
-impl TreeDiff {
-    /// A sparse adopted register may omit the types restored from its base.
-    /// Ignore only that exact difference, for both CFE and live SQL edits.
-    pub(crate) fn omit_restored_register_types(
-        &mut self,
-        base: &Path,
-        edited: &Path,
-        context: &mut ExtensionCompileContext<'_>,
-        source_version: InfobaseConfigSourceVersion,
-    ) {
-        self.changed.retain(|path| {
-            if !path.starts_with("InformationRegisters/") {
-                return true;
-            }
-            let (Ok(mine), Ok(prior)) = (fs::read(edited.join(path)), fs::read(base.join(path)))
-            else {
-                return true;
-            };
-            if !crate::extension::adopted_type_witness::matches_sparse_register(
-                path,
-                &mine,
-                &prior,
-                Some(context.main),
-                source_version,
-            ) {
-                return true;
-            }
-            context
-                .restored
-                .insert(edited.join(path), std::sync::Arc::new(prior));
-            false
-        });
-    }
 }
 
 /// 1C never names a file or directory with a leading dot; such entries are
@@ -280,22 +221,13 @@ const UTF8_BOM: &[u8] = &[0xef, 0xbb, 0xbf];
 pub(crate) fn module_text(edited: &Path, rel: &str) -> std::result::Result<Vec<u8>, String> {
     let bytes =
         fs::read(edited.join(rel)).map_err(|error| format!("failed to read {rel}: {error}"))?;
-    module_text_from_bytes(&bytes, rel)
-}
-
-/// Apply the same storage-text policy to bytes already held by a source guard.
-/// The source path is only an error label; this function never reopens it.
-pub(crate) fn module_text_from_bytes(
-    bytes: &[u8],
-    rel: &str,
-) -> std::result::Result<Vec<u8>, String> {
-    let body = bytes.strip_prefix(UTF8_BOM).unwrap_or(bytes);
+    let body = bytes.strip_prefix(UTF8_BOM).unwrap_or(&bytes);
     if std::str::from_utf8(body).is_err() {
         return Err(format!(
             "{rel}: module text must be UTF-8 (save the file as UTF-8)"
         ));
     }
-    Ok(crlf(bytes))
+    Ok(crlf(&bytes))
 }
 
 /// How many refused paths a message names before it only counts the rest.
@@ -429,50 +361,21 @@ impl OverlayCodec for LoadCodec<'_> {
 
 /// Exports `base` the way `cf export` does (the external-object adapter
 /// first), returning the report.
-pub(crate) fn export_base(
+fn export_base(
     base: &Path,
     output_dir: &Path,
     source_version: InfobaseConfigSourceVersion,
-) -> Result<StorageImageSourceExportReport> {
-    export_base_with_reference_index(base, output_dir, source_version, None)
-}
-
-fn export_base_with_reference_index(
-    base: &Path,
-    output_dir: &Path,
-    source_version: InfobaseConfigSourceVersion,
-    main: Option<&crate::mssql_dump::extension::ResolvedIndexes>,
 ) -> Result<StorageImageSourceExportReport> {
     let limits = ResourceLimits::for_input_bytes(fs::metadata(base)?.len());
     let profile = StorageProfileId::parse("storage:cf-cli").expect("static profile id is valid");
     let archive = decode_packed_archive(fs::File::open(base)?, limits, profile)
         .map_err(|error| anyhow::anyhow!("failed to read base `{}`: {error}", base.display()))?;
-    if main.is_some() {
-        return crate::extension::export_packed_cf_archive_with_reference_index(
-            archive,
-            output_dir,
-            true,
-            source_version,
-            main,
-        );
-    }
     if let Some(report) =
         export_if_external(&archive, output_dir, true, source_version).context("external base")?
     {
         return Ok(report);
     }
     crate::extension::export_packed_cf_archive_to_source(archive, output_dir, true, source_version)
-}
-
-/// Compare the exported representation against the edited source, without
-/// changing source bytes or relaxing comparison of the produced file.
-fn edited_source_matches_export(path: &str, edited: &[u8], exported: &[u8]) -> bool {
-    edited == exported
-        || path.ends_with(".bsl") && crate::mssql_dump::native_module_file_bytes(edited) == exported
-        || path.ends_with(".xml")
-            && ibcmd_xml::equal_ignoring_structural_line_endings(edited, exported)
-        || path.ends_with("/Ext/Form.xml")
-            && ibcmd_xml::source_defaults::managed_form_load_equal(edited, exported)
 }
 
 /// The loaded file exported back: the files of every object the load
@@ -484,22 +387,20 @@ fn verify_loaded(
     diff: &TreeDiff,
     report: &LoadReport,
     external: bool,
-    main: Option<&crate::mssql_dump::extension::ResolvedIndexes>,
-    scratch_scope: ScratchScope<'_>,
 ) -> std::result::Result<BTreeMap<String, String>, LoadError> {
-    let scratch = scratch_scope.allocate("ibcmd-load-verify", false)?;
-    let exported = export_base_with_reference_index(output, &scratch.0, source_version, main)
+    let scratch = Scratch(std::env::temp_dir().join(format!(
+        "ibcmd-load-verify-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default()
+    )));
+    let exported = export_base(output, &scratch.0, source_version)
         .context("failed to export the loaded file")?;
-    if main.is_some() && (exported.storage.failed != 0 || exported.storage.opaque != 0) {
-        return Err(anyhow::anyhow!(
-            "contextual extension verification could not export the complete CFE"
-        )
-        .into());
-    }
     let in_scope = |path: &str| {
         path != CONFIG_DUMP_INFO
             && (external
-                || main.is_some()
                 || diff
                     .changed
                     .iter()
@@ -514,34 +415,12 @@ fn verify_loaded(
                 }))
     };
     let (tree, back) = (relative_files(edited)?, relative_files(&scratch.0)?);
-    let source_context = main
-        .map(|_| crate::metadata_model::DescriptorContext::new(edited, source_version.as_str()))
-        .transpose()?;
     let mut differ = Vec::new();
     for path in tree.union(&back).filter(|path| in_scope(path)) {
         let same = match (tree.contains(path), back.contains(path)) {
             (true, true) => {
-                let (mine, theirs) = (
-                    fs::read(edited.join(path)).context("tree file")?,
-                    fs::read(scratch.0.join(path)).context("exported file")?,
-                );
-                edited_source_matches_export(path, &mine, &theirs)
-                    || crate::extension::adopted_type_witness::matches_sparse_register(
-                        path,
-                        &mine,
-                        &theirs,
-                        main,
-                        source_version,
-                    )
-                    || (path.ends_with(".xml")
-                        && source_context.as_ref().is_some_and(|context| {
-                            crate::extension::build::source_equivalence::native_normalization(
-                                &mine,
-                                &theirs,
-                                main,
-                                |name| context.index.generated_types.contains_key(name),
-                            )
-                        }))
+                fs::read(edited.join(path)).context("tree file")?
+                    == fs::read(scratch.0.join(path)).context("exported file")?
             }
             _ => false,
         };
@@ -561,56 +440,9 @@ fn verify_loaded(
     .into())
 }
 
-/// Keep the historical standalone load API's default temporary directory,
-/// but admit an explicit private payload for a guarded external import. All
-/// descendants of a private payload remain with its owner until the outer
-/// custody check and fallible cleanup, instead of silently deleting each
-/// intermediate tree here.
-#[derive(Clone, Copy)]
-enum ScratchScope<'a> {
-    Default,
-    Private(&'a Path),
-}
-
-impl ScratchScope<'_> {
-    fn create(self, path: std::path::PathBuf) -> Result<Scratch> {
-        if let Self::Private(parent) = self {
-            anyhow::ensure!(
-                path.parent() == Some(parent),
-                "load scratch left its private parent"
-            );
-            crate::infobase::export_commands::validate_unlinked_path(parent)?;
-        }
-        fs::create_dir(&path)
-            .with_context(|| format!("failed to create load scratch {}", path.display()))?;
-        Ok(Scratch(path, matches!(self, Self::Default)))
-    }
-
-    fn allocate(self, prefix: &str, create_legacy: bool) -> Result<Scratch> {
-        let parent = match self {
-            Self::Default => std::env::temp_dir(),
-            Self::Private(parent) => parent.to_path_buf(),
-        };
-        let path = parent.join(format!("{prefix}-{}", uuid::Uuid::new_v4()));
-        if create_legacy || matches!(self, Self::Private(_)) {
-            self.create(path)
-        } else {
-            // Legacy exports create their destination themselves.
-            Ok(Scratch(path, true))
-        }
-    }
-
-    fn nested<'next>(self, parent: &'next Path) -> ScratchScope<'next> {
-        match self {
-            Self::Default => ScratchScope::Default,
-            Self::Private(_) => ScratchScope::Private(parent),
-        }
-    }
-}
-
-/// A legacy default scratch is removed on drop; a guarded private scratch
-/// is cleaned as a unit by the owning caller, including on failure.
-struct Scratch(std::path::PathBuf, bool);
+/// The base's scratch export, removed when dropped -- on a panic too (it
+/// used to stay in %TEMP% whenever the load did not return).
+struct Scratch(std::path::PathBuf);
 
 impl std::ops::Deref for Scratch {
     type Target = Path;
@@ -622,9 +454,7 @@ impl std::ops::Deref for Scratch {
 
 impl Drop for Scratch {
     fn drop(&mut self) {
-        if self.1 {
-            let _ = fs::remove_dir_all(&self.0);
-        }
+        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
@@ -685,48 +515,6 @@ pub fn load_onto_base(
     output: &Path,
     source_version: InfobaseConfigSourceVersion,
 ) -> std::result::Result<LoadReport, LoadError> {
-    load_onto_base_with_main_source(edited, base, output, source_version, None)
-}
-
-/// Context-aware extension load. The base reference index is read once and
-/// reused for both exports and descriptor compilation, so the comparison
-/// cannot silently switch its names between the input and output files.
-pub(crate) fn load_onto_base_with_main_source(
-    edited: &Path,
-    base: &Path,
-    output: &Path,
-    source_version: InfobaseConfigSourceVersion,
-    main_source: Option<&Path>,
-) -> std::result::Result<LoadReport, LoadError> {
-    load_onto_base_with_context(
-        edited,
-        base,
-        output,
-        source_version,
-        main_source,
-        ScratchScope::Default,
-    )
-}
-
-fn load_onto_base_with_context(
-    edited: &Path,
-    base: &Path,
-    output: &Path,
-    source_version: InfobaseConfigSourceVersion,
-    main_source: Option<&Path>,
-    scratch_scope: ScratchScope<'_>,
-) -> std::result::Result<LoadReport, LoadError> {
-    let main = if let Some(source) = main_source {
-        crate::extension::base_context::require_separate_destination(source, output)?;
-        Some(crate::extension::base_context::read(
-            source,
-            source_version,
-        )?)
-    } else {
-        None
-    };
-    let main = main.as_ref();
-    let mut compile_context = main.map(ExtensionCompileContext::new);
     if index::update_interrupted(edited) {
         return Err(LoadError::Failed(anyhow::anyhow!(
             "an update of `{}` was interrupted: the tree mixes two files; export it again with \
@@ -751,12 +539,7 @@ fn load_onto_base_with_context(
     // A tree exported with `--index` from this very file needs no re-export:
     // its index holds the export's digests and storage keys.
     let base_sha256 = index::file_sha256(base)?;
-    // An index describes one standalone export; it cannot vouch for naming
-    // with a different main configuration. Contextual loads re-export.
-    let tree_index = main
-        .is_none()
-        .then(|| index::read_tree_index(edited))
-        .flatten()
+    let tree_index = index::read_tree_index(edited)
         .filter(|found| found.base == base_sha256 && found.dialect == source_version.as_str());
     let (diff, keys, base_versions, base_export) = if let Some(found) = &tree_index {
         (
@@ -766,13 +549,7 @@ fn load_onto_base_with_context(
             "index",
         )
     } else {
-        let (diff, keys, base_versions) = export_and_diff(
-            base,
-            edited,
-            source_version,
-            compile_context.as_mut(),
-            scratch_scope,
-        )?;
+        let (diff, keys, base_versions) = export_and_diff(base, edited, source_version)?;
         (diff, keys, base_versions, "full")
     };
     let plan = classify(&diff, &keys);
@@ -795,80 +572,27 @@ fn load_onto_base_with_context(
             &base_versions,
             &mut report,
         )?;
-        if main.is_some()
-            && let Err(error) = verify_loaded(
-                edited,
-                output,
-                source_version,
-                &diff,
-                &report,
-                false,
-                main,
-                scratch_scope,
-            )
-        {
-            let _ = fs::remove_file(output);
-            return Err(error);
-        }
     } else {
-        // Validate the compiled candidate on the destination filesystem before
-        // exposing it. Keep the original filename suffix for the exporter.
-        // IBCMD_RS_LOAD_NO_VERIFY=1 still allows offline compiler diagnostics.
-        let verify = main.is_some() || std::env::var_os("IBCMD_RS_LOAD_NO_VERIFY").is_none();
-        let staging = if verify {
-            let directory = output.with_file_name(format!(".ibcmd-load-{}", uuid::Uuid::new_v4()));
-            let staging = scratch_scope.create(directory).with_context(|| {
-                format!(
-                    "failed to create staging directory for `{}`",
-                    output.display()
-                )
-            })?;
-            Some(staging)
-        } else {
-            None
-        };
-        let candidate = match &staging {
-            Some(directory) => {
-                directory.join(output.file_name().context("missing output filename")?)
-            }
-            None => output.to_path_buf(),
-        };
-
-        let external = external::load_external(
-            edited,
-            base,
-            &candidate,
-            source_version,
-            &diff,
-            &mut report,
-            scratch_scope,
-        )?
-        .is_some();
+        let external =
+            external::load_external(edited, base, output, source_version, &diff, &mut report)?
+                .is_some();
         if !external {
-            compiled::load_compiled(
-                edited,
-                base,
-                &candidate,
-                &diff,
-                &keys,
-                &mut report,
-                compile_context,
-            )?;
+            compiled::load_compiled(edited, base, output, &diff, &keys, &mut report)?;
         }
+        // A compile the file does not export back from is refused, the file
+        // removed: the compiler does not write every property of every body
+        // yet, and a load must never lose an edit or a neighbour quietly.
+        // IBCMD_RS_LOAD_NO_VERIFY=1 keeps an unverified file, for diagnosing
+        // what the compiler misses; never for real use.
+        let verify = std::env::var_os("IBCMD_RS_LOAD_NO_VERIFY").is_none();
         if verify {
-            compiled_keys = Some(verify_loaded(
-                edited,
-                &candidate,
-                source_version,
-                &diff,
-                &report,
-                external,
-                main,
-                scratch_scope,
-            )?);
-            fs::hard_link(&candidate, output).with_context(|| {
-                format!("failed to publish verified file `{}`", output.display())
-            })?;
+            match verify_loaded(edited, output, source_version, &diff, &report, external) {
+                Ok(keys) => compiled_keys = Some(keys),
+                Err(error) => {
+                    let _ = fs::remove_file(output);
+                    return Err(error);
+                }
+            }
         }
     }
     // The index follows the file just written: the next edit of this tree
@@ -898,23 +622,19 @@ fn export_and_diff(
     base: &Path,
     edited: &Path,
     source_version: InfobaseConfigSourceVersion,
-    context: Option<&mut ExtensionCompileContext<'_>>,
-    scratch_scope: ScratchScope<'_>,
 ) -> std::result::Result<(TreeDiff, BTreeMap<String, String>, BTreeMap<String, String>), LoadError>
 {
-    let main = context.as_ref().map(|ctx| ctx.main);
-    let scratch = scratch_scope.allocate("ibcmd-load", false)?;
+    let scratch = Scratch(std::env::temp_dir().join(format!(
+        "ibcmd-load-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default()
+    )));
     let result = (|| {
-        let report = export_base_with_reference_index(base, &scratch, source_version, main)?;
-        if main.is_some() && (report.storage.failed != 0 || report.storage.opaque != 0) {
-            anyhow::bail!(
-                "the supplied CFE cannot be exported completely with its main-configuration reference context"
-            );
-        }
-        let mut diff = diff_trees(&scratch, edited)?;
-        if let Some(context) = context {
-            diff.omit_restored_register_types(&scratch, edited, context, source_version);
-        }
+        let report = export_base(base, &scratch, source_version)?;
+        let diff = diff_trees(&scratch, edited)?;
         let mut base_versions = config_versions(&scratch.join(CONFIG_DUMP_INFO));
         // Native CFE file export has no ConfigDumpInfo. The archive still
         // records the same entry versions in its configinfo manifest.
@@ -1039,32 +759,11 @@ fn load_plan(
     )
     .map_err(|error| anyhow::anyhow!("failed to compile load patch: {error}"))?;
 
-    let mut file = fs::File::open(base).context("base")?;
-    let limits = ResourceLimits::for_input_bytes(file.metadata().context("base")?.len());
-    let profile = StorageProfileId::parse(OVERLAY_PROFILE).expect("static profile id is valid");
-    if codec.forms.is_empty() {
-        if ibcmd_cf::writer::try_publish_streamed_overlay(
-            &file,
-            output,
-            profile.clone(),
-            &patch,
-            &mut codec,
-            limits,
-        )
-        .map_err(|error| {
-            let preflight = error
-                .downcast_ref::<ibcmd_cf::overlay::OverlayError>()
-                .and_then(ibcmd_cf::overlay::OverlayError::preflight);
-            publication_error(output, &error, preflight)
-        })? {
-            return Ok(());
-        }
-        std::io::Seek::rewind(&mut file).context("rewind base")?;
-    }
+    let limits = ResourceLimits::for_input_bytes(fs::metadata(base).context("base")?.len());
     let archive = decode_archive_uniform(
-        file,
+        fs::File::open(base).context("base")?,
         limits,
-        profile,
+        StorageProfileId::parse(OVERLAY_PROFILE).expect("static profile id is valid"),
         StorageProvenance::new("cf load base").expect("static provenance is valid"),
         PayloadEncoding::RawDeflate,
     )
@@ -1105,27 +804,21 @@ fn publish(
     output: &Path,
     limits: ResourceLimits,
 ) -> Result<()> {
-    publish_overlay_new(archive, patch, codec, output, limits)
-        .map_err(|error| publication_error(output, &error, error.preflight()))?;
+    publish_overlay_new(archive, patch, codec, output, limits).map_err(|error| {
+        let blockers = error
+            .preflight()
+            .map(|preflight| {
+                preflight
+                    .blockers()
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            })
+            .unwrap_or_default();
+        anyhow::anyhow!("failed to write `{}`: {error} {blockers}", output.display())
+    })?;
     Ok(())
-}
-
-fn publication_error(
-    output: &Path,
-    error: &dyn std::fmt::Display,
-    preflight: Option<&ibcmd_cf::overlay::OverlayPreflightError>,
-) -> anyhow::Error {
-    let blockers = preflight
-        .map(|report| {
-            report
-                .blockers()
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join("; ")
-        })
-        .unwrap_or_default();
-    anyhow::anyhow!("failed to write `{}`: {error} {blockers}", output.display())
 }
 
 /// A sibling of `output` no run has used.
@@ -1204,164 +897,24 @@ fn refresh_configinfo(
     publish(&archive, &patch, &mut codec, output, limits)
 }
 
-/// `text` (configinfo) with the digest after each `"<entry>"` mapping pair
-/// replaced, accepting valid whitespace before or after the comma and
-/// preserving all unchanged formatting; an entry not listed exactly once is
-/// refused.
-pub(crate) fn with_configinfo_digests(
-    text: &str,
-    digests: &BTreeMap<String, String>,
-) -> Result<String> {
-    let mut spans = BTreeMap::<String, Vec<(usize, usize)>>::new();
-    let bytes = text.as_bytes();
-    let mut pos = 0usize;
-    let mut depth = 0usize;
-    let mut top_record = 0usize;
-    let mut in_string = false;
-    let mut record3_start = None;
-    let mut record3_end = None;
-
-    while pos < bytes.len() {
-        let b = bytes[pos];
-        if in_string {
-            if b == b'"' {
-                if bytes.get(pos + 1) == Some(&b'"') {
-                    pos += 2;
-                    continue;
-                }
-                in_string = false;
-            }
-            pos += 1;
-            continue;
-        }
-        match b {
-            b'"' => in_string = true,
-            b'{' => {
-                if depth == 0 {
-                    top_record += 1;
-                    if top_record == 3 {
-                        record3_start = Some(pos + 1);
-                    }
-                }
-                depth += 1;
-            }
-            b'}' => {
-                if depth == 0 {
-                    anyhow::bail!("configinfo holds an unbalanced list");
-                }
-                depth -= 1;
-                if depth == 0 && top_record == 3 {
-                    record3_end = Some(pos);
-                }
-            }
-            _ => {}
-        }
-        pos += 1;
-    }
-
-    let (start, end) = record3_start
-        .zip(record3_end)
-        .context("configinfo does not contain an entry list record")?;
-    // Split fields inside the third record: `{count, "name1", digest1, ...}`.
-    let mut fields: Vec<(usize, usize)> = Vec::new();
-    let mut field_start = start;
-    let mut i = start;
-    let mut sub_depth = 0usize;
-    let mut sub_string = false;
-    while i < end {
-        let b = bytes[i];
-        if sub_string {
-            if b == b'"' {
-                if bytes.get(i + 1) == Some(&b'"') {
-                    i += 2;
-                    continue;
-                }
-                sub_string = false;
-            }
-            i += 1;
-            continue;
-        }
-        match b {
-            b'"' => sub_string = true,
-            b'{' => sub_depth += 1,
-            b'}' => sub_depth = sub_depth.saturating_sub(1),
-            b',' if sub_depth == 0 => {
-                fields.push((field_start, i));
-                field_start = i + 1;
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    fields.push((field_start, end));
-
-    if fields.is_empty() || (fields.len() - 1) % 2 != 0 {
-        anyhow::bail!("configinfo entry list has malformed key/digest pairs");
-    }
-    for pair in fields[1..].chunks_exact(2) {
-        let (name_s, name_e) = pair[0];
-        let name_field = text[name_s..name_e].trim();
-        let Some(unquoted) = name_field
-            .strip_prefix('"')
-            .and_then(|rest| rest.strip_suffix('"'))
-        else {
-            continue;
-        };
-        let key = unquoted.replace("\"\"", "\"");
-        if !digests.contains_key(&key) {
-            continue;
-        }
-        let (val_s, val_e) = pair[1];
-        let val_slice = &text[val_s..val_e];
-        let leading_ws = val_slice.len() - val_slice.trim_start().len();
-        let trimmed = val_slice[leading_ws..].trim_end();
-        let token_start = val_s + leading_ws;
-        let token_end = token_start + trimmed.len();
-        spans.entry(key).or_default().push((token_start, token_end));
-    }
-
-    let mut replacements: Vec<(usize, usize, &str)> = Vec::with_capacity(digests.len());
+/// `text` (configinfo) with the digest after each `"<entry>",` replaced;
+/// an entry it does not list exactly once is refused.
+fn with_configinfo_digests(text: &str, digests: &BTreeMap<String, String>) -> Result<String> {
+    let mut text = text.to_owned();
     for (entry, digest) in digests {
-        let Some(found) = spans.get(entry) else {
-            anyhow::bail!("configinfo does not list `{entry}` exactly once");
-        };
-        if found.len() != 1 {
+        let marker = format!("\"{entry}\",");
+        if text.matches(&marker).count() != 1 {
             anyhow::bail!("configinfo does not list `{entry}` exactly once");
         }
-        let (s, e) = found[0];
-        replacements.push((s, e, digest.as_str()));
+        let start = text.find(&marker).expect("counted above") + marker.len();
+        let token = &text[start..];
+        let skip = token.len() - token.trim_start().len();
+        let len = token[skip..]
+            .find(|c: char| c == ',' || c == '}' || c.is_whitespace())
+            .context("configinfo digest is not terminated")?;
+        text.replace_range(start + skip..start + skip + len, digest);
     }
-    // Apply from right to left so earlier byte offsets stay valid.
-    replacements.sort_by(|a, b| b.0.cmp(&a.0));
-    let mut updated = text.to_owned();
-    for (s, e, digest) in replacements {
-        updated.replace_range(s..e, digest);
-    }
-    Ok(updated)
-}
-
-/// Refreshes the base64 SHA-1 digests of `changed_entries` in a CFE `configinfo`
-/// entry, validating the resulting manifest and re-encoding it with the same
-/// compression as `base`.
-pub(crate) fn update_configinfo_entry(
-    base: &StorageEntry,
-    changed_entries: &[(String, Vec<u8>)],
-) -> Result<Vec<u8>> {
-    use sha1::{Digest, Sha1};
-
-    let text = std::str::from_utf8(base.unpacked_payload()).context("configinfo is not UTF-8")?;
-    let mut digests = BTreeMap::new();
-    for (key, packed) in changed_entries {
-        digests.insert(key.clone(), encode_base64(&Sha1::digest(packed)));
-    }
-    let updated = with_configinfo_digests(text, &digests)?;
-    crate::mssql_extension_stage::validate_container_configinfo_manifest(updated.as_bytes())
-        .context("updated configinfo manifest is invalid")?;
-    match base.compression().as_str() {
-        "stored" => Ok(updated.into_bytes()),
-        "raw-deflate" => crate::module_blob::deflate_raw(updated.as_bytes()),
-        other => anyhow::bail!("unsupported configinfo compression `{other}`"),
-    }
+    Ok(text)
 }
 
 /// Output path → storage key, from an export report.
@@ -1377,93 +930,6 @@ pub fn keys_by_output(report: &StorageImageSourceExportReport) -> BTreeMap<Strin
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn form_readback_accepts_only_measured_221_defaults() {
-        let form = r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:xs="http://www.w3.org/2001/XMLSchema" version="2.21">
-            <AutoCommandBar name="Bar" id="-1"><ChildItems><Button name="Dismiss" id="9"><CommandName>Form.StandardCommand.Close</CommandName></Button></ChildItems></AutoCommandBar>
-            <ChildItems>
-                <LabelDecoration name="Note" id="1"><Title>text</Title></LabelDecoration>
-                <Table name="Rows" id="2"><ContextMenu name="Menu" id="3"/><AutoCommandBar name="Commands" id="4"/>
-                    <ChildItems><InputField name="Cell" id="5"><Title>value</Title><ReadOnly>true</ReadOnly></InputField></ChildItems>
-                </Table>
-            </ChildItems>
-            <Parameters><Parameter name="Text"><Type><v8:Type>xs:string</v8:Type></Type></Parameter></Parameters>
-        </Form>"#;
-        let native = form
-            .replace("<Title>text", r#"<Title formatted="false">text"#)
-            .replace("</Type>", "<v8:StringQualifiers><v8:Length>0</v8:Length><v8:AllowedLength>Variable</v8:AllowedLength></v8:StringQualifiers></Type>")
-            .replace("<Title>value</Title><ReadOnly>true</ReadOnly>", "<ReadOnly>true</ReadOnly><Title>value</Title>")
-            .replace(r#"id="4"/>"#, r#"id="4"/><ExtendedTooltip name="RowsExtendedTooltip" id="10"/>"#);
-        let same = |a: &str, b: &str| {
-            super::edited_source_matches_export(
-                "CommonForms/Example/Ext/Form.xml",
-                a.as_bytes(),
-                b.as_bytes(),
-            )
-        };
-        assert!(same(form, &native));
-        assert!(!same(&native, form));
-        for changed in [
-            native.replace("formatted=\"false\"", "formatted=\"true\""),
-            native.replace(">0<", ">42<"),
-            native.replace("Variable", "Fixed"),
-            native.replace(">true<", ">false<"),
-            native.replace("StandardCommand.Close", "StandardCommand.Cancel"),
-            native.replace("<CommandName>Form.StandardCommand.Close</CommandName>", ""),
-            native.replace("RowsExtendedTooltip", "Wrong"),
-            native.replace("id=\"10\"", "id=\"11\""),
-        ] {
-            assert!(!same(form, &changed), "{changed}");
-        }
-        assert!(!same(
-            &form.replace("2.21", "2.20"),
-            &native.replace("2.21", "2.20")
-        ));
-        assert!(!super::edited_source_matches_export(
-            "Other.xml",
-            form.as_bytes(),
-            native.as_bytes()
-        ));
-    }
-
-    #[test]
-    fn filesystem_module_verification_projects_only_expected_source_bytes() {
-        let raw = b"Procedure Smoke() Export\nEndProcedure\n";
-        let native = b"\xef\xbb\xbfProcedure Smoke() Export\r\nEndProcedure\r\n";
-        assert!(super::edited_source_matches_export(
-            "Ext/Module.bsl",
-            raw,
-            raw
-        ));
-        assert!(super::edited_source_matches_export(
-            "Ext/Module.bsl",
-            raw,
-            native
-        ));
-        assert!(!super::edited_source_matches_export(
-            "Ext/Module.bin",
-            raw,
-            native
-        ));
-        assert!(!super::edited_source_matches_export(
-            "Ext/Module.txt",
-            raw,
-            native
-        ));
-        // The projection branch compares exact native bytes, rather than
-        // accepting a body obtained by normalizing both sides.
-        assert!(!super::edited_source_matches_export(
-            "Ext/Module.bsl",
-            raw,
-            b"\xef\xbb\xbfProcedure Smoke() Export\nEndProcedure\n",
-        ));
-        assert!(!super::edited_source_matches_export(
-            "Ext/Module.bsl",
-            raw,
-            b"\xef\xbb\xbfProcedure Changed() Export\r\nEndProcedure\r\n",
-        ));
-    }
-
     use super::*;
     use std::fs;
 
@@ -1525,7 +991,6 @@ mod tests {
             [(key.to_owned(), base.clone())].into_iter().collect(),
             &diff(&[path], &[], &[]),
             &keys(&[(path, key)]),
-            None,
         )
         .unwrap();
         assert_module_context_preserved(
@@ -1533,6 +998,7 @@ mod tests {
             &compiled.rows[key],
             &module_text(&root, path).unwrap(),
         );
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1573,14 +1039,15 @@ mod tests {
             .resolve_needs_base(&target, entry.logical_key(), &entry)
             .unwrap();
         assert_module_context_preserved(&base, &packed, &module_text(&root, path).unwrap());
+        fs::remove_dir_all(root).unwrap();
     }
 
-    fn tmp(tag: &str) -> crate::test_scratch::TestScratch {
+    fn tmp(tag: &str) -> std::path::PathBuf {
         let dir =
             std::env::temp_dir().join(format!("ibcmd-load-unit-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        crate::test_scratch::TestScratch::adopt(dir)
+        dir
     }
 
     fn write(root: &std::path::Path, rel: &str, text: &str) {
@@ -1703,11 +1170,10 @@ mod tests {
     #[test]
     fn the_scratch_export_is_removed_even_when_the_load_panics() {
         let dir = std::env::temp_dir().join(format!("ibcmd-scratch-test-{}", std::process::id()));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&dir);
         fs::create_dir_all(dir.join("a")).unwrap();
         let guarded = dir.clone();
         let outcome = std::panic::catch_unwind(move || {
-            let _scratch = Scratch(guarded, true);
+            let _scratch = Scratch(guarded);
             panic!("mid-load");
         });
         assert!(outcome.is_err());
@@ -1731,29 +1197,6 @@ mod tests {
     }
 
     #[test]
-    fn held_module_text_uses_existing_storage_policy() {
-        for (input, expected) in [
-            (b"// line\n".as_slice(), b"// line\r\n".as_slice()),
-            (
-                b"\xef\xbb\xbf// line\n".as_slice(),
-                b"\xef\xbb\xbf// line\r\n".as_slice(),
-            ),
-            (b"// line\r\n".as_slice(), b"// line\r\n".as_slice()),
-            ("А\n".as_bytes(), "А\r\n".as_bytes()),
-            (b"tail\r".as_slice(), b"tail\r".as_slice()),
-        ] {
-            assert_eq!(
-                super::module_text_from_bytes(input, "Ext/Module.bsl").unwrap(),
-                expected
-            );
-        }
-        assert_eq!(
-            super::module_text_from_bytes(&[0xff], "Ext/Module.bsl").unwrap_err(),
-            "Ext/Module.bsl: module text must be UTF-8 (save the file as UTF-8)"
-        );
-    }
-
-    #[test]
     fn module_text_is_utf8_with_crlf_line_ends() {
         let root = tmp("utf8");
         write(&root, "М/Ext/Module.bsl", "\u{feff}А = 1;\nБ = 2;\n");
@@ -1769,6 +1212,7 @@ mod tests {
         let error = module_text(&root, "М/Ext/Module.bsl").unwrap_err();
         assert!(error.contains("М/Ext/Module.bsl"), "{error}");
         assert!(error.contains("UTF-8"), "{error}");
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1780,6 +1224,8 @@ mod tests {
         write(&b, ".vscode/settings.json", "{}");
         write(&a, ".complete", "");
         assert_eq!(diff_trees(&a, &b).unwrap(), TreeDiff::default());
+        let _ = fs::remove_dir_all(&a);
+        let _ = fs::remove_dir_all(&b);
     }
 
     #[test]

@@ -7,7 +7,7 @@ use crate::form::tables::{
     DES_LABEL_DECORATION_ORDER, DES_PICTURE_DECORATION_ORDER, DES_SPREADSHEET_ORDER,
     FLOWCHART_FIELD_EXT, FORMATTED_FIELD_EXT, GANTT_CHART_FIELD_EXT, HTML_FIELD_EXT,
     IMAGE_FIELD_EXT, INPUT_FIELD_EXT, LABEL_DECORATION_EXT, LABEL_FIELD_EXT, PAGE_EXT, PAGES_EXT,
-    PDF_DOCUMENT_FIELD_EXT, PERIOD_FIELD_EXT, PICTURE_DECORATION_EXT, PLANNER_FIELD_EXT, POPUP_EXT,
+    PDF_DOCUMENT_FIELD_EXT, PERIOD_FIELD_EXT, PICTURE_DECORATION_EXT, POPUP_EXT,
     PROGRESS_FIELD_EXT, RADIO_BUTTON_FIELD_EXT, SPREADSHEET_FIELD_EXT, TEXT_FIELD_EXT,
     TRACK_BAR_FIELD_EXT, USUAL_GROUP_EXT,
 };
@@ -203,13 +203,6 @@ pub(crate) static FIELD_KINDS: &[FieldKind] = &[
         ext: PDF_DOCUMENT_FIELD_EXT,
         des_order: DES_FIELD_ORDER,
     },
-    FieldKind {
-        kind: "PlannerField",
-        des_tag: "PlannerField",
-        ext_xsi: "form:PlannerFieldExtInfo",
-        ext: PLANNER_FIELD_EXT,
-        des_order: DES_FIELD_ORDER,
-    },
 ];
 
 /// Виды FormField, чей extInfo несёт АВТО-ТАБЛИЦУ ([`morph1c_core::ir::FormItem::auto_table`]):
@@ -246,7 +239,6 @@ pub(crate) fn field_kind_carries_font(kind: &str) -> bool {
         kind,
         "LabelField"
             | "InputField"
-            | "CheckBoxField"
             | "RadioButtonField"
             | "TextDocumentField"
             | "FormattedDocumentField"

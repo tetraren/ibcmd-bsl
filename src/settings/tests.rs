@@ -122,9 +122,6 @@ fn an_entry_without_a_server_matches_every_server() {
         platform: crate::platform::parse("8.5.1").unwrap(),
         line: 1,
         rows_dir: None,
-        db_path: None,
-        agent_write: false,
-        trust_server_certificate: None,
     };
     let any = binding(None);
     assert!(any.matches(target(Some("sql01"), "bsp_1").unwrap()));
@@ -610,49 +607,25 @@ fn the_platform_folder_of_the_executable_names_the_platform() {
 }
 
 #[test]
-fn xml_222_import_selects_the_file_854_profile() {
-    let scratch = Scratch::new("tree854");
+fn a_tree_in_an_unknown_xml_format_is_refused() {
+    let scratch = Scratch::new("tree");
     scratch.write(
         "Configuration.xml",
-        r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.22"><Configuration uuid="66193438-abc5-410b-a1f1-a204102d1a62"><Properties/></Configuration></MetaDataObject>"#,
+        "<MetaDataObject xmlns=\"http://v8.1c.ru/8.3/MDClasses\" version=\"2.17\"><Configuration uuid=\"66193438-abc5-410b-a1f1-a204102d1a62\"><Properties/></Configuration></MetaDataObject>",
     );
-    let (platform, source) = resolved(
-        &Settings::default(),
-        None,
-        None,
-        PlatformHint::Import {
-            source_root: scratch.path(),
-        },
-    );
-    assert_eq!(platform, "8.5.4");
-    assert!(matches!(source, SettingSource::SourceTree { .. }));
-}
-
-#[test]
-fn a_tree_in_an_unsupported_xml_format_is_refused() {
-    let scratch = Scratch::new("tree");
-    for version in ["2.17", "2.18", "2.19", "2.99"] {
-        scratch.write(
-            "Configuration.xml",
-            &format!(
-                r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="{version}"><Configuration uuid="66193438-abc5-410b-a1f1-a204102d1a62"><Properties/></Configuration></MetaDataObject>"#
-            ),
-        );
-        let error = resolve_platform_with_source(
+    let error = format!(
+        "{:#}",
+        resolve_platform_with_source(
             None,
             &Settings::default(),
             None,
             PlatformHint::Import {
-                source_root: scratch.path(),
-            },
+                source_root: scratch.path()
+            }
         )
-        .unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains(&format!("declares XML {version}"))
-        );
-    }
+        .unwrap_err()
+    );
+    assert!(error.contains("declares XML 2.17"), "{error}");
 }
 
 #[test]
@@ -701,77 +674,4 @@ platform = "8.5.1.1150"
     let report =
         show::settings_report(&settings, Some("8.5.1"), Some("sql02"), Some("bsp_85")).unwrap();
     assert_eq!(report.platform.version.display(), "8.5.1");
-}
-
-#[test]
-fn trust_server_certificate_resolves_database_env_and_top_level_aliases() {
-    let scratch = Scratch::new("trust-cert");
-    scratch.write(
-        "cwd/ibcmd-rs.toml",
-        r#"platform = "8.3.27.2214"
-trust-cert = true
-
-[[database]]
-server = "localhost"
-name = "strict_db"
-platform = "8.3.27.2214"
-trust-server-certificate = false
-
-[[database]]
-server = "localhost"
-name = "trusted_db"
-platform = "8.3.27.2214"
-trust-cert = true
-"#,
-    );
-    let layers = Layers::new(&scratch);
-    let settings = layers.load().unwrap();
-
-    let strict =
-        settings.trust_server_certificate(DatabaseTarget::new(Some("localhost"), "strict_db"));
-    assert!(!strict.value);
-    assert!(matches!(strict.source, SettingSource::Database { .. }));
-
-    let trusted =
-        settings.trust_server_certificate(DatabaseTarget::new(Some("localhost"), "trusted_db"));
-    assert!(trusted.value);
-    assert!(matches!(trusted.source, SettingSource::Database { .. }));
-
-    let fallback = settings.trust_server_certificate(DatabaseTarget::new(Some("other"), "demo"));
-    assert!(fallback.value);
-    assert!(matches!(fallback.source, SettingSource::File { .. }));
-
-    let mut env_layers = Layers::new(&scratch);
-    env_layers.env.insert(ENV_DB_TRUST_CERT, "false".into());
-    let env_settings = env_layers.load().unwrap();
-    assert!(
-        !env_settings
-            .trust_server_certificate(DatabaseTarget::new(Some("other"), "demo"))
-            .value
-    );
-    assert!(
-        env_settings
-            .trust_server_certificate(DatabaseTarget::new(Some("localhost"), "trusted_db"))
-            .value
-    );
-
-    scratch.write(
-        "bad/ibcmd-rs.toml",
-        r#"[[database]]
-name = "local_file"
-platform = "8.3.27.2214"
-db-path = "ib"
-trust-cert = true
-"#,
-    );
-    let mut bad_layers = Layers::new(&scratch);
-    bad_layers.env.insert(
-        ENV_CONFIG,
-        scratch
-            .path()
-            .join("bad/ibcmd-rs.toml")
-            .display()
-            .to_string(),
-    );
-    assert!(bad_layers.load().is_err());
 }

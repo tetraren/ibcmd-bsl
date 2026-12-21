@@ -390,24 +390,7 @@ pub(crate) fn read_designer_table(el: &Element) -> Result<FormItem, FormError> {
     read_fields_designer(
         "Table",
         el,
-        &{
-            let has_dynamic_list = el
-                .child("AutoRefresh")
-                .filter(|c| c.prefix.is_empty())
-                .is_some();
-            tables::TABLE_BODY
-                .iter()
-                .copied()
-                .filter(|entry| {
-                    !has_dynamic_list
-                        || !matches!(
-                            entry.id,
-                            morph1c_core::spec::forms::controls::table::F_TABLE_ALLOW_ROOT_CHOICE
-                                | morph1c_core::spec::forms::controls::table::F_TABLE_CHOICE_FOLDERS_AND_ITEMS
-                        )
-                })
-                .collect::<Vec<_>>()
-        },
+        tables::TABLE_BODY,
         Region::Body,
         &mut item.properties,
     )?;
@@ -925,7 +908,6 @@ pub(crate) fn read_designer_tooltip_body(el: &Element) -> Result<TooltipBody, Fo
             "HorizontalAlign",
             "VerticalAlign",
             "Title",
-            "ToolTip",
             "Events",
         ],
     )?;

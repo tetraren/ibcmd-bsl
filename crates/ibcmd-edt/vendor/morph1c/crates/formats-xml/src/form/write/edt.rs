@@ -9,12 +9,7 @@ use super::*;
 pub(crate) fn write_edt(body: &FormBody) -> Result<Vec<u8>, FormError> {
     let mut root = edt_root(body)?;
     super::super::wire_order::apply(FormDialect::Edt, body, &mut root)?;
-    let mut envelope = edt_envelope();
-    if body.source_edt_lf {
-        envelope.eol = "\n";
-        envelope.text_eol = "\n";
-    }
-    Ok(render(&envelope, &root))
+    Ok(render(&edt_envelope(), &root))
 }
 
 pub(crate) fn edt_root(body: &FormBody) -> Result<OutElement, FormError> {
@@ -298,15 +293,6 @@ pub(crate) fn edt_auto_command_bar(
     // displayImportance — после name/id, ДО items (метамодель AutoCommandBar; witness DSS).
     if let Some(di) = &acb.display_importance {
         el.push(OutElement::leaf("", "displayImportance", di.clone()));
-    }
-    if let Some(PropertyValue::Localized(pairs)) = &acb.tool_tip {
-        if pairs.len() > 1 {
-            for pair in pairs.iter() {
-                el.push(edt_title("toolTip", std::slice::from_ref(pair)));
-            }
-        } else if !pairs.is_empty() {
-            el.push(edt_title("toolTip", pairs));
-        }
     }
     // Дочерние контролы панели (`<items>`).
     for item in &acb.items {

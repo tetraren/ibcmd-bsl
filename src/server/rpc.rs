@@ -34,8 +34,6 @@ pub mod codes {
     pub const NOT_SUPPORTED_OFFLINE: i64 = -32013;
     /// The operation ran and failed (SQL Server, the export, the disk).
     pub const OPERATION_FAILED: i64 = -32014;
-    /// Publication succeeded, but backup finalization requires recovery inspection.
-    pub const IMPORT_PUBLISHED_RECOVERY_REQUIRED: i64 = -32016;
     /// A write into the database was asked for without `confirm: true`.
     pub const CONFIRMATION_REQUIRED: i64 = -32015;
 }
@@ -151,7 +149,21 @@ pub fn notification(method: &str, params: Value) -> Value {
 /// Standard base64 (RFC 4648, with padding) of a file the editor gets as
 /// bytes.
 pub fn base64(bytes: &[u8]) -> String {
-    ibcmd_1c_text::encode_base64(bytes)
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let triple = (u32::from(chunk[0]) << 16)
+            | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
+            | u32::from(*chunk.get(2).unwrap_or(&0));
+        for index in 0..4 {
+            if index <= chunk.len() {
+                out.push(ALPHABET[((triple >> (18 - 6 * index)) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]

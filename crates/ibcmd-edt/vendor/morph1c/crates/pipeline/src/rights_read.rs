@@ -55,10 +55,19 @@ pub fn attach_rights_body(
         Some(x) => x,
         None => return Ok(()), // cf: container — no file-per-object sidecar to attach.
     };
-    // Both native 1C XML dumps and authentic EDT 2025.2.3+30 omit the rights sidecar
-    // for a Role with empty/default rights (`obj.rights = None`, mirrored by `write_rights_body`).
+    // §1.0: a Role MUST have its rights sidecar (witnessed 107/107 SSL). A missing one is a hard
+    // error (never a silent skip) — a Role `.cf` descriptor with no rights body is NON-loadable.
     if !path.is_file() {
-        return Ok(());
+        return Err(ConvertError::Read {
+            kind: kind.to_string(),
+            object: obj.name.clone(),
+            reason: format!(
+                "declared {kind} {:?} has no rights sidecar at {} (§1.0 — a Role MUST carry its \
+                 Rights.rights / Ext/Rights.xml)",
+                obj.name,
+                path.display()
+            ),
+        });
     }
     let bytes = std::fs::read(&path).map_err(|e| ConvertError::Io {
         path: path.display().to_string(),

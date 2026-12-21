@@ -4,7 +4,7 @@
 //! Configuration.xml was not written at all, and with that lifted it printed
 //! `<DefaultStyle/>`.
 
-use crate::common;
+mod common;
 
 use std::fs;
 

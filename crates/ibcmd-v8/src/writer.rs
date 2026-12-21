@@ -95,62 +95,101 @@ pub fn write_format15<W: Write>(
     document: &Format15Document,
 ) -> Result<WriteReport, WriterError> {
     let plan = plan_format15(document)?;
-    write_format15_parts(
-        target,
-        document.page_size,
-        document.storage_version,
-        document.reserved,
-        plan,
-        document.elements.iter().map(|e| {
-            (
-                e.header.as_slice(),
-                e.data.as_deref().map(Format16Payload::from_bytes),
-            )
-        }),
-    )
-}
 
-/// Write a narrow container from the same length-delimited payload readers
-/// as the wide writer. The narrow address and logical size limits still apply.
-pub fn write_format15_streamed<W: Write>(
-    target: &mut W,
-    document: Format16Document<'_>,
-) -> Result<WriteReport, WriterError> {
-    let plan = plan_format15_parts(
+    write_format15_layout(
+        target,
+        document.storage_version,
         document.page_size,
-        0,
-        document.elements.iter().map(|e| {
-            (
-                e.header.as_slice(),
-                e.data.as_ref().map(Format16Payload::len),
-            )
-        }),
+        document.reserved,
+        &plan,
     )?;
-    write_format15_parts(
-        target,
-        document.page_size,
-        document.storage_version,
-        document.reserved,
-        plan,
-        document.elements.into_iter().map(|e| (e.header, e.data)),
-    )
+
+    for (element, element_plan) in document.elements.iter().zip(&plan.elements) {
+        write_chain(target, &element_plan.header, &element.header)?;
+        if let (Some(chain), Some(data)) = (&element_plan.data, &element.data) {
+            write_chain(target, chain, data)?;
+        }
+    }
+
+    Ok(WriteReport {
+        bytes_written: plan.bytes_written,
+        entries_written: document.elements.len(),
+        pages_written: plan.pages_written,
+    })
 }
 
-fn write_format15_parts<'a, W: Write, H: AsRef<[u8]>>(
+/// A Format15 entry whose payload can be read without retaining the whole file.
+pub struct Format15StreamElement<'a> {
+    /// Logical element-header bytes, as in [`Format15Element`].
+    pub header: &'a [u8],
+    /// A declared byte count and a reader at that payload's start.
+    /// `None` is absent; a zero-length reader writes present, empty data.
+    pub data: Option<(usize, &'a mut dyn Read)>,
+}
+
+/// Writes a standard Format15 container using exact-length streaming payloads.
+///
+/// All layout and address bounds are planned before the first write. Each
+/// reader must end exactly at its declared length. The standard minimum page
+/// size bounds planner memory even for multi-gigabyte sources. On I/O failure
+/// the caller must discard the incomplete target. The writer copies payloads
+/// through an 8 KiB buffer.
+pub fn write_format15_stream<W: Write>(
     target: &mut W,
-    page_size: u32,
     storage_version: u32,
+    page_size: u32,
     reserved: u32,
-    plan: Format15Plan,
-    elements: impl Iterator<Item = (H, Option<Format16Payload<'a>>)>,
+    elements: &mut [Format15StreamElement<'_>],
 ) -> Result<WriteReport, WriterError> {
+    validate_format15_page_size(page_size)?;
+    if page_size < format15::DEFAULT_PAGE_SIZE {
+        return Err(WriterError::StreamPageSizeTooSmall {
+            actual: page_size,
+            minimum: format15::DEFAULT_PAGE_SIZE,
+        });
+    }
+    let plan = plan_format15_elements(
+        page_size,
+        0,
+        elements
+            .iter()
+            .map(|e| (e.header, e.data.as_ref().map(|(length, _)| *length))),
+    )?;
+    write_format15_layout(target, storage_version, page_size, reserved, &plan)?;
+    for (element, element_plan) in elements.iter_mut().zip(&plan.elements) {
+        write_chain(target, &element_plan.header, element.header)?;
+        if let (Some(chain), Some((_, reader))) = (&element_plan.data, &mut element.data) {
+            write_chain_from_reader(target, chain, *reader)?;
+        }
+    }
+    Ok(WriteReport {
+        bytes_written: plan.bytes_written,
+        entries_written: elements.len(),
+        pages_written: plan.pages_written,
+    })
+}
+
+fn write_format15_layout<W: Write>(
+    target: &mut W,
+    storage_version: u32,
+    page_size: u32,
+    reserved: u32,
+    plan: &Format15Plan,
+) -> Result<(), WriterError> {
     write_all(target, &format15::SENTINEL.to_le_bytes(), "file marker")?;
     write_all(target, &page_size.to_le_bytes(), "file page size")?;
-    write_all(target, &storage_version.to_le_bytes(), "storage version")?;
-    write_all(target, &reserved.to_le_bytes(), "file reserved word")?;
+    write_all(
+        target,
+        &storage_version.to_le_bytes(),
+        "storage version",
+    )?;
+    write_all(
+        target,
+        &reserved.to_le_bytes(),
+        "file reserved word",
+    )?;
 
-    let mut toc = Vec::new();
-    reserve_format15(&mut toc, plan.toc.data_size as usize, "reserve TOC")?;
+    let mut toc = Vec::with_capacity(plan.elements.len() * format15::ELEMENT_ADDRESS_SIZE);
     for element in &plan.elements {
         write_u32(&mut toc, checked_address(element.header.pages[0].address)?);
         write_u32(
@@ -162,20 +201,9 @@ fn write_format15_parts<'a, W: Write, H: AsRef<[u8]>>(
         );
         write_u32(&mut toc, format15::SENTINEL);
     }
-    write_chain(target, &plan.toc, toc.as_slice())?;
+    write_chain(target, &plan.toc, &toc)?;
 
-    for ((header, data), element_plan) in elements.zip(&plan.elements) {
-        write_chain(target, &element_plan.header, header.as_ref())?;
-        if let (Some(chain), Some(data)) = (&element_plan.data, data) {
-            write_chain(target, chain, data.reader)?;
-        }
-    }
-
-    Ok(WriteReport {
-        bytes_written: plan.bytes_written,
-        entries_written: plan.elements.len(),
-        pages_written: plan.pages_written,
-    })
+    Ok(())
 }
 
 pub fn write_format15_to_vec(document: &Format15Document) -> Result<Vec<u8>, WriterError> {
@@ -185,8 +213,7 @@ pub fn write_format15_to_vec(document: &Format15Document) -> Result<Vec<u8>, Wri
             attempted_end: plan.bytes_written,
             maximum: u64::from(format15::SENTINEL),
         })?;
-    let mut bytes = Vec::new();
-    reserve_format15(&mut bytes, capacity, "reserve output")?;
+    let mut bytes = Vec::with_capacity(capacity);
     let report = write_format15(&mut bytes, document)?;
     debug_assert_eq!(report.bytes_written as usize, bytes.len());
     Ok(bytes)
@@ -201,31 +228,9 @@ pub fn format15_serialized_len(document: &Format15Document) -> Result<u64, Write
 #[must_use]
 pub fn make_element_header(name: &str) -> Vec<u8> {
     let mut header = vec![0; format15::ELEMENT_HEADER_PREFIX_SIZE];
-    append_element_header_name(&mut header, name);
-    header
-}
-
-/// Constructs the same logical element header with fallible allocation.
-pub fn make_element_header_checked(name: &str) -> Result<Vec<u8>, WriterError> {
-    let length = name
-        .encode_utf16()
-        .count()
-        .checked_mul(2)
-        .and_then(|size| size.checked_add(format15::ELEMENT_HEADER_PREFIX_SIZE + 4))
-        .ok_or(WriterError::LogicalSizeOverflow {
-            kind: "element header",
-            size: usize::MAX,
-        })?;
-    let mut header = Vec::new();
-    reserve_format15(&mut header, length, "reserve element header")?;
-    header.resize(format15::ELEMENT_HEADER_PREFIX_SIZE, 0);
-    append_element_header_name(&mut header, name);
-    Ok(header)
-}
-
-fn append_element_header_name(header: &mut Vec<u8>, name: &str) {
     header.extend(name.encode_utf16().flat_map(u16::to_le_bytes));
     header.extend_from_slice(&[0; 4]);
+    header
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -233,6 +238,10 @@ pub enum WriterError {
     ZeroPageSize,
     PageSizeUsesSentinel {
         page_size: u32,
+    },
+    StreamPageSizeTooSmall {
+        actual: u32,
+        minimum: u32,
     },
     ElementCountOverflow {
         count: usize,
@@ -264,6 +273,10 @@ impl fmt::Display for WriterError {
                 formatter,
                 "Format15 page size {page_size} reaches the reserved sentinel"
             ),
+            Self::StreamPageSizeTooSmall { actual, minimum } => write!(
+                formatter,
+                "Format15 streaming page size {actual} is below {minimum}"
+            ),
             Self::ElementCountOverflow { count } => write!(
                 formatter,
                 "Format15 element count {count} overflows the TOC size"
@@ -294,19 +307,6 @@ impl fmt::Display for WriterError {
 }
 
 impl Error for WriterError {}
-
-fn reserve_format15<T>(
-    buffer: &mut Vec<T>,
-    additional: usize,
-    operation: &'static str,
-) -> Result<(), WriterError> {
-    buffer
-        .try_reserve_exact(additional)
-        .map_err(|_| WriterError::Io {
-            operation,
-            kind: std::io::ErrorKind::OutOfMemory,
-        })
-}
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 enum ChainPolicy {
@@ -342,6 +342,16 @@ struct Format15Plan {
     pages_written: usize,
 }
 
+fn validate_format15_page_size(page_size: u32) -> Result<(), WriterError> {
+    if page_size == 0 {
+        return Err(WriterError::ZeroPageSize);
+    }
+    if page_size >= format15::SENTINEL {
+        return Err(WriterError::PageSizeUsesSentinel { page_size });
+    }
+    Ok(())
+}
+
 fn validate_element_header(header: &[u8], index: usize) -> Result<(), WriterError> {
     if header.len() < format15::ELEMENT_HEADER_PREFIX_SIZE {
         return Err(WriterError::InvalidElementHeader {
@@ -371,30 +381,23 @@ fn validate_element_header(header: &[u8], index: usize) -> Result<(), WriterErro
 }
 
 fn plan_format15(document: &Format15Document) -> Result<Format15Plan, WriterError> {
-    plan_format15_parts(
+    plan_format15_elements(
         document.page_size,
         document.tail_padding,
-        document.elements.iter().map(|e| {
-            (
-                e.header.as_slice(),
-                e.data.as_ref().map(|data| data.len() as u64),
-            )
-        }),
+        document
+            .elements
+            .iter()
+            .map(|entry| (entry.header.as_slice(), entry.data.as_ref().map(Vec::len))),
     )
 }
 
-fn plan_format15_parts<'a>(
+fn plan_format15_elements<'a>(
     page_size: u32,
     tail_padding: u32,
-    entries: impl ExactSizeIterator<Item = (&'a [u8], Option<u64>)>,
+    inputs: impl ExactSizeIterator<Item = (&'a [u8], Option<usize>)>,
 ) -> Result<Format15Plan, WriterError> {
-    if page_size == 0 {
-        return Err(WriterError::ZeroPageSize);
-    }
-    if page_size >= format15::SENTINEL {
-        return Err(WriterError::PageSizeUsesSentinel { page_size });
-    }
-    let count = entries.len();
+    validate_format15_page_size(page_size)?;
+    let count = inputs.len();
     let toc_size = count
         .checked_mul(format15::ELEMENT_ADDRESS_SIZE)
         .ok_or(WriterError::ElementCountOverflow { count })?;
@@ -406,9 +409,8 @@ fn plan_format15_parts<'a>(
         ChainPolicy::Compact,
         "TOC",
     )?;
-    let mut elements = Vec::new();
-    reserve_format15(&mut elements, count, "reserve element plans")?;
-    for (index, (header, length)) in entries.enumerate() {
+    let mut elements = Vec::with_capacity(count);
+    for (index, (header, data)) in inputs.enumerate() {
         validate_element_header(header, index)?;
         let header = plan_chain(
             &mut cursor,
@@ -417,16 +419,11 @@ fn plan_format15_parts<'a>(
             ChainPolicy::Compact,
             "element header",
         )?;
-        let data = length
+        let data = data
             .map(|length| {
-                let size =
-                    usize::try_from(length).map_err(|_| WriterError::LogicalSizeOverflow {
-                        kind: "element data",
-                        size: usize::MAX,
-                    })?;
                 plan_chain(
                     &mut cursor,
-                    size,
+                    length,
                     page_size,
                     ChainPolicy::Padded,
                     "element data",
@@ -513,8 +510,27 @@ fn plan_chain(
     } else {
         logical_size.div_ceil(page_capacity)
     };
-    let mut pages = Vec::new();
-    reserve_format15(&mut pages, page_count, "reserve chain pages")?;
+    // Refuse layout overflow before allocating the page index. The declared
+    // length of a stream is not the size of an already allocated Vec.
+    let physical_data = match policy {
+        ChainPolicy::Compact => u64::from(data_size),
+        ChainPolicy::Padded => page_count as u64 * u64::from(configured_page_size),
+    };
+    let extent = page_count as u64 * format15::BLOCK_HEADER_SIZE as u64 + physical_data;
+    let maximum = u64::from(format15::SENTINEL);
+    let end = cursor
+        .checked_add(extent)
+        .ok_or(WriterError::AddressSpaceExceeded {
+            attempted_end: u64::MAX,
+            maximum,
+        })?;
+    if end > maximum {
+        return Err(WriterError::AddressSpaceExceeded {
+            attempted_end: end,
+            maximum,
+        });
+    }
+    let mut pages = Vec::with_capacity(page_count);
     let mut remaining = logical_size;
     for _ in 0..page_count {
         let data_length = remaining.min(page_capacity);
@@ -560,39 +576,85 @@ fn plan_chain(
 fn write_chain<W: Write>(
     target: &mut W,
     chain: &PlannedChain,
-    mut data: impl Read,
+    data: &[u8],
 ) -> Result<(), WriterError> {
-    for (index, page) in chain.pages.iter().enumerate() {
-        let first_size = if index == 0 { chain.data_size } else { 0 };
-        let header = format!(
-            "\r\n{first_size:08x} {page_size:08x} {next:08x} \r\n",
-            page_size = page.page_size,
-            next = page.next_page_address,
-        );
-        if header.len() != format15::BLOCK_HEADER_SIZE {
-            return Err(WriterError::InternalPlanMismatch);
-        }
-        write_all(target, header.as_bytes(), "block header")?;
-        let count = page.data_length as u64;
-        let copied = std::io::copy(&mut data.by_ref().take(count), target).map_err(|error| {
-            WriterError::Io {
-                operation: "block payload",
-                kind: error.kind(),
-            }
-        })?;
-        if copied != count {
-            return Err(WriterError::InternalPlanMismatch);
-        }
-        write_zeros(target, page.page_size as usize - page.data_length)?;
+    if data.len() != chain.data_size as usize {
+        return Err(WriterError::InternalPlanMismatch);
     }
-    if data.read(&mut [0]).map_err(|error| WriterError::Io {
-        operation: "payload boundary",
-        kind: error.kind(),
-    })? != 0
-    {
+    let mut offset = 0_usize;
+    for (index, page) in chain.pages.iter().enumerate() {
+        write_format15_block_header(target, chain, index, page)?;
+        let end = offset
+            .checked_add(page.data_length)
+            .ok_or(WriterError::InternalPlanMismatch)?;
+        write_all(target, &data[offset..end], "block payload")?;
+        write_zeros(target, page.page_size as usize - page.data_length)?;
+        offset = end;
+    }
+    if offset != data.len() {
         return Err(WriterError::InternalPlanMismatch);
     }
     Ok(())
+}
+
+fn write_format15_block_header<W: Write>(
+    target: &mut W,
+    chain: &PlannedChain,
+    index: usize,
+    page: &PlannedPage,
+) -> Result<(), WriterError> {
+    let first_size = if index == 0 { chain.data_size } else { 0 };
+    let header = format!(
+        "\r\n{first_size:08x} {page_size:08x} {next:08x} \r\n",
+        page_size = page.page_size,
+        next = page.next_page_address,
+    );
+    if header.len() != format15::BLOCK_HEADER_SIZE {
+        return Err(WriterError::InternalPlanMismatch);
+    }
+    write_all(target, header.as_bytes(), "block header")
+}
+
+fn write_chain_from_reader<W: Write>(
+    target: &mut W,
+    chain: &PlannedChain,
+    reader: &mut dyn Read,
+) -> Result<(), WriterError> {
+    let mut buffer = [0_u8; 8192];
+    for (index, page) in chain.pages.iter().enumerate() {
+        write_format15_block_header(target, chain, index, page)?;
+        let mut remaining = page.data_length;
+        while remaining > 0 {
+            let chunk = remaining.min(buffer.len());
+            reader
+                .read_exact(&mut buffer[..chunk])
+                .map_err(|error| WriterError::Io {
+                    operation: "read streamed block payload",
+                    kind: error.kind(),
+                })?;
+            write_all(target, &buffer[..chunk], "block payload")?;
+            remaining -= chunk;
+        }
+        write_zeros(target, page.page_size as usize - page.data_length)?;
+    }
+    loop {
+        match reader.read(&mut buffer[..1]) {
+            Ok(0) => return Ok(()),
+            Ok(_) => {
+                return Err(WriterError::Io {
+                    operation: "check streamed payload length",
+                    kind: std::io::ErrorKind::InvalidData,
+                });
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => {
+                return Err(WriterError::Io {
+                    operation: "check streamed payload length",
+                    kind: error.kind(),
+                });
+            }
+        }
+    }
 }
 
 fn write_zeros<W: Write>(target: &mut W, mut length: usize) -> Result<(), WriterError> {
@@ -636,20 +698,7 @@ fn write_u32(target: &mut Vec<u8>, value: u32) {
 /// into one aggregate allocation by the writer.
 pub struct Format16Payload<'a> {
     length: u64,
-    reader: Format16PayloadReader<'a>,
-}
-
-enum Format16PayloadReader<'a> {
-    Bytes(Cursor<&'a [u8]>),
-    Reader(Box<dyn Read + 'a>),
-}
-impl Read for Format16PayloadReader<'_> {
-    fn read(&mut self, output: &mut [u8]) -> std::io::Result<usize> {
-        match self {
-            Self::Bytes(reader) => reader.read(output),
-            Self::Reader(reader) => reader.read(output),
-        }
-    }
+    reader: Box<dyn Read + 'a>,
 }
 
 impl fmt::Debug for Format16Payload<'_> {
@@ -666,7 +715,7 @@ impl<'a> Format16Payload<'a> {
     pub fn from_bytes(bytes: &'a [u8]) -> Self {
         Self {
             length: u64::try_from(bytes.len()).expect("slice length fits in u64"),
-            reader: Format16PayloadReader::Bytes(Cursor::new(bytes)),
+            reader: Box::new(Cursor::new(bytes)),
         }
     }
 
@@ -677,7 +726,7 @@ impl<'a> Format16Payload<'a> {
     {
         Self {
             length,
-            reader: Format16PayloadReader::Reader(Box::new(reader)),
+            reader: Box::new(reader),
         }
     }
 
@@ -914,13 +963,7 @@ fn plan_format16(document: &Format16Document<'_>) -> Result<Format16Plan, Format
         document.page_size,
         WideChainPolicy::Padded,
     )?;
-    let mut elements = Vec::new();
-    elements
-        .try_reserve_exact(document.elements.len())
-        .map_err(|_| Format16WriterError::Io {
-            operation: "reserve primary element plan",
-            kind: std::io::ErrorKind::OutOfMemory,
-        })?;
+    let mut elements = Vec::with_capacity(document.elements.len());
     let mut pages_written = toc.page_count;
     for element in &document.elements {
         let header_size = u64::try_from(element.header.len())
@@ -1165,17 +1208,6 @@ fn write_all16<W: Write>(
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn format15_capacity_overflow_is_a_resource_error() {
-        let mut bytes = Vec::<u8>::new();
-        assert!(matches!(
-            super::reserve_format15(&mut bytes, usize::MAX, "test reserve"),
-            Err(super::WriterError::Io {
-                kind: std::io::ErrorKind::OutOfMemory,
-                ..
-            })
-        ));
-    }
     use std::io::{Read, Write};
 
     use super::{
@@ -1186,34 +1218,127 @@ mod tests {
     use crate::{format15, format16};
 
     #[test]
-    fn format15_stream_requires_exact_payload_length() {
-        let stream = |size| {
-            let payload = Format16Payload::from_reader(513, std::io::repeat(7).take(size));
-            let doc = Format16Document::new(
-                5,
-                vec![
-                    Format16Element::named("missing", None),
-                    Format16Element::named("present", Some(payload)),
-                ],
-            );
-            let mut out = Vec::new();
-            super::write_format15_streamed(&mut out, doc)?;
-            Ok::<_, WriterError>(out)
-        };
-        let owned = Format15Document::new(
-            5,
-            vec![
-                Format15Element::named("missing", None),
-                Format15Element::named("present", Some(vec![7; 513])),
-            ],
-        );
-        assert_eq!(stream(513).unwrap(), write_format15_to_vec(&owned).unwrap());
-        for size in [512, 514] {
-            assert!(matches!(
-                stream(size),
-                Err(WriterError::InternalPlanMismatch)
-            ));
+    fn format15_stream_matches_legacy_bytes_for_absent_empty_and_multipage() {
+        struct BoundedRead<'a>(&'a [u8]);
+        impl Read for BoundedRead<'_> {
+            fn read(&mut self, output: &mut [u8]) -> std::io::Result<usize> {
+                assert!(output.len() <= 8192);
+                self.0.read(output)
+            }
         }
+
+        let bytes = (0..65_793).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+        let legacy_entries = vec![
+            Format15Element::named("absent", None),
+            Format15Element::named("empty", Some(Vec::new())),
+            Format15Element::named("opaque", Some(bytes.clone())),
+        ];
+        let mut legacy = Format15Document::new(5, legacy_entries);
+        legacy.page_size = 16_384;
+        legacy.reserved = 2;
+        let expected = write_format15_to_vec(&legacy).unwrap();
+        let mut empty = BoundedRead(&[]);
+        let mut payload = BoundedRead(&bytes);
+        let mut streamed = [
+            super::Format15StreamElement {
+                header: &legacy.elements[0].header,
+                data: None,
+            },
+            super::Format15StreamElement {
+                header: &legacy.elements[1].header,
+                data: Some((0, &mut empty)),
+            },
+            super::Format15StreamElement {
+                header: &legacy.elements[2].header,
+                data: Some((bytes.len(), &mut payload)),
+            },
+        ];
+        let mut actual = Vec::new();
+        let report = super::write_format15_stream(
+            &mut actual,
+            legacy.storage_version,
+            legacy.page_size,
+            legacy.reserved,
+            &mut streamed,
+        )
+        .unwrap();
+        assert_eq!(actual, expected);
+        assert_eq!(report.entries_written, streamed.len());
+        assert_eq!(report.bytes_written, actual.len() as u64);
+
+        struct BoundedWrite(Vec<u8>);
+        impl Write for BoundedWrite {
+            fn write(&mut self, input: &[u8]) -> std::io::Result<usize> {
+                assert!(input.len() <= 8192);
+                self.0.write(input)
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut reopened = crate::reader::StreamingReader::open_default(
+            std::io::Cursor::new(&actual),
+        )
+        .unwrap();
+        let mut copied = BoundedWrite(Vec::new());
+        assert_eq!(reopened.copy_entry_data(0, &mut copied).unwrap(), None);
+        assert_eq!(reopened.copy_entry_data(1, &mut copied).unwrap(), Some(0));
+        assert_eq!(
+            reopened.copy_entry_data(2, &mut copied).unwrap(),
+            Some(bytes.len() as u64),
+        );
+        assert_eq!(copied.0, bytes);
+    }
+
+    #[test]
+    fn format15_stream_rejects_inexact_payload_lengths() {
+        use std::io::ErrorKind;
+        let header = make_element_header("opaque");
+        for (actual, expected, kind) in [
+            (&b""[..], 1, ErrorKind::UnexpectedEof),
+            (&b"ab"[..], 1, ErrorKind::InvalidData),
+        ] {
+            let mut reader = actual;
+            let mut elements = [super::Format15StreamElement {
+                header: &header,
+                data: Some((expected, &mut reader)),
+            }];
+            let err =
+                super::write_format15_stream(&mut Vec::new(), 0, 512, 0, &mut elements).unwrap_err();
+            assert!(matches!(err, WriterError::Io { kind: observed, .. } if observed == kind));
+        }
+    }
+
+    #[test]
+    fn format15_stream_refuses_overflow_before_observing_payload() {
+        struct Unread;
+        impl Read for Unread {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                panic!("invalid layout must not read source");
+            }
+        }
+
+        let header = make_element_header("opaque");
+        let mut reader = Unread;
+        let mut elements = [super::Format15StreamElement {
+            header: &header,
+            data: Some((format15::SENTINEL as usize, &mut reader)),
+        }];
+        let mut output = Vec::new();
+        let err = super::write_format15_stream(
+            &mut output,
+            0,
+            format15::DEFAULT_PAGE_SIZE,
+            0,
+            &mut elements,
+        )
+        .unwrap_err();
+        assert!(matches!(err, WriterError::AddressSpaceExceeded { .. }));
+        assert!(output.is_empty());
+        let err = super::write_format15_stream(&mut output, 0, 1, 0, &mut elements).unwrap_err();
+        assert!(matches!(err, WriterError::StreamPageSizeTooSmall { .. }));
+        assert!(output.is_empty());
     }
 
     #[test]

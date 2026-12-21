@@ -16,48 +16,25 @@ future names do not require a code change. Dotted versions contain two to eight
 canonical decimal `u32` components (`0` through `4294967295`) without leading
 zeroes.
 
-The repository embeds twenty-three minimal experimental seed profiles: five XML
-dialects (`2.17` through `2.21`), eight exact platform builds
-(`8.3.24.1819`, `8.3.25.1633`, `8.3.26.1656`, `8.3.27.1989`, `8.3.27.2214`,
-`8.3.27.2342`, `8.5.1.1150`, and `8.5.1.1529`), and ten EDT project-model
-profiles — seven `MAJOR.MINOR` series profiles (`edt-2025.1-xml-2.20`,
-`edt-2025.2-xml-2.20`, `edt-2025.2-xml-2.21`, `edt-2026.1-xml-2.20`,
-`edt-2026.1-xml-2.21`, `edt-2026.2-xml-2.20`, `edt-2026.2-xml-2.21`) plus three
-legacy patch-pinned profiles (`edt-2025.2.3-xml-2.20`, `edt-2025.2.3-xml-2.21`,
-`edt-2026.2.2-xml-2.20`). The XML profiles form a parent-first `2.17` → `2.20`
-→ `2.21` baseline/delta chain, with `2.18` and `2.19` as further deltas off
-`2.17`. Platform profiles stay independent with one evidenced exception:
-`8.3.27.2214` extends `8.3.27.1989` because a full native export comparison
-re-confirmed the same storage constants on that build. No compatibility,
-storage, container, or DBMS value is inferred. XML fingerprints record observed
-XCF evidence and the 2.21 profile declares only confirmed feature deltas;
-platform seeds deliberately contain no invented fingerprints or capabilities.
-
-The EDT project-model profiles keep the tool version, runtime version, and XML
-dialect as independent axes. Admission is keyed by witnessed `MAJOR.MINOR`
-series (`2025.1`, `2025.2`, `2026.1`, `2026.2`), so patch builds within a
-series share the series profile without requiring a new profile per patch, while
-unwitnessed series (`2024.2`, `2027.1`) and non-canonical spellings (`latest`,
-`2026.2.x`) fail closed. All EDT profiles remain `experimental`: their
-acceptance is bounded by the clean-room evidence listed in each profile. The
-typed axis (`EdtToolVersion`, `EdtModelGeneration`, `EdtProjectFormat`,
-`EdtProfileAxes` and the single `WITNESSED` admission list) lives in
-`ibcmd-format-schema::edt` and validates these constants.
-
-A new EDT generation is a new profile with its own evidence, never a relabel of
-an existing one. See [ARCHITECTURE.md](../ARCHITECTURE.md) for the EDT version
-axis and the add-a-version checklist.
+The repository embeds seven minimal experimental seed profiles: three XML
+dialects (`2.17`, `2.20`, and `2.21`) and four exact platform builds
+(`8.3.24.1819`, `8.3.27.1989`, `8.3.27.2214`, and `8.5.1.1150`). The XML
+profiles form a parent-first `2.17` → `2.20` → `2.21` baseline/delta chain.
+Platform profiles stay independent with one evidenced exception: `8.3.27.2214`
+extends `8.3.27.1989` because a full native export comparison re-confirmed the
+same storage constants on that build. No compatibility, storage, container, or
+DBMS value is inferred. XML fingerprints record observed XCF evidence and the
+2.21 profile declares only confirmed feature deltas; platform seeds
+deliberately contain no invented fingerprints or capabilities.
 
 Native MSSQL write policy is declared by these profiles, not by code.
 `8.3.27.2214` declares `mssql.main.write` and `mssql.extension.write` as
 supported, because activation, live, worker and load parity were measured on it.
 `8.3.27.1989` keeps its read evidence and declares no write capability, so
 writes selecting it fail closed. The 8.5.1 profile records the exact live SQL
-fingerprint and extension-registry evidence. Exact `8.5.1.1150` admits
-`mssql.extension.write` for verified nonstructural edits of an existing extension
-and exclusive publication (#578); main writes remain unsupported. Extension
-registry/version and legacy service-marker handling are build-specific. Online
-and worker publication on 8.5 remain refused. See [extension parity](../docs/extensions/parity.md#sql-extension-import-and-apply-on-exact-builds).
+fingerprint and extension-registry read evidence; main and extension writes
+remain explicitly unsupported because the native generation-selection protocol
+is not yet reproduced.
 
 The own exclusive `config apply` (`mssql-config-apply`, `docs/apply/own-apply.md`)
 has a capability of its own, `mssql.config.apply`: it moves a stage that needs no
@@ -89,18 +66,15 @@ supported platform profile declares, as constants,
 - `platform.feature.<name>`: a feature a configuration saved by the build may
   list in its `version` row, with its fixed uuid (`palette-colors` on 8.5.1).
 
-`crates/ibcmd-platform` reads these declarations (it does not repeat them),
-and `crates/ibcmd-platform-spec` (`platform`) adds the command line's XML selector and the MSSQL
-capabilities to what it answers for
+`src/platform/` reads these declarations (it does not repeat them) and answers
 `--platform 8.3.27 | 8.5.1 | 8.3.27.2214 | 8.5.1.1150`: an exact build, or a
 release standing for every known build of it while they agree. A build whose
-profile declares no XML format is known but refused, and so is
+profile declares no XML format (`8.3.24.1819`) is known but refused, and so is
 every version no profile names; nothing maps to the nearest version. The
 `--source-version` aliases `8.3`/`8.3.27` and `8.5`/`8.5.1` follow the same
 mapping. A new build that changes nothing for ibcmd-rs is one more profile; a
 changed layout or XML format also needs a delta module named after the full
-version (`layout_8_5_4.rs`, `xml_2_22_*`), see
-`crates/ibcmd-platform-spec/src/platform/mod.rs`. The
+version (`layout_8_5_4.rs`, `xml_2_22_*`), see `src/platform/mod.rs`. The
 registry also reports live-activation support: an exact build whose profile
 declares `mssql.main.write` supported, as above.
 
@@ -154,10 +128,3 @@ total. Callers may choose smaller bounds through `ProfileRegistryLimits`.
 Symlinks, subdirectories, and non-JSON files are ignored. Loading and resolution
 perform no platform, JVM, process, network, capability-probing, or profile-
 selection operations.
-
-The bundled seeds for 8.3.24.1819, 8.3.25.1633 and 8.3.26.1656 record
-the native XML versions 2.17, 2.18 and 2.19, respectively, in
-`platform.observed_xcf_version`. This constant records the BSP export
-observed on each build and is excluded from profile detection.
-The seeds omit `platform.xml_format`, which gates runtime support.
-See the [native SQL measurements](../docs/evidence/platform-8.3.24-26/windows-sql-bsp-2026-11-24.md).

@@ -7,7 +7,7 @@
 //! incremental export writes is byte for byte what the full export writes,
 //! and a folder updated with `--sync` ends as the full export.
 
-use crate::common;
+mod common;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -100,73 +100,6 @@ fn dump(rows: &Path, out: &Path, extra: &[&OsStr]) -> Value {
     serde_json::from_slice(&output.stdout).unwrap()
 }
 
-#[test]
-fn eds_inline_children_have_native_config_dump_info_names() {
-    let temp = common::temp_dir("eds-config-dump-info");
-    let rows = temp.join("rows");
-    let out = temp.join("out");
-    rows_of(&fixture("eds-matrix/configuration.cf"), &rows);
-    dump(&rows, &out, &[]);
-    let xml = config_dump_info(&out);
-    assert!(!xml.contains("02e16f33-60de-4fa4-a0a0-9550743d13ee"));
-    assert!(!xml.contains("38445275-c44f-4653-85a0-c7488ac3c6bd"));
-    for name in [
-        "Function.Функция1",
-        "DimensionTable.ТаблицаИзмерения1.Field.Поле1",
-        "Table.Таблица1.Field.Поле1",
-    ] {
-        assert!(xml.contains(&format!("{name}\" id=")), "missing {name}");
-    }
-}
-
-#[test]
-fn strict_model_export_reports_http_service_fallback() {
-    let temp = common::temp_dir("strict-model-fallback");
-    let rows = temp.join("rows");
-    rows_of(&fixture("eds-matrix/configuration.cf"), &rows);
-    let row = rows.join("839141d0-9eb6-4c48-a445-9d5a2d58f77e__part0.bin");
-    let mut decoded = String::new();
-    std::io::Read::read_to_string(
-        &mut flate2::read::DeflateDecoder::new(fs::File::open(&row).unwrap()),
-        &mut decoded,
-    )
-    .unwrap();
-    let invalid = decoded.replacen(",1000,", ",1001,", 1);
-    assert_ne!(invalid, decoded);
-    let mut encoded =
-        flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
-    std::io::Write::write_all(&mut encoded, invalid.as_bytes()).unwrap();
-    fs::write(row, encoded.finish().unwrap()).unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
-        .env("IBCMD_RS_FAIL_ON_MODEL_FALLBACK", "1")
-        .env_remove("IBCMD_RS_LEGACY_EXPORT")
-        .env_remove("IBCMD_RS_MODEL_EXPORT")
-        .args(["mssql-dump-config", "--rows-dir"])
-        .arg(&rows)
-        .args([
-            "--model-export",
-            "--extract-metadata-xml",
-            "--no-binary-rows",
-            "--source-version",
-            "2.21",
-            "-o",
-        ])
-        .arg(temp.join("strict"))
-        .output()
-        .unwrap();
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(!output.status.success(), "{stderr}");
-    assert!(stderr.contains("metadata model refused"), "{stderr}");
-    assert!(
-        stderr.contains("839141d0-9eb6-4c48-a445-9d5a2d58f77e: code 1001 is not mapped"),
-        "{stderr}"
-    );
-    assert!(
-        !stderr.contains("the legacy converter writes it"),
-        "{stderr}"
-    );
-}
-
 fn base_arg(path: &Path) -> Vec<&OsStr> {
     vec!["--base".as_ref(), path.as_os_str()]
 }
@@ -194,8 +127,8 @@ fn put(root: &Path, relative: &str, text: &str) {
 
 /// A fixture's rows and their full export.
 struct Exported {
-    rows: common::Scratch,
-    full: common::Scratch,
+    rows: PathBuf,
+    full: PathBuf,
 }
 
 /// A fixture by its path under `tests/fixtures`.
@@ -283,7 +216,7 @@ fn nothing_changed_writes_config_dump_info_alone() {
     for (index, fixture) in FIXTURES.iter().enumerate() {
         let tag = format!("base-sync-same-{index}");
         let exported = exported(fixture, &tag);
-        let base = common::temp_file(&format!("{tag}-base"), "xml");
+        let base = common::temp_dir(&format!("{tag}-base")).with_extension("xml");
         fs::copy(exported.full.join("ConfigDumpInfo.xml"), &base).unwrap();
 
         // into an empty folder: ConfigDumpInfo.xml alone, the full export's
@@ -340,7 +273,7 @@ fn a_changed_row_writes_its_own_files_and_no_other() {
         let mut owners = BTreeMap::<String, String>::new();
         let mut written_by = BTreeMap::<String, BTreeSet<String>>::new();
         for (name, id) in entries(&info) {
-            let base = common::temp_file(&format!("{tag}-base"), "xml");
+            let base = common::temp_dir(&format!("{tag}-base")).with_extension("xml");
             fs::write(&base, with_version_moved(&info, &id)).unwrap();
             let out = common::temp_dir(&format!("{tag}-out"));
             let report = dump(&exported.rows, &out, &base_arg(&base));
@@ -421,7 +354,7 @@ configVersion=\"0123456789abcdef0123456789abcdef00000000\"/>\r\n";
         1,
     );
     assert_ne!(base_text, info);
-    let base = common::temp_file(&format!("{tag}-base"), "xml");
+    let base = common::temp_dir(&format!("{tag}-base")).with_extension("xml");
     fs::write(&base, &base_text).unwrap();
     let make_folder = |name: &str| {
         let folder = common::temp_dir(&format!("{tag}-{name}"));
@@ -516,7 +449,7 @@ fn a_rename_rewrites_every_file_that_names_the_object() {
     let exported = exported(HOME_PAGE, tag);
     let info = config_dump_info(&exported.full);
     let base_text = info.replace("CommonForm.ФормаСлева", "CommonForm.ФормаСтарая");
-    let base = common::temp_file(&format!("{tag}-base"), "xml");
+    let base = common::temp_dir(&format!("{tag}-base")).with_extension("xml");
     fs::write(&base, &base_text).unwrap();
     let folder = common::temp_dir(&format!("{tag}-folder"));
     copy_tree(&exported.full, &folder);
@@ -580,7 +513,7 @@ fn a_base_of_another_xml_version_exports_every_row() {
     let tag = "base-sync-dialect";
     let exported = exported(HOME_PAGE, tag);
     let info = config_dump_info(&exported.full);
-    let base = common::temp_file(&format!("{tag}-base"), "xml");
+    let base = common::temp_dir(&format!("{tag}-base")).with_extension("xml");
     fs::write(&base, info.replace("version=\"2.20\"", "version=\"2.21\"")).unwrap();
     let out = common::temp_dir(&format!("{tag}-out"));
     let report = dump(&exported.rows, &out, &base_arg(&base));
@@ -593,7 +526,7 @@ fn a_base_that_is_no_config_dump_info_is_refused() {
     let tag = "base-sync-bad";
     let rows = common::temp_dir(&format!("{tag}-rows"));
     rows_of(&fixture("external/choice_list_dates/input.cf"), &rows);
-    let base = common::temp_file(&format!("{tag}-base"), "xml");
+    let base = common::temp_dir(&format!("{tag}-base")).with_extension("xml");
     fs::write(&base, "<MetaDataObject/>").unwrap();
     let out = common::temp_dir(&format!("{tag}-out"));
     let output = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
@@ -623,11 +556,12 @@ fn a_base_that_is_no_config_dump_info_is_refused() {
 
 /// A newer version of the `.cf` at `base`: `edit` applied to its export,
 /// loaded back with `cf load` (as `tests/cf_update.rs` builds one).
-fn newer(base: &Path, tag: &str, edit: impl FnOnce(&Path)) -> common::Scratch {
+fn newer(base: &Path, tag: &str, edit: impl FnOnce(&Path)) -> PathBuf {
     let tree = common::temp_dir(&format!("{tag}-edit"));
     assert!(common::export(base, &tree).status.success());
     edit(&tree);
-    let output = common::temp_file(&format!("{tag}-newer"), "cf");
+    let output = common::temp_dir(&format!("{tag}-newer")).with_extension("cf");
+    let _ = fs::remove_file(&output);
     let out = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
         .args(["cf", "load"])
         .arg(&tree)
@@ -669,7 +603,7 @@ fn an_edited_configuration_updates_the_export_by_its_versions() {
     // the export of the older configuration, brought up to the newer one
     let folder = common::temp_dir(&format!("{tag}-folder"));
     dump(&old_rows, &folder, &[]);
-    let base = common::temp_file(&format!("{tag}-base"), "xml");
+    let base = common::temp_dir(&format!("{tag}-base")).with_extension("xml");
     fs::copy(folder.join("ConfigDumpInfo.xml"), &base).unwrap();
     let report = dump(
         &new_rows,

@@ -1,41 +1,3 @@
-# Strict physical snapshots
-
-For new native acceptance, use `capture.ps1 -StrictPhysical` (or the same option
-on both standalone snapshot calls). Keep the legacy `rows/` view and the full
-`physical/` witness. The latter retains every part's seven raw SQL columns and
-full payload; a changed later-part header must appear in `diff.json.physical`
-even when the compatible joined view is unchanged.
-
-Set explicit `-ContentBudgetMB`, `-PhysicalPartMaxMB`, `-RowDumpMaxRows` (on
-standalone snapshots) and `-GenericRowMaxMB` from the disposable database's
-measured size. The default raw content budget is1GiB, the part limit4GiB and
-the generic logical row bound32MiB. Exceeding a strict budget is a failed
-snapshot, never permission to skip a required part. Spooling uses the snapshot
-output directory; both snapshot outputs and blob storage must be on the owned
-lab's storage. All filename identities use exact UTF-16 bytes, independent of
-SQL collation; DataSize and headers are recorded without inferred semantics.
-
-Before accepting each snapshot, run:
-
-```text
-python scripts/apply-trace/verify_physical.py <snapshot>
-python scripts/apply-trace/check_capture.py <capture> --require-physical
-```
-
-The verifier streams every required payload and checks its full SHA-256, size,
-gzip integrity, per-part sequence, header hash and complete inventories. It
-does not join multi-gigabyte blobs in memory. An `incomplete.json` marker or
-missing physical sidecar refuses acceptance. The metadata-only capture gate
-does not replace this full verification. An existing strict before snapshot
-passed to capture is verified before the command starts.
-
-Generic non-file service tables keep their existing logical rows/hashes under
-an explicit allocation bound. No new semantic model for their columns is
-inferred by the file-part witness. Native event provenance, all apply phases,
-transactions, measured XE loss counters and actual runtime/readback still need
-independent reconciliation. Passing these offline controls does not complete
-the ERP add-attribute/new-database scenarios or #336.
-
 # What native `config apply` writes: traces on the БСП demo, platform 8.3.27
 
 Issue [#336](https://github.com/Untru/ibcmd-rs/issues/336) ("Трасса штатного `config apply`: что пишется кроме
@@ -47,11 +9,7 @@ configuration with its extensions (2 234 tables in the database) restored from t
 **measured** unless the text says **hypothesis**. Platform 8.5.1.1150 is measured for case 1 and for `infobase
 create` (section 11). Not measured: multi-part rows (> 10 MB), extensions being changed by the apply, `--dynamic=auto`.
 
-**Acceptance correction (2026-10-23):** #336 is open. The original criterion also requires complete ERP УХ
-attribute and new-database traces. Neither is measured here. End-to-end 0.3 parity proves the resulting
-configuration, not the native write set. See [the remaining capture runbook](uh-remaining-traces.md).
-
-Historical narrowed scope (agreed with the coordinator on 2026-09-29): the БСП cases 1-3 of this document, the
+Scope of the acceptance of #336 (agreed with the coordinator on 2026-09-29): the БСП cases 1-3 of this document, the
 ERP УХ case 1 (modules only; measured, section 12) and the ERP УХ end-to-end runs of ibcmd-rs 0.3 (native create, our
 import, native apply, native export identical) as the new-database evidence on УХ. The УХ cases 2 (attribute) and 3
 (new database) are not traced.

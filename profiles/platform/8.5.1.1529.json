@@ -3,34 +3,15 @@
   "id": "platform-8.5.1.1529",
   "status": "experimental",
   "platform_build": "8.5.1.1529",
-  "storage_profile": "storage:mssql-config-configsave",
   "constants": {
     "platform.xml_format": "2.21",
     "platform.form_layout": "8.5.1",
-    "platform.dcs.empty_picture": "readable",
     "platform.feature.palette-colors": "2dd2d9e1-40c8-430b-a433-a81ec6856ab0",
     "platform.form.default_button_importance": "main"
   },
-  "fingerprints": {
-    "mssql.ibversion": "7|80313",
-    "mssql.config-schema.sha256": "49ab07a8ddb8c87ae1bdc47b1b5342dc2341dbf99cc777ede57ad8ec539bc0a3"
-  },
-  "capabilities": {
-    "mssql.extension.preview": "supported",
-    "mssql.config.apply.initial": "supported",
-    "mssql.config.apply.existing-catalog": "supported",
-    "mssql.config.apply.existing-module.portable": "supported",
-    "mssql.config.apply.service-refresh": "supported"
-  },
   "evidence": [
-    "openspec/changes/preview-mssql-extension-load/design.md",
-    "openspec/changes/replace-native-configuration-operations/evidence/initial-mssql-851529-20261203.md",
-    "openspec/changes/replace-native-configuration-operations/design-mssql-retained-catalog-1529.md",
-    "openspec/changes/replace-native-configuration-operations/evidence/mssql-existing-module-851529-906-20261206.md",
-    "crates/ibcmd-config-apply/src/mssql_config_apply/first_route_tests.rs",
     "tests/fixtures/external/v85_extension/v85_form/input.cfe",
     "tests/fixtures/external/extension_roots/values_v85/input.cfe",
-    "_onecdec/make_v85_extension_fixtures.py",
-    "openspec/changes/enable-extension-apply-851150/evidence/native-publication-851529.md"
+    "_onecdec/make_v85_extension_fixtures.py"
   ]
 }

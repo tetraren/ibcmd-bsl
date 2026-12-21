@@ -1,2 +1,0 @@
-Procedure ProbeChildCommand() Export
-EndProcedure

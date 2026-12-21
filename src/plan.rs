@@ -2044,13 +2044,11 @@ mod tests {
         }
     }
 
-    fn temp_root(name: &str) -> crate::test_scratch::TestScratch {
+    fn temp_root(name: &str) -> PathBuf {
         let suffix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("system clock before unix epoch")
             .as_nanos();
-        crate::test_scratch::TestScratch::adopt(
-            std::env::temp_dir().join(format!("{name}-{}-{suffix}", std::process::id())),
-        )
+        std::env::temp_dir().join(format!("{name}-{}-{suffix}", std::process::id()))
     }
 }

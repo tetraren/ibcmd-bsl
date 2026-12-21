@@ -5,7 +5,6 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use uuid::Uuid;
 
 pub use crate::legacy_version::InfobaseConfigSourceVersion;
-pub use crate::mssql_dump::args::{MssqlDumpConfigArgs, MssqlSaveConfigArgs};
 use crate::mssql_platform_profile::MssqlNativePlatformProfile;
 
 #[derive(Debug, Parser)]
@@ -17,21 +16,6 @@ pub struct Cli {
     /// Print version (`-v` as the platform's ibcmd, `-V` too)
     #[arg(short = 'v', short_alias = 'V', long, action = clap::ArgAction::Version)]
     version: (),
-    /// Opt-in: record run statistics and, on failure or panic, save a sanitized diagnostic report and submit it to create/update a GitHub issue.
-    #[arg(long, global = true, hide = false)]
-    pub report_issue: bool,
-    /// Opt-in: record anonymized run statistics (commands, configurations, duration, success/error) without creating public GitHub issues.
-    #[arg(long, global = true, hide = false)]
-    pub telemetry: bool,
-    /// Skip interactive prompts after a failed command (auto-skipped in non-interactive/CI/agent runs).
-    #[arg(long, global = true, hide = false)]
-    pub no_prompt: bool,
-    /// Override the diagnostic report intake endpoint URL (use `local` or `off` for local-only Markdown + GitHub URL).
-    #[arg(long, global = true, value_name = "URL")]
-    pub report_endpoint: Option<String>,
-    /// Directory where local `ibcmd-rs-report-*.md` diagnostic files are written when `--report-issue` is enabled.
-    #[arg(long, global = true, value_name = "DIR")]
-    pub report_dir: Option<PathBuf>,
     #[command(subcommand)]
     pub command: Commands,
 }
@@ -40,14 +24,12 @@ pub struct Cli {
 pub enum Commands {
     /// Convert complete configurations offline through explicit format and profile adapters.
     Convert(ConvertArgs),
-    /// Preview, apply or build offline configuration translations.
-    Translate(crate::commands::translate::TranslateArgs),
     /// Inspect, verify, export, or overlay CF without an installed 1C platform.
     Cf(CfArgs),
     /// Drop-in `ibcmd infobase`: `config export`, `config import`,
     /// `config apply` and `config save` in the platform ibcmd's syntax,
     /// against Microsoft SQL Server; other commands are refused.
-    /// `help infobase` prints its help (in Russian).
+    /// `infobase --help` prints its help (in Russian).
     #[command(disable_help_flag = true)]
     Infobase(NativeModeArgs),
     /// The platform ibcmd's other modes, refused with a clear message.
@@ -57,19 +39,10 @@ pub enum Commands {
     /// stdout in Content-Length frames, as a language server; one process per
     /// editor window. Not the platform's `ibcmd server`.
     Serve(ServeArgs),
-    /// Persistent operator-bound configuration session over local stdio.
-    Agent(crate::server::AgentArgs),
-    /// Compile one confirmed SQL editor import received on stdin.
-    #[command(hide = true)]
-    EditorSqlStageWorker,
-    /// Serve MCP tools over local stdio with a fixed operator-owned settings file.
-    Mcp(crate::mcp::McpArgs),
     /// What `serve --stdio` does with the objects of a configuration, from
     /// the command line: its tree, the comparison with a source folder, one
     /// file as the export writes it, the export of selected objects.
     Objects(crate::commands::objects::ObjectsArgs),
-    /// Privately upload failing files, an extension, or a configuration archive for a reported error.
-    ReportUpload(ReportUploadArgs),
     #[command(hide = true, disable_help_flag = true)]
     Eventlog(NativeModeArgs),
     #[command(hide = true, disable_help_flag = true)]
@@ -184,8 +157,6 @@ pub enum Commands {
     MssqlLoadConfig(MssqlLoadConfigArgs),
     /// List configuration extensions directly from the SQL Server registry.
     MssqlExtensionList(MssqlExtensionListArgs),
-    /// Diagnose a proposed first extension installation, with no database writes.
-    ExtensionFirstInstallCheck(ExtensionFirstInstallCheckArgs),
     /// Export one or all configuration extensions directly from SQL Server CAS.
     MssqlDumpExtension(MssqlDumpExtensionArgs),
     /// Compile and stage one or all configuration extensions in ConfigCASSave.
@@ -226,12 +197,6 @@ pub enum Commands {
     /// restructuring gate does not judge, one file of an object that stays)
     /// is refused whole.
     MssqlConfigApply(MssqlConfigApplyArgs),
-    /// Restore the sealed original stage of a committed SQL Server enumeration permutation.
-    MssqlConfigRecover(crate::mssql_config_recover::MssqlConfigRecoverArgs),
-    /// Restore the exact original resident generation of an admitted PostgreSQL Catalog publication.
-    PostgresConfigRecover(crate::postgres_config_recover::PostgresConfigRecoverArgs),
-    /// Discard only a verified retained original PostgreSQL Catalog generation after acceptance.
-    PostgresConfigFinalize(crate::postgres_config_recover::PostgresConfigRecoverArgs),
     /// Compile, stage, and publish one existing module or managed form without native ibcmd.
     MssqlApplySourceChange(MssqlApplySourceChangeArgs),
     /// Restructure the tables of a catalog that got new attributes in the staged
@@ -447,21 +412,6 @@ pub struct ConvertArgs {
     /// Native reserved header word for a newly bootstrapped target CF.
     #[arg(long, default_value_t = 0)]
     pub target_reserved: u32,
-    /// Raise the XML source tree's retained-byte limit above the portable
-    /// 1 GiB default (env `IBCMD_MAX_SOURCE_BYTES`). The absolute inventory
-    /// ceiling still applies.
-    #[arg(long, value_name = "BYTES")]
-    pub max_source_bytes: Option<usize>,
-    /// Raise the largest accepted XML source asset above the portable 32 MiB
-    /// default (env `IBCMD_MAX_ASSET_BYTES`). The absolute file ceiling still
-    /// applies.
-    #[arg(long, value_name = "BYTES")]
-    pub max_asset_bytes: Option<usize>,
-    /// Raise the CF assembly's aggregate decoded-payload budget above the
-    /// portable 512 MiB default (env `IBCMD_MAX_CF_PAYLOAD_BYTES`). A real
-    /// configuration stores more than half a gigabyte of unpacked bodies.
-    #[arg(long, value_name = "BYTES")]
-    pub max_cf_payload_bytes: Option<u64>,
 }
 
 #[derive(Debug, Args)]
@@ -472,6 +422,8 @@ pub struct CfArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum CfCommands {
+    /// Resolve CF storage or an XML project's build plan without converting it.
+    Resolve(CfResolveArgs),
     /// Print a bounded JSON inventory of a CF archive.
     Inspect(CfInspectArgs),
     /// Verify CF structure, selected payloads, and optional SHA-256 expectations.
@@ -482,10 +434,17 @@ pub enum CfCommands {
     Export(CfExportArgs),
     /// Apply selected source files to a base CF and publish a new CF offline.
     Overlay(CfOverlayArgs),
-    /// Build a new CF, CFE, EPF or ERF from a complete XML source tree without a base or 1C platform.
+    /// Build a new CF from a complete XML source tree without a base or 1C platform.
     Bootstrap(CfBootstrapArgs),
     /// Overlay the module and form edits of an exported tree onto the file it came from.
     Load(CfLoadArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct CfResolveArgs {
+    pub input: PathBuf,
+    #[arg(long, value_parser = crate::platform::parse_flag)]
+    pub platform: Option<crate::platform::PlatformSpec>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -562,28 +521,35 @@ pub struct CfExportArgs {
     pub input: PathBuf,
     /// Output directory for hierarchical XML sources.
     pub output_dir: PathBuf,
+    /// Relative source path to render. Repeat to export several files with one reference context.
+    #[arg(long = "only-file", value_name = "PATH", conflicts_with_all = ["index", "update", "fail_on_opaque"])]
+    pub only_files: Vec<PathBuf>,
+    /// Stream exported files as binary frames to stdout instead of writing to disk.
+    #[arg(long = "stream-stdout", conflicts_with_all = ["index", "update", "overwrite"])]
+    pub stream_stdout: bool,
     /// Stable source-storage profile recorded in the JSON report.
     #[arg(long, default_value = "storage:cf-cli")]
     pub profile: String,
     /// Explicit payload representation; payload bytes are never guessed.
     #[arg(long, value_enum, default_value_t = CfCompression::RawDeflate)]
     pub compression: CfCompression,
-    /// Platform release or exact build (e.g. 8.5.4.2072). XML dialects:
-    /// 8.3.27 uses 2.20, 8.5.1 uses 2.21 and 8.5.4 uses 2.22.
+    /// Platform the XML is for: a release (8.3.27, 8.5.1) or an exact build
+    /// (8.3.27.2214, 8.5.1.1150); 8.3.x reads and writes XML 2.20, 8.5.x 2.21.
     #[arg(
         long,
         value_name = "VERSION",
         value_parser = crate::platform::parse_flag,
-        conflicts_with = "source_version"
+        conflicts_with = "requested_version"
     )]
     pub platform: Option<crate::platform::PlatformSpec>,
     /// Target source XML dialect.
-    #[arg(long, value_enum, default_value_t = InfobaseConfigSourceVersion::V2_20, hide = true)]
+    #[arg(long = "source-version", value_enum, hide = true)]
+    pub requested_version: Option<InfobaseConfigSourceVersion>,
+    #[arg(skip = InfobaseConfigSourceVersion::V2_20)]
     pub source_version: InfobaseConfigSourceVersion,
-    /// Read-only native XML dump of the main configuration an extension
-    /// extends. Resolves references not present in the CFE itself.
-    #[arg(long, value_name = "DIR", conflicts_with_all = ["index", "update"])]
-    pub base_source: Option<PathBuf>,
+    /// Keep a revision manifest for rebuilding this CF from the exported tree.
+    #[arg(long, conflicts_with_all = ["stream_stdout", "only_files", "update"])]
+    pub write_format: bool,
     /// Replace files under the output directory.
     #[arg(long, alias = "force")]
     pub overwrite: bool,
@@ -616,8 +582,8 @@ pub struct CfOverlayArgs {
     /// Explicit representation of every present top-level CF payload.
     #[arg(long, value_enum, default_value_t = CfCompression::RawDeflate)]
     pub compression: CfCompression,
-    /// Platform release or exact build (e.g. 8.5.4.2072). XML dialects:
-    /// 8.3.27 uses 2.20, 8.5.1 uses 2.21 and 8.5.4 uses 2.22.
+    /// Platform the XML is for: a release (8.3.27, 8.5.1) or an exact build
+    /// (8.3.27.2214, 8.5.1.1150); 8.3.x reads and writes XML 2.20, 8.5.x 2.21.
     #[arg(
         long,
         value_name = "VERSION",
@@ -671,10 +637,6 @@ pub struct CfLoadArgs {
     /// The .cf/.cfe/.epf/.erf the tree was exported from.
     #[arg(long)]
     pub base: PathBuf,
-    /// Read-only native XML dump of the main configuration an extension
-    /// extends. Used on both exports and while compiling edited descriptors.
-    #[arg(long, value_name = "DIR")]
-    pub base_source: Option<PathBuf>,
     /// Platform the tree's XML is for: a release (8.3.27, 8.5.1) or an exact
     /// build; 8.3.x reads XML 2.20, 8.5.x 2.21.
     #[arg(
@@ -690,82 +652,38 @@ pub struct CfLoadArgs {
     pub source_version: InfobaseConfigSourceVersion,
 }
 
-#[derive(Debug, Args, Default, PartialEq, Eq)]
-pub struct BootstrapSourceLimits {
-    /// Ordinary configuration XML only. Total input bytes (default 1 GiB, maximum 32 GiB).
-    #[arg(long, value_name = "BYTES")]
-    pub source_total_bytes: Option<usize>,
-    /// Per-file bytes (default 32 MiB, maximum 256 MiB, or 32 GiB for BinaryData/AddIn Template.bin).
-    #[arg(long, value_name = "BYTES")]
-    pub source_file_bytes: Option<usize>,
-    /// Maximum source files (default 65536, maximum 524288).
-    #[arg(long, value_name = "COUNT")]
-    pub source_files: Option<usize>,
-    /// Maximum source directories including the root (default 65536, maximum 524288).
-    #[arg(long, value_name = "COUNT")]
-    pub source_directories: Option<usize>,
-}
-
-impl BootstrapSourceLimits {
-    pub fn reader_limits(&self) -> ibcmd_xml::source_tree::ReaderLimits {
-        let defaults = ibcmd_xml::source_tree::ReaderLimits::default();
-        ibcmd_xml::source_tree::ReaderLimits {
-            files: self.source_files.unwrap_or(defaults.files),
-            directories: self.source_directories.unwrap_or(defaults.directories),
-            asset_bytes: self.source_file_bytes.unwrap_or(defaults.asset_bytes),
-            total_bytes: self.source_total_bytes.unwrap_or(defaults.total_bytes),
-            ..defaults
-        }
-    }
-}
-
 #[derive(Debug, Args)]
 pub struct CfBootstrapArgs {
-    #[command(flatten)]
-    pub source_limits: BootstrapSourceLimits,
     /// Complete hierarchical XML source directory.
     pub source_dir: PathBuf,
-    /// New .cf, .cfe, .epf or .erf destination. Existing files are never overwritten.
+    /// New CF destination. Existing files are never overwritten.
     pub output: PathBuf,
-    /// Platform release or exact build (e.g. 8.5.4.2072). XML dialects:
-    /// 8.3.27 uses 2.20, 8.5.1 uses 2.21 and 8.5.4 uses 2.22.
+    /// Platform the XML is for: a release (8.3.27, 8.5.1) or an exact build
+    /// (8.3.27.2214, 8.5.1.1150); 8.3.x reads and writes XML 2.20, 8.5.x 2.21.
     #[arg(
         long,
         value_name = "VERSION",
         value_parser = crate::platform::parse_flag,
-        conflicts_with = "source_version"
+        conflicts_with = "requested_version"
     )]
     pub platform: Option<crate::platform::PlatformSpec>,
     /// The source XML dialect itself (`--platform` names it through the
     /// platform); independent from the container revision.
-    #[arg(long, value_enum, default_value_t = InfobaseConfigSourceVersion::V2_20, hide = true)]
+    #[arg(long = "source-version", value_enum, hide = true)]
+    pub requested_version: Option<InfobaseConfigSourceVersion>,
+    #[arg(skip = InfobaseConfigSourceVersion::V2_20)]
     pub source_version: InfobaseConfigSourceVersion,
-    /// Read-only native XML dump of the main configuration an extension
-    /// extends. Gives names and TypeIds without adding base objects to CFE.
-    #[arg(long, value_name = "DIR")]
-    pub base_source: Option<PathBuf>,
-    /// Read-only XML export of the same extension. Supplies generated register
-    /// type UUIDs omitted by EDT; no reference objects or properties are copied.
-    #[arg(long, value_name = "DIR")]
-    pub extension_source: Option<PathBuf>,
-    /// Read-only original .cfe archive of the same extension. Preserves
-    /// uncontrolled native properties of adopted objects omitted from 1C XML
-    /// while keeping explicit XML overrides and child-object changes.
-    #[arg(long, alias = "reference-cfe", value_name = "FILE")]
-    pub source_cfe: Option<PathBuf>,
     /// Exact target platform profile selecting native family layouts. When
     /// omitted, CFE uses the source dialect's platform; --platform selects
-    /// the base-free CF target. XML 2.22 defaults to the matching platform.
-    /// Other ordinary CF builds default to 8.3.27.1989.
+    /// the base-free CF target, otherwise CF defaults to 8.3.27.1989.
     #[arg(long, default_value = "", hide_default_value = true)]
     pub target_profile: String,
     /// Optional directory with additive experimental JSON profiles.
     #[arg(long)]
     pub profile_dir: Option<PathBuf>,
-    /// Ordinary CF container revision. Defaults to format15 for XML 2.22
-    /// and format16 for earlier dialects.
-    #[arg(long, value_enum)]
-    pub revision: Option<CfRevision>,
+    /// Independent physical CF container revision.
+    #[arg(long, value_enum, default_value_t = CfRevision::Format16)]
+    pub revision: CfRevision,
     /// Native CF storage-version header word.
     #[arg(long, default_value_t = 5)]
     pub storage_version: u32,
@@ -777,11 +695,26 @@ pub struct CfBootstrapArgs {
     pub reserved: u32,
     /// Compile the tree with the base-free stage an empty infobase is loaded
     /// from (every row of the tree, no base) instead of the bootstrap
-    /// compiler. The only route for an external data processor or report
-    /// (.epf/.erf, XML 2.20 or the 8.5.1.1150 XML 2.21 profile): it refuses a tree that refers to
-    /// configuration objects.
+    /// compiler.
     #[arg(long)]
     pub base_free: bool,
+    /// Build a partial Format15 CF/CFE containing only the metadata objects
+    /// touched by `--files` / `--list-file`, while resolving all cross-object
+    /// UUID references against the complete `source_dir`.
+    #[arg(long)]
+    pub partial: bool,
+    /// Relative paths inside `source_dir` to include in `--partial` mode
+    /// (comma-separated or repeatable, matching 1C's `-files`).
+    #[arg(long = "files", value_name = "PATH", value_delimiter = ',')]
+    pub files: Vec<String>,
+    /// File containing relative paths (one per line, UTF-8 with or without
+    /// BOM) to include in `--partial` mode (matching 1C's `-listFile`).
+    #[arg(long, value_name = "FILE")]
+    pub list_file: Option<PathBuf>,
+    /// Optional destination path for a native 1C `MergeSettings.xml` paired
+    /// with a `--partial` build (`AllowMainConfigurationObjectDeletion=false`).
+    #[arg(long, value_name = "FILE")]
+    pub merge_settings: Option<PathBuf>,
 }
 
 /// Raw arguments of one of the platform ibcmd's modes (`infobase`, `server`,
@@ -845,9 +778,6 @@ pub struct InfobaseConfigExportArgs {
     pub platform: Option<crate::platform::PlatformSpec>,
     /// Source XML version. 2.20 matches 1C 8.3.27, 2.21 matches 1C 8.5.1. Can also be set in settings.
     pub source_version: Option<InfobaseConfigSourceVersion>,
-    /// `--db-path`: a file infobase (the directory holding 1Cv8.1CD) in place
-    /// of a DBMS connection.
-    pub db_path: Option<PathBuf>,
     /// DBMS type. Only MSSQLServer is supported by the direct exporter.
     pub dbms: Option<String>,
     /// Database server.
@@ -869,8 +799,6 @@ pub struct InfobaseConfigExportArgs {
     /// sqlcmd.exe (and bcp.exe beside it) to run instead of the built-in SQL
     /// Server client, as ibcmd-rs 0.2 did (`--sqlcmd`).
     pub sqlcmd: Option<PathBuf>,
-    /// Trust the SQL Server TLS certificate without CA validation (`--trust-server-certificate`).
-    pub trust_server_certificate: bool,
     /// Clear a non-empty output directory first (the research round trip).
     /// The drop-in export refuses one, as the platform's own export does.
     /// Export this configuration extension instead of the configuration
@@ -887,8 +815,6 @@ pub struct InfobaseConfigExportArgs {
     /// `--sync`: the output directory is brought in line with the
     /// configuration, what a fresh export would not hold is removed.
     pub sync: bool,
-    /// Generated chart series labels only; stored preserves their cached spelling.
-    pub chart_series_names: crate::mssql_dump::MoxelChartSeriesAutomaticName,
 }
 
 /// `infobase config import`: what the drop-in command line (`crate::dropin`)
@@ -909,9 +835,6 @@ pub struct InfobaseConfigImportArgs {
     /// Source XML version; when neither this nor the settings give one, the
     /// tree's own (`Configuration.xml`) is read.
     pub source_version: Option<InfobaseConfigSourceVersion>,
-    /// `--db-path`: a file infobase (the directory holding 1Cv8.1CD) in place
-    /// of a DBMS connection.
-    pub db_path: Option<PathBuf>,
     /// DBMS type. Only MSSQLServer is supported by the direct importer.
     pub dbms: Option<String>,
     /// Database server.
@@ -933,8 +856,6 @@ pub struct InfobaseConfigImportArgs {
     /// sqlcmd.exe (and bcp.exe beside it) to run instead of the built-in SQL
     /// Server client, as ibcmd-rs 0.2 did (`--sqlcmd`).
     pub sqlcmd: Option<PathBuf>,
-    /// Trust the SQL Server TLS certificate without CA validation (`--trust-server-certificate`).
-    pub trust_server_certificate: bool,
     /// Replace existing ConfigSave rows before staging import rows (an
     /// import always does, as the platform's own does).
     pub replace_config_save: bool,
@@ -947,21 +868,13 @@ pub struct InfobaseConfigImportArgs {
     /// `import files`: only the rows these files compile to (paths relative
     /// to `source_dir`); empty for the whole tree.
     pub files: Vec<String>,
-    /// `import files` by the platform's rules (`files_stage::select_native`):
-    /// `Some(true)` with `--partial`, `Some(false)` without; `None` for any
-    /// other caller.
-    pub native_files: Option<bool>,
     /// Optional path for the generated SQL scripts (and the bulk rows file).
     pub script_output: Option<PathBuf>,
     /// Patch the target's rows, compile every row, or decide by the target.
     pub stage_mode: InfobaseImportStageMode,
     /// Check the state the stage would leave against the tree first.
     pub verify: InfobaseImportVerify,
-    /// When set, `source_dir` is an EDT project converted in an ephemeral
-    /// private XML stage using this explicit EDT profile before touching the
-    /// target infobase (`--source-format edt --source-profile <profile>`).
-    pub edt_source_profile: Option<String>,
-    /// Root directory with hierarchical XML or EDT sources.
+    /// Root directory with hierarchical XML sources.
     pub source_dir: PathBuf,
 }
 
@@ -974,9 +887,6 @@ pub struct InfobaseConfigSaveArgs {
     /// The platform ibcmd's configuration file (`--config`/`-c`), kept for
     /// the settings layer.
     pub native_config: Option<PathBuf>,
-    /// `--db-path`: a file infobase (the directory holding 1Cv8.1CD) in place
-    /// of a DBMS connection.
-    pub db_path: Option<PathBuf>,
     /// DBMS type. Only MSSQLServer is served.
     pub dbms: Option<String>,
     pub db_server: Option<String>,
@@ -988,36 +898,12 @@ pub struct InfobaseConfigSaveArgs {
     /// sqlcmd.exe (and bcp.exe beside it) to run instead of the built-in SQL
     /// Server client (`--sqlcmd`).
     pub sqlcmd: Option<PathBuf>,
-    /// Trust the SQL Server TLS certificate without CA validation (`--trust-server-certificate`).
-    pub trust_server_certificate: bool,
     /// `--db`: the database configuration (Config) instead of the main one.
     pub database_configuration: bool,
     /// Replace an existing file.
     pub overwrite: bool,
     /// The .cf to write.
     pub output: PathBuf,
-}
-
-/// `infobase config load <file.cf>` (#353): the drop-in's arguments.
-#[derive(Debug, Clone)]
-pub struct InfobaseConfigLoadArgs {
-    pub platform: Option<crate::platform::PlatformSpec>,
-    pub source_version: Option<InfobaseConfigSourceVersion>,
-    pub settings: Option<PathBuf>,
-    pub native_config: Option<PathBuf>,
-    /// `--db-path`: a file infobase in place of a DBMS connection.
-    pub db_path: Option<PathBuf>,
-    pub dbms: Option<String>,
-    pub db_server: Option<String>,
-    pub db_name: Option<String>,
-    pub db_user: Option<String>,
-    pub db_pwd: Option<String>,
-    pub db_pwd_env: String,
-    /// `--sqlcmd`: sqlcmd.exe in place of the built-in SQL Server client.
-    pub sqlcmd: Option<PathBuf>,
-    pub trust_server_certificate: bool,
-    /// The `.cf` to stage.
-    pub input: PathBuf,
 }
 
 /// Research commands under `infobase config` that run the installed
@@ -1798,6 +1684,49 @@ pub struct DumpSourcesArgs {
     pub normalize_taxi_old: bool,
 }
 
+/// `mssql-save-config`: the configuration as a .cf, from SQL Server or from
+/// a folder of stored Config rows (`--rows-dir`).
+#[derive(Debug, Args)]
+pub struct MssqlSaveConfigArgs {
+    /// Run this sqlcmd.exe (and bcp.exe) instead of the built-in SQL Server
+    /// client.
+    #[arg(long)]
+    pub sqlcmd: Option<PathBuf>,
+    /// The bcp.exe of the --sqlcmd path (default: the one beside sqlcmd).
+    #[arg(long)]
+    pub bcp_executable: Option<PathBuf>,
+    /// SQL Server name.
+    #[arg(long, default_value = "localhost")]
+    pub server: String,
+    /// SQL Server login. Uses Windows (integrated) authentication when omitted.
+    #[arg(long)]
+    pub sql_user: Option<String>,
+    /// SQL Server password. Prefer --sql-pwd-env for shell history.
+    #[arg(long)]
+    pub sql_pwd: Option<String>,
+    /// Environment variable containing the SQL Server password.
+    #[arg(long, default_value = "IBCMD_DB_PSW")]
+    pub sql_pwd_env: String,
+    /// SQL Server database name (not needed with --rows-dir).
+    #[arg(long, default_value = "")]
+    pub database: String,
+    /// Read the Config table from a folder of `<FileName>__part<N>.bin`
+    /// files (the stored BinaryData, raw deflate) instead of SQL Server; no
+    /// server or database is contacted.
+    #[arg(long)]
+    pub rows_dir: Option<PathBuf>,
+    /// Save the database configuration (the Config table alone), as
+    /// `config save --db`. Without it the main configuration is saved: a
+    /// completed stage in ConfigSave over Config, as `config export` reads it.
+    #[arg(long)]
+    pub db: bool,
+    /// Replace an existing file (only once the new one is complete).
+    #[arg(long)]
+    pub overwrite: bool,
+    /// The .cf to write.
+    pub output: PathBuf,
+}
+
 /// `mssql-load-config`: the offline half of `infobase config load`.
 #[derive(Debug, Args)]
 pub struct MssqlLoadConfigArgs {
@@ -1825,22 +1754,167 @@ pub struct ServeArgs {
 }
 
 #[derive(Debug, Args)]
-pub struct ReportUploadArgs {
-    /// Upload token printed after an error report (`ibcmd-rs --report-issue` / `--telemetry`).
-    #[arg(long, value_name = "TOKEN")]
-    pub token: String,
-    /// Scope tag describing what is being attached (`error-files`, `full-project`, or `custom`).
-    #[arg(long, default_value = "custom", value_name = "SCOPE")]
-    pub scope: String,
-    /// Optional private note for the maintainer.
-    #[arg(long, value_name = "TEXT")]
-    pub note: Option<String>,
-    /// Override the intake base/report URL.
-    #[arg(long, value_name = "URL")]
-    pub endpoint: Option<String>,
-    /// One or more files or directories to package (if needed) and upload privately (up to 500 MiB).
-    #[arg(required = true, value_name = "PATH")]
-    pub paths: Vec<PathBuf>,
+pub struct MssqlDumpConfigArgs {
+    /// Run this sqlcmd.exe (and bcp.exe) instead of the built-in SQL Server
+    /// client, as ibcmd-rs 0.2 did; for scripts that still pass it.
+    #[arg(long)]
+    pub sqlcmd: Option<PathBuf>,
+    /// The bcp.exe of the --sqlcmd path (default: the one beside sqlcmd).
+    #[arg(long)]
+    pub bcp_executable: Option<PathBuf>,
+    /// Durable atomic JSON journal of the SQL requests (the built-in client's,
+    /// or the sqlcmd and bcp runs of --sqlcmd): query digests, never the text.
+    #[arg(long)]
+    pub runtime_journal: Option<PathBuf>,
+    /// SQL Server name.
+    #[arg(long, default_value = "localhost")]
+    pub server: String,
+    /// SQL Server login. Uses Windows (integrated) authentication when omitted.
+    #[arg(long)]
+    pub sql_user: Option<String>,
+    /// SQL Server password. Prefer --sql-pwd-env for shell history.
+    #[arg(long)]
+    pub sql_pwd: Option<String>,
+    /// Environment variable containing the SQL Server password.
+    #[arg(long, default_value = "IBCMD_DB_PSW")]
+    pub sql_pwd_env: String,
+    /// SQL Server database name (not needed with --rows-dir).
+    #[arg(long, default_value = "")]
+    pub database: String,
+    /// Read the Config table from a folder of `<FileName>__part<N>.bin`
+    /// files (the stored BinaryData, raw deflate) instead of SQL Server; no
+    /// server or database is contacted.
+    #[arg(long)]
+    pub rows_dir: Option<PathBuf>,
+    /// Write every descriptor through the metadata model (the default for a
+    /// full export; kept for scripts that pass it).
+    #[arg(long, hide = true, conflicts_with = "legacy_export")]
+    pub model_export: bool,
+    /// Write the descriptors through the legacy converters instead of the
+    /// metadata model (also `IBCMD_RS_LEGACY_EXPORT=1`).
+    #[arg(long)]
+    pub legacy_export: bool,
+    /// Output directory for dumped rows and manifest.json.
+    #[arg(short, long)]
+    pub output_dir: PathBuf,
+    /// Replace files under the output directory.
+    #[arg(long)]
+    pub overwrite: bool,
+    /// Include pending ConfigSave rows in addition to Config.
+    #[arg(long)]
+    pub include_config_save: bool,
+    /// Publish the main configuration, as the platform's export does: the rows
+    /// a completed import staged in ConfigSave in place of the Config rows of
+    /// the same names, and the staged `versions` (default: the Config table
+    /// alone).
+    #[arg(long, conflicts_with_all = ["include_config_save", "rows_dir"])]
+    pub main_configuration: bool,
+    /// Dump only selected Config/ConfigSave FileName values. Can be repeated.
+    #[arg(long = "file-name")]
+    pub file_names: Vec<String>,
+    /// Read selected Config/ConfigSave FileName values from a text file. Can be repeated.
+    #[arg(long = "file-name-list")]
+    pub file_name_lists: Vec<PathBuf>,
+    /// Dump only the rows of this metadata object, by full name
+    /// (`Catalog.Банки`, `Catalog.Банки.Form.ФормаЭлемента`, `Configuration`):
+    /// its own rows and those of the objects it owns (forms, templates,
+    /// recalculations, nested subsystems). Can be repeated; adds to --file-name.
+    #[arg(
+        long = "object",
+        value_name = "FULL_NAME",
+        conflicts_with = "include_config_save"
+    )]
+    pub objects: Vec<String>,
+    /// Try to inflate raw deflate blobs and write readable *.txt files.
+    #[arg(long)]
+    pub inflate: bool,
+    /// Extract module `text` elements into <table>_module_text/*.bsl when a row is a module blob.
+    #[arg(long)]
+    pub extract_module_text: bool,
+    /// Try to reconstruct minimal source XML for recognized metadata blobs.
+    #[arg(long)]
+    pub extract_metadata_xml: bool,
+    /// Fail a full Config export when any expected root metadata XML is absent.
+    #[arg(
+        long,
+        requires = "extract_metadata_xml",
+        conflicts_with_all = ["file_names", "file_name_lists", "objects"]
+    )]
+    pub require_complete_root_metadata: bool,
+    /// Fail when a reconstructed source asset omits an opaque property.
+    #[arg(
+        long,
+        requires_all = ["extract_metadata_xml", "no_binary_rows"],
+        conflicts_with_all = ["file_names", "file_name_lists", "objects"]
+    )]
+    pub require_complete_source_assets: bool,
+    /// Continue a full diagnostic export after form writer rejections that have structured source-asset diagnostics.
+    #[arg(
+        long,
+        requires_all = ["extract_metadata_xml", "no_binary_rows"],
+        conflicts_with_all = ["file_names", "file_name_lists", "objects"]
+    )]
+    pub collect_all_source_asset_diagnostics: bool,
+    /// Platform the XML is for: a release (8.3.27, 8.5.1) or an exact build
+    /// (8.3.27.2214, 8.5.1.1150); 8.3.x reads and writes XML 2.20, 8.5.x 2.21.
+    #[arg(
+        long,
+        value_name = "VERSION",
+        value_parser = crate::platform::parse_flag,
+        conflicts_with = "source_version"
+    )]
+    pub platform: Option<crate::platform::PlatformSpec>,
+    /// Source XML version for reconstructed source files.
+    #[arg(long, value_enum, default_value_t = InfobaseConfigSourceVersion::V2_20, hide = true)]
+    pub source_version: InfobaseConfigSourceVersion,
+    /// Do not write raw Config/ConfigSave BinaryData rows. Useful for source parity and faster runs.
+    #[arg(long)]
+    pub no_binary_rows: bool,
+    /// Write raw Config/ConfigSave BinaryData rows under <table>/*.bin.
+    #[arg(long, default_value_t = true, hide = true)]
+    pub write_binary_rows: bool,
+    /// Write manifest.json with row-level dump details.
+    #[arg(long, default_value_t = true, hide = true)]
+    pub write_manifest: bool,
+    /// Export only what changed since the export whose ConfigDumpInfo.xml
+    /// this is (`--base` of the platform's `config export`): a row the file
+    /// lists with the same configVersion is not converted and none of its
+    /// files is written (every row is, when an object or a part was renamed);
+    /// ConfigDumpInfo.xml is written for the whole configuration. The output
+    /// directory may hold an earlier export.
+    #[arg(
+        long,
+        value_name = "FILE",
+        conflicts_with_all = [
+            "overwrite",
+            "file_names",
+            "file_name_lists",
+            "include_config_save",
+            "require_complete_root_metadata",
+            "require_complete_source_assets",
+            "collect_all_source_asset_diagnostics",
+        ]
+    )]
+    pub base: Option<PathBuf>,
+    /// Bring the output directory in line with the configuration (`--sync`
+    /// of the platform's `config export`): after the export, remove the files
+    /// a fresh full export would not hold (objects removed or renamed, files a
+    /// changed object no longer has). Only Configuration.xml,
+    /// ConfigDumpInfo.xml, Ext/ and the collection folders are touched, never
+    /// a dot directory.
+    #[arg(
+        long,
+        conflicts_with_all = [
+            "overwrite",
+            "file_names",
+            "file_name_lists",
+            "include_config_save",
+            "require_complete_root_metadata",
+            "require_complete_source_assets",
+            "collect_all_source_asset_diagnostics",
+        ]
+    )]
+    pub sync: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -1878,45 +1952,6 @@ pub struct MssqlExtensionListArgs {
     /// Output representation.
     #[arg(long, value_enum, default_value_t = MssqlExtensionListFormat::Table)]
     pub format: MssqlExtensionListFormat,
-}
-
-#[derive(Debug, Args)]
-pub struct ExtensionFirstInstallCheckArgs {
-    /// Exact bundled profile under which the proposed XML/CFE is checked.
-    #[arg(long)]
-    pub platform_profile: String,
-    #[arg(long, required_unless_present = "source_dir")]
-    pub cfe: Option<PathBuf>,
-    /// Compile these ordinary sources or strictly verify the supplied CFE.
-    #[arg(long, required_unless_present = "cfe")]
-    pub source_dir: Option<PathBuf>,
-    /// Lookup-only main source context, verified against the active metadata
-    /// when an explicit target is also supplied.
-    #[arg(long, requires = "source_dir")]
-    pub base_source: Option<PathBuf>,
-    /// Only observe an explicitly requested File target; no install is made.
-    #[arg(long, conflicts_with = "db_name", requires = "source_dir")]
-    pub db_path: Option<PathBuf>,
-    /// Only observe an explicitly requested SQL target.
-    #[arg(long, requires_all = ["source_dir", "dbms", "db_server"])]
-    pub db_name: Option<String>,
-    #[arg(long, requires = "db_name")]
-    pub dbms: Option<String>,
-    #[arg(long, requires = "db_name")]
-    pub db_server: Option<String>,
-    #[arg(long, requires = "db_name")]
-    pub db_user: Option<String>,
-    #[arg(long)]
-    pub db_pwd_env: Option<String>,
-    /// Explicit opt-in to trust the MSSQL certificate for this diagnostic.
-    #[arg(long, requires = "db_name")]
-    pub trust_server_certificate: bool,
-    /// Explicit proposed registry UUID, not the CFE Configuration identity.
-    #[arg(long, requires = "source_dir")]
-    pub proposed_registry_id: Option<Uuid>,
-    /// Existing parent for private disposable source comparison.
-    #[arg(long)]
-    pub temp: Option<PathBuf>,
 }
 
 /// Which stored image of an extension `mssql-dump-extension` reads.
@@ -2015,10 +2050,10 @@ pub struct MssqlLoadExtensionArgs {
     /// Exact target infobase UUID.
     #[arg(long, required = true)]
     pub infobase_id: Option<Uuid>,
-    /// Legacy compatibility option; direct SQL verification ignores it.
+    /// Infobase administrator used by `rac infobase info`.
     #[arg(long)]
     pub infobase_user: Option<String>,
-    /// Legacy compatibility option; direct SQL verification ignores it.
+    /// Infobase administrator password; empty when omitted.
     #[arg(long)]
     pub infobase_pwd: Option<String>,
     /// Run this sqlcmd.exe (and bcp.exe) instead of the built-in SQL Server
@@ -2066,11 +2101,10 @@ pub struct MssqlLoadExtensionArgs {
     /// Replace existing rows for only the selected extension prefix in ConfigCASSave.
     #[arg(long)]
     pub replace_staging: bool,
-    /// Calculate the CAS root without writing ConfigCASSave or requiring --allow-non-lab.
-    /// The profile must match RAS. 8.5.1.1529 supports preview only (80324, 80501).
+    /// Compile and calculate the staged CAS root without writing ConfigCASSave.
     #[arg(long)]
     pub dry_run: bool,
-    /// Required acknowledgement for direct extension writes.
+    /// Required acknowledgement for direct writes to a non-lab database.
     #[arg(long)]
     pub allow_non_lab: bool,
     /// Trust the SQL Server certificate during staging without validating
@@ -2104,10 +2138,8 @@ pub struct MssqlActivateStagedExtensionArgs {
     pub cluster_id: Option<Uuid>,
     #[arg(long, required = true)]
     pub infobase_id: Option<Uuid>,
-    /// Legacy compatibility option; direct SQL verification ignores it.
     #[arg(long)]
     pub infobase_user: Option<String>,
-    /// Legacy compatibility option; direct SQL verification ignores it.
     #[arg(long)]
     pub infobase_pwd: Option<String>,
     /// Run this sqlcmd.exe (and bcp.exe) instead of the built-in SQL Server
@@ -2280,9 +2312,6 @@ pub struct ManagedWorkerCliArgs {
     pub managed_worker_last: Option<u16>,
     #[arg(long, requires = "managed_worker_parent")]
     pub managed_timeout_seconds: Option<u64>,
-    /// Total budget for initial cluster creation and administrator checks.
-    #[arg(long, requires = "managed_worker_parent", value_parser = clap::value_parser!(u64).range(1..=900))]
-    pub managed_startup_timeout_seconds: Option<u64>,
     /// SQL login used only by the new 1C registration; independent of --sql-user.
     #[arg(long, requires = "managed_worker_parent")]
     pub managed_registration_user: Option<String>,
@@ -2300,19 +2329,6 @@ pub struct MssqlActivateStagedMainArgs {
     #[command(flatten)]
     pub managed_worker: ManagedWorkerCliArgs,
 
-    /// Require the managed thin-client lab observer before and after worker handoff.
-    /// The observer module must retry a blocked append-open with the original poll.
-    #[arg(long, requires = "managed_worker_parent")]
-    pub managed_observe_thin_client: bool,
-
-    /// Keep a fresh owned ONLINE publication available for an explicit keep/undo decision on stdin.
-    #[arg(
-        long,
-        requires = "managed_worker_parent",
-        conflicts_with = "managed_observe_thin_client"
-    )]
-    pub retain_for_undo: bool,
-
     /// Experimental idle-only split/continue checkpoint; already-staged activation only.
     /// Source apply refuses this option before any external process or staging.
     #[arg(long)]
@@ -2329,7 +2345,8 @@ pub struct MssqlActivateStagedMainArgs {
     /// native database (sqlcmd -C).
     #[arg(long)]
     pub sqlcmd_trust_cert: bool,
-    /// External SQL Server runner for exclusive activation.
+    /// Run this sqlcmd.exe (and bcp.exe) instead of the built-in SQL Server
+    /// client, as ibcmd-rs 0.2 did; for scripts that still pass it.
     #[arg(long)]
     pub sqlcmd: Option<PathBuf>,
     /// The bcp.exe of the --sqlcmd path (default: the one beside sqlcmd).
@@ -2387,10 +2404,8 @@ pub struct MssqlActivateStagedMainArgs {
     /// 1C infobase UUID required to bind the verified registration.
     #[arg(long, required_unless_present = "managed_worker_parent")]
     pub infobase_id: Option<Uuid>,
-    /// Legacy compatibility option; direct SQL verification ignores it.
     #[arg(long)]
     pub infobase_user: Option<String>,
-    /// Legacy compatibility option; direct SQL verification ignores it.
     #[arg(long)]
     pub infobase_pwd: Option<String>,
 }
@@ -2530,7 +2545,8 @@ pub struct MssqlApplySourceChangeArgs {
     /// this build or its release) the XML format is this build's.
     #[arg(long)]
     pub platform_profile: MssqlNativePlatformProfile,
-    /// External SQL Server runner for main exclusive or extension activation.
+    /// Run this sqlcmd.exe (and bcp.exe) instead of the built-in SQL Server
+    /// client, as ibcmd-rs 0.2 did; for scripts that still pass it.
     #[arg(long)]
     pub sqlcmd: Option<PathBuf>,
     /// The bcp.exe of the --sqlcmd path (default: the one beside sqlcmd).
@@ -2590,12 +2606,8 @@ pub struct MssqlApplySourceChangeArgs {
     pub cluster_id: Option<Uuid>,
     #[arg(long, required_unless_present = "managed_worker_parent")]
     pub infobase_id: Option<Uuid>,
-    /// Infobase administrator used to confirm the physical registration for
-    /// 8.3.27.2342 ONLINE configuration-module source changes.
     #[arg(long)]
     pub infobase_user: Option<String>,
-    /// Infobase administrator password for the 8.3.27.2342 registration check.
-    /// The local native RAC utility receives this value as an argument.
     #[arg(long)]
     pub infobase_pwd: Option<String>,
     /// Watch the selected source closure and activate every stable save.
@@ -2828,17 +2840,6 @@ pub struct VersionsBlobPatchArgs {
     pub no_standard_entries: bool,
 }
 
-#[derive(Debug, Clone, Args)]
-pub struct StageSqlOptions {
-    /// Run this sqlcmd.exe (and bcp.exe) instead of the built-in SQL Server
-    /// client, as ibcmd-rs 0.2 did; for scripts that still pass it.
-    #[arg(long)]
-    pub sqlcmd: Option<PathBuf>,
-    /// Accept the SQL Server certificate without validating its chain.
-    #[arg(long)]
-    pub trust_server_certificate: bool,
-}
-
 #[derive(Debug, Args)]
 pub struct MssqlStageCommonModuleArgs {
     /// SQL Server name.
@@ -2862,8 +2863,10 @@ pub struct MssqlStageCommonModuleArgs {
     /// BSL module body file.
     #[arg(long)]
     pub text: PathBuf,
-    #[command(flatten)]
-    pub backend: StageSqlOptions,
+    /// Run this sqlcmd.exe (and bcp.exe) instead of the built-in SQL Server
+    /// client, as ibcmd-rs 0.2 did; for scripts that still pass it.
+    #[arg(long)]
+    pub sqlcmd: Option<PathBuf>,
     /// Required confirmation: delete existing ConfigSave rows first.
     #[arg(long)]
     pub replace_config_save: bool,
@@ -2895,8 +2898,10 @@ pub struct MssqlStageCommonModulesArgs {
     /// Common module change in the form `<metadata-uuid>=<path-to-Module.bsl>`.
     #[arg(long = "module", required = true)]
     pub modules: Vec<String>,
-    #[command(flatten)]
-    pub backend: StageSqlOptions,
+    /// Run this sqlcmd.exe (and bcp.exe) instead of the built-in SQL Server
+    /// client, as ibcmd-rs 0.2 did; for scripts that still pass it.
+    #[arg(long)]
+    pub sqlcmd: Option<PathBuf>,
     /// Required confirmation: delete existing ConfigSave rows first.
     #[arg(long)]
     pub replace_config_save: bool,
@@ -2931,8 +2936,10 @@ pub struct MssqlStageCommonModuleMetadataArgs {
     /// Common module XML file.
     #[arg(long)]
     pub xml: PathBuf,
-    #[command(flatten)]
-    pub backend: StageSqlOptions,
+    /// Run this sqlcmd.exe (and bcp.exe) instead of the built-in SQL Server
+    /// client, as ibcmd-rs 0.2 did; for scripts that still pass it.
+    #[arg(long)]
+    pub sqlcmd: Option<PathBuf>,
     /// Required confirmation: delete existing ConfigSave rows first.
     #[arg(long)]
     pub replace_config_save: bool,
@@ -2970,8 +2977,10 @@ pub struct MssqlStageCommonModuleObjectArgs {
     /// BSL module body file. Defaults to sibling <module-name>\Ext\Module.bsl.
     #[arg(long)]
     pub text: Option<PathBuf>,
-    #[command(flatten)]
-    pub backend: StageSqlOptions,
+    /// Run this sqlcmd.exe (and bcp.exe) instead of the built-in SQL Server
+    /// client, as ibcmd-rs 0.2 did; for scripts that still pass it.
+    #[arg(long)]
+    pub sqlcmd: Option<PathBuf>,
     /// Required confirmation: delete existing ConfigSave rows first.
     #[arg(long)]
     pub replace_config_save: bool,
@@ -3003,8 +3012,10 @@ pub struct MssqlStageCommonModuleObjectsArgs {
     /// Common module XML files. Each sibling <module-name>\Ext\Module.bsl is loaded too.
     #[arg(long = "xml", required = true)]
     pub xmls: Vec<PathBuf>,
-    #[command(flatten)]
-    pub backend: StageSqlOptions,
+    /// Run this sqlcmd.exe (and bcp.exe) instead of the built-in SQL Server
+    /// client, as ibcmd-rs 0.2 did; for scripts that still pass it.
+    #[arg(long)]
+    pub sqlcmd: Option<PathBuf>,
     /// Required confirmation: delete existing ConfigSave rows first.
     #[arg(long)]
     pub replace_config_save: bool,
@@ -3039,8 +3050,10 @@ pub struct MssqlStageMetadataObjectsArgs {
     /// Root folder with full XML sources, used to resolve metadata references.
     #[arg(long)]
     pub source_root: Option<PathBuf>,
-    #[command(flatten)]
-    pub backend: StageSqlOptions,
+    /// Run this sqlcmd.exe (and bcp.exe) instead of the built-in SQL Server
+    /// client, as ibcmd-rs 0.2 did; for scripts that still pass it.
+    #[arg(long)]
+    pub sqlcmd: Option<PathBuf>,
     /// Required confirmation: delete existing ConfigSave rows first.
     #[arg(long)]
     pub replace_config_save: bool,
@@ -3072,8 +3085,10 @@ pub struct MssqlStageSourceMetadataObjectsArgs {
     /// Root folder with XML sources to scan.
     #[arg(long)]
     pub source_root: PathBuf,
-    #[command(flatten)]
-    pub backend: StageSqlOptions,
+    /// Run this sqlcmd.exe (and bcp.exe) instead of the built-in SQL Server
+    /// client, as ibcmd-rs 0.2 did; for scripts that still pass it.
+    #[arg(long)]
+    pub sqlcmd: Option<PathBuf>,
     /// Required confirmation: delete existing ConfigSave rows first.
     #[arg(long)]
     pub replace_config_save: bool,
@@ -3105,8 +3120,10 @@ pub struct MssqlStageSourceCommonModuleObjectsArgs {
     /// Root folder with XML sources to scan.
     #[arg(long)]
     pub source_root: PathBuf,
-    #[command(flatten)]
-    pub backend: StageSqlOptions,
+    /// Run this sqlcmd.exe (and bcp.exe) instead of the built-in SQL Server
+    /// client, as ibcmd-rs 0.2 did; for scripts that still pass it.
+    #[arg(long)]
+    pub sqlcmd: Option<PathBuf>,
     /// Required confirmation: delete existing ConfigSave rows first.
     #[arg(long)]
     pub replace_config_save: bool,
@@ -3132,9 +3149,6 @@ pub struct MssqlStageSourceObjectsArgs {
     /// Environment variable containing the SQL password.
     #[arg(long, default_value = "IBCMD_DB_PSW")]
     pub sql_pwd_env: String,
-    /// Trust the SQL Server certificate without validating its chain.
-    #[arg(long)]
-    pub trust_server_certificate: bool,
     /// Target database name.
     #[arg(long)]
     pub database: String,
@@ -3180,11 +3194,6 @@ pub struct MssqlStageSourceObjectsArgs {
         conflicts_with_all = ["path_prefix", "base_free"]
     )]
     pub files: Vec<String>,
-    /// `--file` by the rules of the platform's `import files`
-    /// (`files_stage::select_native`), set by the drop-in: `Some(true)` with
-    /// `--partial`, `Some(false)` without.
-    #[arg(skip)]
-    pub native_files: Option<bool>,
     /// Optional path for generated SQL script. Defaults to C:\temp\ibcmd-rs.
     #[arg(long)]
     pub script_output: Option<PathBuf>,
@@ -3234,8 +3243,10 @@ pub struct MssqlStageExchangePlanObjectArgs {
     /// Root folder with full XML sources, used to resolve metadata references.
     #[arg(long)]
     pub source_root: Option<PathBuf>,
-    #[command(flatten)]
-    pub backend: StageSqlOptions,
+    /// Run this sqlcmd.exe (and bcp.exe) instead of the built-in SQL Server
+    /// client, as ibcmd-rs 0.2 did; for scripts that still pass it.
+    #[arg(long)]
+    pub sqlcmd: Option<PathBuf>,
     /// Required confirmation: delete existing ConfigSave rows first.
     #[arg(long)]
     pub replace_config_save: bool,
@@ -3261,8 +3272,10 @@ pub struct MssqlStageBusinessProcessObjectArgs {
     /// Root folder with full XML sources, used to resolve metadata references.
     #[arg(long)]
     pub source_root: Option<PathBuf>,
-    #[command(flatten)]
-    pub backend: StageSqlOptions,
+    /// Run this sqlcmd.exe (and bcp.exe) instead of the built-in SQL Server
+    /// client, as ibcmd-rs 0.2 did; for scripts that still pass it.
+    #[arg(long)]
+    pub sqlcmd: Option<PathBuf>,
     /// Required confirmation: delete existing ConfigSave rows first.
     #[arg(long)]
     pub replace_config_save: bool,
@@ -3288,8 +3301,10 @@ pub struct MssqlStageDocumentJournalObjectArgs {
     /// Root folder with full XML sources, used to resolve metadata references.
     #[arg(long)]
     pub source_root: Option<PathBuf>,
-    #[command(flatten)]
-    pub backend: StageSqlOptions,
+    /// Run this sqlcmd.exe (and bcp.exe) instead of the built-in SQL Server
+    /// client, as ibcmd-rs 0.2 did; for scripts that still pass it.
+    #[arg(long)]
+    pub sqlcmd: Option<PathBuf>,
     /// Required confirmation: delete existing ConfigSave rows first.
     #[arg(long)]
     pub replace_config_save: bool,
@@ -3315,8 +3330,10 @@ pub struct MssqlStageReportObjectArgs {
     /// Root folder with full XML sources, used to resolve metadata references.
     #[arg(long)]
     pub source_root: Option<PathBuf>,
-    #[command(flatten)]
-    pub backend: StageSqlOptions,
+    /// Run this sqlcmd.exe (and bcp.exe) instead of the built-in SQL Server
+    /// client, as ibcmd-rs 0.2 did; for scripts that still pass it.
+    #[arg(long)]
+    pub sqlcmd: Option<PathBuf>,
     /// Required confirmation: delete existing ConfigSave rows first.
     #[arg(long)]
     pub replace_config_save: bool,
@@ -3342,8 +3359,10 @@ pub struct MssqlStageDataProcessorObjectArgs {
     /// Root folder with full XML sources, used to resolve metadata references.
     #[arg(long)]
     pub source_root: Option<PathBuf>,
-    #[command(flatten)]
-    pub backend: StageSqlOptions,
+    /// Run this sqlcmd.exe (and bcp.exe) instead of the built-in SQL Server
+    /// client, as ibcmd-rs 0.2 did; for scripts that still pass it.
+    #[arg(long)]
+    pub sqlcmd: Option<PathBuf>,
     /// Required confirmation: delete existing ConfigSave rows first.
     #[arg(long)]
     pub replace_config_save: bool,
@@ -3369,8 +3388,10 @@ pub struct MssqlStageCatalogObjectArgs {
     /// Root folder with full XML sources, used to resolve metadata references.
     #[arg(long)]
     pub source_root: Option<PathBuf>,
-    #[command(flatten)]
-    pub backend: StageSqlOptions,
+    /// Run this sqlcmd.exe (and bcp.exe) instead of the built-in SQL Server
+    /// client, as ibcmd-rs 0.2 did; for scripts that still pass it.
+    #[arg(long)]
+    pub sqlcmd: Option<PathBuf>,
     /// Required confirmation: delete existing ConfigSave rows first.
     #[arg(long)]
     pub replace_config_save: bool,
@@ -3396,8 +3417,10 @@ pub struct MssqlStageInformationRegisterObjectArgs {
     /// Root folder with full XML sources, used to resolve metadata references.
     #[arg(long)]
     pub source_root: Option<PathBuf>,
-    #[command(flatten)]
-    pub backend: StageSqlOptions,
+    /// Run this sqlcmd.exe (and bcp.exe) instead of the built-in SQL Server
+    /// client, as ibcmd-rs 0.2 did; for scripts that still pass it.
+    #[arg(long)]
+    pub sqlcmd: Option<PathBuf>,
     /// Required confirmation: delete existing ConfigSave rows first.
     #[arg(long)]
     pub replace_config_save: bool,
@@ -3423,8 +3446,10 @@ pub struct MssqlStageScheduledJobObjectArgs {
     /// Root folder with full XML sources, used to resolve metadata references.
     #[arg(long)]
     pub source_root: Option<PathBuf>,
-    #[command(flatten)]
-    pub backend: StageSqlOptions,
+    /// Run this sqlcmd.exe (and bcp.exe) instead of the built-in SQL Server
+    /// client, as ibcmd-rs 0.2 did; for scripts that still pass it.
+    #[arg(long)]
+    pub sqlcmd: Option<PathBuf>,
     /// Required confirmation: delete existing ConfigSave rows first.
     #[arg(long)]
     pub replace_config_save: bool,
@@ -3450,8 +3475,10 @@ pub struct MssqlStageXdtopackageObjectArgs {
     /// Root folder with full XML sources, used to resolve metadata references.
     #[arg(long)]
     pub source_root: Option<PathBuf>,
-    #[command(flatten)]
-    pub backend: StageSqlOptions,
+    /// Run this sqlcmd.exe (and bcp.exe) instead of the built-in SQL Server
+    /// client, as ibcmd-rs 0.2 did; for scripts that still pass it.
+    #[arg(long)]
+    pub sqlcmd: Option<PathBuf>,
     /// Required confirmation: delete existing ConfigSave rows first.
     #[arg(long)]
     pub replace_config_save: bool,
@@ -3477,8 +3504,10 @@ pub struct MssqlStageRoleObjectArgs {
     /// Root folder with full XML sources, used to resolve metadata references.
     #[arg(long)]
     pub source_root: Option<PathBuf>,
-    #[command(flatten)]
-    pub backend: StageSqlOptions,
+    /// Run this sqlcmd.exe (and bcp.exe) instead of the built-in SQL Server
+    /// client, as ibcmd-rs 0.2 did; for scripts that still pass it.
+    #[arg(long)]
+    pub sqlcmd: Option<PathBuf>,
     /// Required confirmation: delete existing ConfigSave rows first.
     #[arg(long)]
     pub replace_config_save: bool,
@@ -3504,8 +3533,10 @@ pub struct MssqlStageConstantObjectArgs {
     /// Root folder with full XML sources, used to resolve metadata references.
     #[arg(long)]
     pub source_root: Option<PathBuf>,
-    #[command(flatten)]
-    pub backend: StageSqlOptions,
+    /// Run this sqlcmd.exe (and bcp.exe) instead of the built-in SQL Server
+    /// client, as ibcmd-rs 0.2 did; for scripts that still pass it.
+    #[arg(long)]
+    pub sqlcmd: Option<PathBuf>,
     /// Required confirmation: delete existing ConfigSave rows first.
     #[arg(long)]
     pub replace_config_save: bool,
@@ -3531,8 +3562,10 @@ pub struct MssqlStageDefinedTypeObjectArgs {
     /// Root folder with full XML sources, used to resolve metadata references.
     #[arg(long)]
     pub source_root: Option<PathBuf>,
-    #[command(flatten)]
-    pub backend: StageSqlOptions,
+    /// Run this sqlcmd.exe (and bcp.exe) instead of the built-in SQL Server
+    /// client, as ibcmd-rs 0.2 did; for scripts that still pass it.
+    #[arg(long)]
+    pub sqlcmd: Option<PathBuf>,
     /// Required confirmation: delete existing ConfigSave rows first.
     #[arg(long)]
     pub replace_config_save: bool,
@@ -3558,8 +3591,10 @@ pub struct MssqlStageSessionParameterObjectArgs {
     /// Root folder with full XML sources, used to resolve metadata references.
     #[arg(long)]
     pub source_root: Option<PathBuf>,
-    #[command(flatten)]
-    pub backend: StageSqlOptions,
+    /// Run this sqlcmd.exe (and bcp.exe) instead of the built-in SQL Server
+    /// client, as ibcmd-rs 0.2 did; for scripts that still pass it.
+    #[arg(long)]
+    pub sqlcmd: Option<PathBuf>,
     /// Required confirmation: delete existing ConfigSave rows first.
     #[arg(long)]
     pub replace_config_save: bool,
@@ -3585,8 +3620,10 @@ pub struct MssqlStageSettingsStorageObjectArgs {
     /// Root folder with full XML sources, used to resolve metadata references.
     #[arg(long)]
     pub source_root: Option<PathBuf>,
-    #[command(flatten)]
-    pub backend: StageSqlOptions,
+    /// Run this sqlcmd.exe (and bcp.exe) instead of the built-in SQL Server
+    /// client, as ibcmd-rs 0.2 did; for scripts that still pass it.
+    #[arg(long)]
+    pub sqlcmd: Option<PathBuf>,
     /// Required confirmation: delete existing ConfigSave rows first.
     #[arg(long)]
     pub replace_config_save: bool,
@@ -3612,8 +3649,10 @@ pub struct MssqlStageFunctionalOptionObjectArgs {
     /// Root folder with full XML sources, used to resolve metadata references.
     #[arg(long)]
     pub source_root: Option<PathBuf>,
-    #[command(flatten)]
-    pub backend: StageSqlOptions,
+    /// Run this sqlcmd.exe (and bcp.exe) instead of the built-in SQL Server
+    /// client, as ibcmd-rs 0.2 did; for scripts that still pass it.
+    #[arg(long)]
+    pub sqlcmd: Option<PathBuf>,
     /// Required confirmation: delete existing ConfigSave rows first.
     #[arg(long)]
     pub replace_config_save: bool,
@@ -3639,8 +3678,10 @@ pub struct MssqlStageFunctionalOptionsParameterObjectArgs {
     /// Root folder with full XML sources, used to resolve metadata references.
     #[arg(long)]
     pub source_root: Option<PathBuf>,
-    #[command(flatten)]
-    pub backend: StageSqlOptions,
+    /// Run this sqlcmd.exe (and bcp.exe) instead of the built-in SQL Server
+    /// client, as ibcmd-rs 0.2 did; for scripts that still pass it.
+    #[arg(long)]
+    pub sqlcmd: Option<PathBuf>,
     /// Required confirmation: delete existing ConfigSave rows first.
     #[arg(long)]
     pub replace_config_save: bool,
@@ -3666,8 +3707,10 @@ pub struct MssqlStageEventSubscriptionObjectArgs {
     /// Root folder with full XML sources, used to resolve metadata references.
     #[arg(long)]
     pub source_root: Option<PathBuf>,
-    #[command(flatten)]
-    pub backend: StageSqlOptions,
+    /// Run this sqlcmd.exe (and bcp.exe) instead of the built-in SQL Server
+    /// client, as ibcmd-rs 0.2 did; for scripts that still pass it.
+    #[arg(long)]
+    pub sqlcmd: Option<PathBuf>,
     /// Required confirmation: delete existing ConfigSave rows first.
     #[arg(long)]
     pub replace_config_save: bool,
@@ -3693,8 +3736,10 @@ pub struct MssqlStageHTTPServiceObjectArgs {
     /// Root folder with full XML sources, used to resolve metadata references.
     #[arg(long)]
     pub source_root: Option<PathBuf>,
-    #[command(flatten)]
-    pub backend: StageSqlOptions,
+    /// Run this sqlcmd.exe (and bcp.exe) instead of the built-in SQL Server
+    /// client, as ibcmd-rs 0.2 did; for scripts that still pass it.
+    #[arg(long)]
+    pub sqlcmd: Option<PathBuf>,
     /// Required confirmation: delete existing ConfigSave rows first.
     #[arg(long)]
     pub replace_config_save: bool,
@@ -3720,8 +3765,10 @@ pub struct MssqlStageWebServiceObjectArgs {
     /// Root folder with full XML sources, used to resolve metadata references.
     #[arg(long)]
     pub source_root: Option<PathBuf>,
-    #[command(flatten)]
-    pub backend: StageSqlOptions,
+    /// Run this sqlcmd.exe (and bcp.exe) instead of the built-in SQL Server
+    /// client, as ibcmd-rs 0.2 did; for scripts that still pass it.
+    #[arg(long)]
+    pub sqlcmd: Option<PathBuf>,
     /// Required confirmation: delete existing ConfigSave rows first.
     #[arg(long)]
     pub replace_config_save: bool,
@@ -3747,8 +3794,10 @@ pub struct MssqlStageCommonAttributeObjectArgs {
     /// Root folder with full XML sources, used to resolve metadata references.
     #[arg(long)]
     pub source_root: Option<PathBuf>,
-    #[command(flatten)]
-    pub backend: StageSqlOptions,
+    /// Run this sqlcmd.exe (and bcp.exe) instead of the built-in SQL Server
+    /// client, as ibcmd-rs 0.2 did; for scripts that still pass it.
+    #[arg(long)]
+    pub sqlcmd: Option<PathBuf>,
     /// Required confirmation: delete existing ConfigSave rows first.
     #[arg(long)]
     pub replace_config_save: bool,
@@ -3774,8 +3823,10 @@ pub struct MssqlStageLanguageObjectArgs {
     /// Root folder with full XML sources, used to resolve metadata references.
     #[arg(long)]
     pub source_root: Option<PathBuf>,
-    #[command(flatten)]
-    pub backend: StageSqlOptions,
+    /// Run this sqlcmd.exe (and bcp.exe) instead of the built-in SQL Server
+    /// client, as ibcmd-rs 0.2 did; for scripts that still pass it.
+    #[arg(long)]
+    pub sqlcmd: Option<PathBuf>,
     /// Required confirmation: delete existing ConfigSave rows first.
     #[arg(long)]
     pub replace_config_save: bool,
@@ -3801,8 +3852,10 @@ pub struct MssqlStageStyleItemObjectArgs {
     /// Root folder with full XML sources, used to resolve metadata references.
     #[arg(long)]
     pub source_root: Option<PathBuf>,
-    #[command(flatten)]
-    pub backend: StageSqlOptions,
+    /// Run this sqlcmd.exe (and bcp.exe) instead of the built-in SQL Server
+    /// client, as ibcmd-rs 0.2 did; for scripts that still pass it.
+    #[arg(long)]
+    pub sqlcmd: Option<PathBuf>,
     /// Required confirmation: delete existing ConfigSave rows first.
     #[arg(long)]
     pub replace_config_save: bool,
@@ -3828,8 +3881,10 @@ pub struct MssqlStageStyleObjectArgs {
     /// Root folder with full XML sources, used to resolve metadata references.
     #[arg(long)]
     pub source_root: Option<PathBuf>,
-    #[command(flatten)]
-    pub backend: StageSqlOptions,
+    /// Run this sqlcmd.exe (and bcp.exe) instead of the built-in SQL Server
+    /// client, as ibcmd-rs 0.2 did; for scripts that still pass it.
+    #[arg(long)]
+    pub sqlcmd: Option<PathBuf>,
     /// Required confirmation: delete existing ConfigSave rows first.
     #[arg(long)]
     pub replace_config_save: bool,
@@ -3855,8 +3910,10 @@ pub struct MssqlStageBotObjectArgs {
     /// Root folder with full XML sources, used to resolve metadata references.
     #[arg(long)]
     pub source_root: Option<PathBuf>,
-    #[command(flatten)]
-    pub backend: StageSqlOptions,
+    /// Run this sqlcmd.exe (and bcp.exe) instead of the built-in SQL Server
+    /// client, as ibcmd-rs 0.2 did; for scripts that still pass it.
+    #[arg(long)]
+    pub sqlcmd: Option<PathBuf>,
     /// Required confirmation: delete existing ConfigSave rows first.
     #[arg(long)]
     pub replace_config_save: bool,
@@ -3882,8 +3939,10 @@ pub struct MssqlStageDocumentNumeratorObjectArgs {
     /// Root folder with full XML sources, used to resolve metadata references.
     #[arg(long)]
     pub source_root: Option<PathBuf>,
-    #[command(flatten)]
-    pub backend: StageSqlOptions,
+    /// Run this sqlcmd.exe (and bcp.exe) instead of the built-in SQL Server
+    /// client, as ibcmd-rs 0.2 did; for scripts that still pass it.
+    #[arg(long)]
+    pub sqlcmd: Option<PathBuf>,
     /// Required confirmation: delete existing ConfigSave rows first.
     #[arg(long)]
     pub replace_config_save: bool,
@@ -3909,8 +3968,10 @@ pub struct MssqlStageIntegrationServiceObjectArgs {
     /// Root folder with full XML sources, used to resolve metadata references.
     #[arg(long)]
     pub source_root: Option<PathBuf>,
-    #[command(flatten)]
-    pub backend: StageSqlOptions,
+    /// Run this sqlcmd.exe (and bcp.exe) instead of the built-in SQL Server
+    /// client, as ibcmd-rs 0.2 did; for scripts that still pass it.
+    #[arg(long)]
+    pub sqlcmd: Option<PathBuf>,
     /// Required confirmation: delete existing ConfigSave rows first.
     #[arg(long)]
     pub replace_config_save: bool,
@@ -3936,8 +3997,10 @@ pub struct MssqlStageSequenceObjectArgs {
     /// Root folder with full XML sources, used to resolve metadata references.
     #[arg(long)]
     pub source_root: Option<PathBuf>,
-    #[command(flatten)]
-    pub backend: StageSqlOptions,
+    /// Run this sqlcmd.exe (and bcp.exe) instead of the built-in SQL Server
+    /// client, as ibcmd-rs 0.2 did; for scripts that still pass it.
+    #[arg(long)]
+    pub sqlcmd: Option<PathBuf>,
     /// Required confirmation: delete existing ConfigSave rows first.
     #[arg(long)]
     pub replace_config_save: bool,
@@ -3963,8 +4026,10 @@ pub struct MssqlStageWSReferenceObjectArgs {
     /// Root folder with full XML sources, used to resolve metadata references.
     #[arg(long)]
     pub source_root: Option<PathBuf>,
-    #[command(flatten)]
-    pub backend: StageSqlOptions,
+    /// Run this sqlcmd.exe (and bcp.exe) instead of the built-in SQL Server
+    /// client, as ibcmd-rs 0.2 did; for scripts that still pass it.
+    #[arg(long)]
+    pub sqlcmd: Option<PathBuf>,
     /// Required confirmation: delete existing ConfigSave rows first.
     #[arg(long)]
     pub replace_config_save: bool,
@@ -3990,8 +4055,10 @@ pub struct MssqlStageTaskObjectArgs {
     /// Root folder with full XML sources, used to resolve metadata references.
     #[arg(long)]
     pub source_root: Option<PathBuf>,
-    #[command(flatten)]
-    pub backend: StageSqlOptions,
+    /// Run this sqlcmd.exe (and bcp.exe) instead of the built-in SQL Server
+    /// client, as ibcmd-rs 0.2 did; for scripts that still pass it.
+    #[arg(long)]
+    pub sqlcmd: Option<PathBuf>,
     /// Required confirmation: delete existing ConfigSave rows first.
     #[arg(long)]
     pub replace_config_save: bool,
@@ -4017,8 +4084,10 @@ pub struct MssqlStageSubsystemObjectArgs {
     /// Root folder with full XML sources, used to resolve metadata references.
     #[arg(long)]
     pub source_root: Option<PathBuf>,
-    #[command(flatten)]
-    pub backend: StageSqlOptions,
+    /// Run this sqlcmd.exe (and bcp.exe) instead of the built-in SQL Server
+    /// client, as ibcmd-rs 0.2 did; for scripts that still pass it.
+    #[arg(long)]
+    pub sqlcmd: Option<PathBuf>,
     /// Required confirmation: delete existing ConfigSave rows first.
     #[arg(long)]
     pub replace_config_save: bool,
@@ -4044,8 +4113,10 @@ pub struct MssqlStageCommandGroupObjectArgs {
     /// Root folder with full XML sources, used to resolve metadata references.
     #[arg(long)]
     pub source_root: Option<PathBuf>,
-    #[command(flatten)]
-    pub backend: StageSqlOptions,
+    /// Run this sqlcmd.exe (and bcp.exe) instead of the built-in SQL Server
+    /// client, as ibcmd-rs 0.2 did; for scripts that still pass it.
+    #[arg(long)]
+    pub sqlcmd: Option<PathBuf>,
     /// Required confirmation: delete existing ConfigSave rows first.
     #[arg(long)]
     pub replace_config_save: bool,
@@ -4071,8 +4142,10 @@ pub struct MssqlStageEnumObjectArgs {
     /// Root folder with full XML sources, used to resolve metadata references.
     #[arg(long)]
     pub source_root: Option<PathBuf>,
-    #[command(flatten)]
-    pub backend: StageSqlOptions,
+    /// Run this sqlcmd.exe (and bcp.exe) instead of the built-in SQL Server
+    /// client, as ibcmd-rs 0.2 did; for scripts that still pass it.
+    #[arg(long)]
+    pub sqlcmd: Option<PathBuf>,
     /// Required confirmation: delete existing ConfigSave rows first.
     #[arg(long)]
     pub replace_config_save: bool,
@@ -4098,8 +4171,10 @@ pub struct MssqlStageDocumentObjectArgs {
     /// Root folder with full XML sources, used to resolve metadata references.
     #[arg(long)]
     pub source_root: Option<PathBuf>,
-    #[command(flatten)]
-    pub backend: StageSqlOptions,
+    /// Run this sqlcmd.exe (and bcp.exe) instead of the built-in SQL Server
+    /// client, as ibcmd-rs 0.2 did; for scripts that still pass it.
+    #[arg(long)]
+    pub sqlcmd: Option<PathBuf>,
     /// Required confirmation: delete existing ConfigSave rows first.
     #[arg(long)]
     pub replace_config_save: bool,
@@ -4125,8 +4200,10 @@ pub struct MssqlStageFilterCriteriaObjectArgs {
     /// Root folder with full XML sources, used to resolve metadata references.
     #[arg(long)]
     pub source_root: Option<PathBuf>,
-    #[command(flatten)]
-    pub backend: StageSqlOptions,
+    /// Run this sqlcmd.exe (and bcp.exe) instead of the built-in SQL Server
+    /// client, as ibcmd-rs 0.2 did; for scripts that still pass it.
+    #[arg(long)]
+    pub sqlcmd: Option<PathBuf>,
     /// Required confirmation: delete existing ConfigSave rows first.
     #[arg(long)]
     pub replace_config_save: bool,
@@ -4152,8 +4229,10 @@ pub struct MssqlStageAccountingRegisterObjectArgs {
     /// Root folder with full XML sources, used to resolve metadata references.
     #[arg(long)]
     pub source_root: Option<PathBuf>,
-    #[command(flatten)]
-    pub backend: StageSqlOptions,
+    /// Run this sqlcmd.exe (and bcp.exe) instead of the built-in SQL Server
+    /// client, as ibcmd-rs 0.2 did; for scripts that still pass it.
+    #[arg(long)]
+    pub sqlcmd: Option<PathBuf>,
     /// Required confirmation: delete existing ConfigSave rows first.
     #[arg(long)]
     pub replace_config_save: bool,
@@ -4179,8 +4258,10 @@ pub struct MssqlStageAccumulationRegisterObjectArgs {
     /// Root folder with full XML sources, used to resolve metadata references.
     #[arg(long)]
     pub source_root: Option<PathBuf>,
-    #[command(flatten)]
-    pub backend: StageSqlOptions,
+    /// Run this sqlcmd.exe (and bcp.exe) instead of the built-in SQL Server
+    /// client, as ibcmd-rs 0.2 did; for scripts that still pass it.
+    #[arg(long)]
+    pub sqlcmd: Option<PathBuf>,
     /// Required confirmation: delete existing ConfigSave rows first.
     #[arg(long)]
     pub replace_config_save: bool,
@@ -4206,8 +4287,10 @@ pub struct MssqlStageCalculationRegisterObjectArgs {
     /// Root folder with full XML sources, used to resolve metadata references.
     #[arg(long)]
     pub source_root: Option<PathBuf>,
-    #[command(flatten)]
-    pub backend: StageSqlOptions,
+    /// Run this sqlcmd.exe (and bcp.exe) instead of the built-in SQL Server
+    /// client, as ibcmd-rs 0.2 did; for scripts that still pass it.
+    #[arg(long)]
+    pub sqlcmd: Option<PathBuf>,
     /// Required confirmation: delete existing ConfigSave rows first.
     #[arg(long)]
     pub replace_config_save: bool,
@@ -4233,8 +4316,10 @@ pub struct MssqlStageChartOfCharacteristicTypesObjectArgs {
     /// Root folder with full XML sources, used to resolve metadata references.
     #[arg(long)]
     pub source_root: Option<PathBuf>,
-    #[command(flatten)]
-    pub backend: StageSqlOptions,
+    /// Run this sqlcmd.exe (and bcp.exe) instead of the built-in SQL Server
+    /// client, as ibcmd-rs 0.2 did; for scripts that still pass it.
+    #[arg(long)]
+    pub sqlcmd: Option<PathBuf>,
     /// Required confirmation: delete existing ConfigSave rows first.
     #[arg(long)]
     pub replace_config_save: bool,
@@ -4260,8 +4345,10 @@ pub struct MssqlStageChartOfAccountsObjectArgs {
     /// Root folder with full XML sources, used to resolve metadata references.
     #[arg(long)]
     pub source_root: Option<PathBuf>,
-    #[command(flatten)]
-    pub backend: StageSqlOptions,
+    /// Run this sqlcmd.exe (and bcp.exe) instead of the built-in SQL Server
+    /// client, as ibcmd-rs 0.2 did; for scripts that still pass it.
+    #[arg(long)]
+    pub sqlcmd: Option<PathBuf>,
     /// Required confirmation: delete existing ConfigSave rows first.
     #[arg(long)]
     pub replace_config_save: bool,
@@ -4287,8 +4374,10 @@ pub struct MssqlStageChartOfCalculationTypesObjectArgs {
     /// Root folder with full XML sources, used to resolve metadata references.
     #[arg(long)]
     pub source_root: Option<PathBuf>,
-    #[command(flatten)]
-    pub backend: StageSqlOptions,
+    /// Run this sqlcmd.exe (and bcp.exe) instead of the built-in SQL Server
+    /// client, as ibcmd-rs 0.2 did; for scripts that still pass it.
+    #[arg(long)]
+    pub sqlcmd: Option<PathBuf>,
     /// Required confirmation: delete existing ConfigSave rows first.
     #[arg(long)]
     pub replace_config_save: bool,
@@ -4314,8 +4403,10 @@ pub struct MssqlStageChartOfCalculationRegistersObjectArgs {
     /// Root folder with full XML sources, used to resolve metadata references.
     #[arg(long)]
     pub source_root: Option<PathBuf>,
-    #[command(flatten)]
-    pub backend: StageSqlOptions,
+    /// Run this sqlcmd.exe (and bcp.exe) instead of the built-in SQL Server
+    /// client, as ibcmd-rs 0.2 did; for scripts that still pass it.
+    #[arg(long)]
+    pub sqlcmd: Option<PathBuf>,
     /// Required confirmation: delete existing ConfigSave rows first.
     #[arg(long)]
     pub replace_config_save: bool,
@@ -4341,8 +4432,10 @@ pub struct MssqlStageCommonCommandObjectArgs {
     /// Root folder with full XML sources, used to resolve metadata references.
     #[arg(long)]
     pub source_root: Option<PathBuf>,
-    #[command(flatten)]
-    pub backend: StageSqlOptions,
+    /// Run this sqlcmd.exe (and bcp.exe) instead of the built-in SQL Server
+    /// client, as ibcmd-rs 0.2 did; for scripts that still pass it.
+    #[arg(long)]
+    pub sqlcmd: Option<PathBuf>,
     /// Required confirmation: delete existing ConfigSave rows first.
     #[arg(long)]
     pub replace_config_save: bool,
@@ -4368,8 +4461,10 @@ pub struct MssqlStageCommonFormObjectArgs {
     /// Root folder with full XML sources, used to resolve metadata references.
     #[arg(long)]
     pub source_root: Option<PathBuf>,
-    #[command(flatten)]
-    pub backend: StageSqlOptions,
+    /// Run this sqlcmd.exe (and bcp.exe) instead of the built-in SQL Server
+    /// client, as ibcmd-rs 0.2 did; for scripts that still pass it.
+    #[arg(long)]
+    pub sqlcmd: Option<PathBuf>,
     /// Required confirmation: delete existing ConfigSave rows first.
     #[arg(long)]
     pub replace_config_save: bool,
@@ -4395,8 +4490,10 @@ pub struct MssqlStageCommonPictureObjectArgs {
     /// Root folder with full XML sources, used to resolve metadata references.
     #[arg(long)]
     pub source_root: Option<PathBuf>,
-    #[command(flatten)]
-    pub backend: StageSqlOptions,
+    /// Run this sqlcmd.exe (and bcp.exe) instead of the built-in SQL Server
+    /// client, as ibcmd-rs 0.2 did; for scripts that still pass it.
+    #[arg(long)]
+    pub sqlcmd: Option<PathBuf>,
     /// Required confirmation: delete existing ConfigSave rows first.
     #[arg(long)]
     pub replace_config_save: bool,
@@ -4422,8 +4519,10 @@ pub struct MssqlStageCommonTemplateObjectArgs {
     /// Root folder with full XML sources, used to resolve metadata references.
     #[arg(long)]
     pub source_root: Option<PathBuf>,
-    #[command(flatten)]
-    pub backend: StageSqlOptions,
+    /// Run this sqlcmd.exe (and bcp.exe) instead of the built-in SQL Server
+    /// client, as ibcmd-rs 0.2 did; for scripts that still pass it.
+    #[arg(long)]
+    pub sqlcmd: Option<PathBuf>,
     /// Required confirmation: delete existing ConfigSave rows first.
     #[arg(long)]
     pub replace_config_save: bool,
@@ -4438,47 +4537,6 @@ pub struct MssqlStageCommonTemplateObjectArgs {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn chart_series_names_parse_typed_values_default_and_refuse_unknown() {
-        use crate::mssql_dump::MoxelChartSeriesAutomaticName as Policy;
-        for (value, expected) in [
-            (None, Policy::Stored),
-            (Some("stored"), Policy::Stored),
-            (Some("russian"), Policy::Russian),
-            (Some("english"), Policy::RepublishedInEnglish),
-        ] {
-            let mut command = vec![
-                "ibcmd-rs",
-                "mssql-dump-config",
-                "--database",
-                "lab",
-                "--output-dir",
-                "out",
-            ];
-            if let Some(value) = value {
-                command.extend(["--chart-series-names", value]);
-            }
-            let Commands::MssqlDumpConfig(args) = Cli::try_parse_from(command).unwrap().command
-            else {
-                panic!("wrong command");
-            };
-            assert_eq!(args.chart_series_names, expected);
-        }
-        assert!(
-            Cli::try_parse_from([
-                "ibcmd-rs",
-                "mssql-dump-config",
-                "--database",
-                "lab",
-                "--output-dir",
-                "out",
-                "--chart-series-names",
-                "automatic"
-            ])
-            .is_err()
-        );
-    }
 
     #[test]
     fn parses_exchange_plan_stage_command() {
@@ -5960,7 +6018,6 @@ mod tests {
 
         match cli.command {
             Commands::MssqlStageCommonModuleObject(args) => {
-                assert!(!args.backend.trust_server_certificate);
                 assert_eq!(args.server, "sql03");
                 assert_eq!(args.sql_user.as_deref(), Some("module-user"));
                 assert_eq!(args.sql_pwd.as_deref(), Some("module-secret"));
@@ -5982,7 +6039,6 @@ mod tests {
         let cli = Cli::parse_from([
             "ibcmd-rs",
             "mssql-stage-task-object",
-            "--trust-server-certificate",
             "--database",
             "TestDb",
             "--xml",
@@ -5993,7 +6049,6 @@ mod tests {
 
         match cli.command {
             Commands::MssqlStageTaskObject(args) => {
-                assert!(args.backend.trust_server_certificate);
                 assert_eq!(args.database, "TestDb");
                 assert_eq!(args.xml, PathBuf::from(r"Tasks\ЗадачаИсполнителя.xml"));
                 assert!(args.replace_config_save);
@@ -6452,10 +6507,13 @@ mod tests {
         };
         assert_eq!(args.source_dir, PathBuf::from("source-tree"));
         assert_eq!(args.output, PathBuf::from("configuration.cf"));
-        assert_eq!(args.source_version, InfobaseConfigSourceVersion::V2_21);
+        assert_eq!(
+            args.requested_version,
+            Some(InfobaseConfigSourceVersion::V2_21)
+        );
         assert_eq!(args.target_profile, "platform-next");
         assert_eq!(args.profile_dir, Some(PathBuf::from("profiles-local")));
-        assert_eq!(args.revision, Some(CfRevision::Format15));
+        assert_eq!(args.revision, CfRevision::Format15);
         assert_eq!(args.storage_version, 7);
         assert_eq!(args.page_size, Some(1024));
         assert_eq!(args.reserved, 3);

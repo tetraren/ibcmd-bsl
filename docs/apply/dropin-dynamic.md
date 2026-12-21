@@ -27,9 +27,8 @@ still required before expanding or closing #347. That first-wave checkpoint did 
 implement pending-overlay import -> force -> repeat or Params `.si` collection.
 The measured bounded extension is described below; active-session acceptance remains open.
 The profile change adds only `mssql.config.apply.dynamic`:
-8.3.27.2214 supported; exact 8.5.1.1150 initially admitted the existing
-CommonModule cohort described below. Current admission also includes the separately
-measured initial module-only CommonForm cohort. Existing 0.4 capabilities stay as released.
+8.3.27.2214 supported; exact 8.5.1.1150 now admits only the initial existing
+CommonModule cohort described below. Existing 0.4 capabilities stay as released.
 
 ## Exact 8.5.1.1150 — initial CommonModule generation
 
@@ -41,22 +40,12 @@ container with unchanged info and genuinely changed UTF-8 text. The opaque root
 may re-stamp only its measured final sixteen bytes. The configuration has no
 pending history, markers, deletion list or aliases, and its three touched
 registrations must retain the measured NULL-message/existing-file-list shape.
-For an existing CommonModule there is also a [measured case without exchange plans](../../openspec/changes/allow-initial-85-module-without-exchange-plans/evidence.md).
-It requires a byte-identical descriptor and an explicitly empty ExchangePlan
-collection. Both planning and publication require sysadmin with VIEW ANY
-DEFINITION and no objects named `_ConfigChngR`, `_ConfigChngR_ExtProps` or
-starting with `_Node` in the target database. A partial schema fails closed.
 All row, history, registration and stage guards run before publication.
 
-The subsequent [CommonForm native/own evidence](evidence/platform85/initial-common-form-2026-10-01.md)
-admits the same initial five-row stage for a module-only edit of an existing
-managed CommonForm with the measured V4/layout59 container; the complete inflated
-nonmodule tuple must remain unchanged. Other 8.5 builds, repeated generations,
-nested forms, other form parts, dynamic extension publication, structural changes,
+Other 8.5 builds, repeated generations, forms, extensions, structural changes,
 SI collection and standalone ONLINE/LIVE/WORKER activation remain unsupported.
-`--dynamic=force` remains explicit; `auto`, `disable` and noninteractive `prompt`
-use the exclusive route (interactive `prompt` has the guarded choice below).
-SQL-only commands verify storage against the declared
+`--dynamic=force` remains explicit; `auto`, `prompt` and `disable` keep their
+exclusive semantics. SQL-only commands verify storage against the declared
 profile; the exact executable build remains the caller's claim. Native/session
 acceptance used independently verified 8.5.1.1150 binaries in a fresh private
 cluster. Old sessions retaining A and new sessions reading B do not prove
@@ -108,11 +97,7 @@ checkpoint does not enable its fold of the newly collected Params SI shape.
 
 ## 1. What each value of `--dynamic` does
 
-### SQL-guard interactive fallback
-
-The [Windows direct-mode comparison](evidence/dropin-dynamic/direct-2342.md)
-measures all four modes, held SQL connections and terminal choices against
-a five-row CommonModule stage. Standalone acceptance is tracked separately.
+### SQL-guard interactive fallback (new source checkpoint; runtime acceptance pending)
 
 The preserved direct-mode native cases `auto1`, `prompt1` and `term1`
 ([design](dropin-dynamic-design.md), section 2) remain the basis for noninteractive
@@ -169,9 +154,7 @@ The platform's `force` publishes whatever `ConfigSave` holds as an overlay, a re
 (`evidence/dropin-dynamic/acceptance.md`, section 6). This apply publishes a **small delta stage** and refuses the rest,
 with the reasons named:
 
-1. **Size:** at most 509 rows, 32 MiB, 16 MiB a row, one part each (the online engine's limits, `mssql_main_activation`).
-   The native 8.3.27.2342 control published 253 changed module bodies, their 253 unchanged descriptors, and three
-   service rows in one generation.
+1. **Size:** at most 128 rows, 32 MiB, 16 MiB a row, one part each (the online engine's limits, `mssql_main_activation`).
    The stage of this program's own `infobase config import` is a delta since #395 (4 rows for a one-line change of a module
    on a clean base, 7 on a base with a pending online update), as is a stage made by the source-driven route
    (`mssql-stage-source-objects --per-row`) or by the platform's partial import. A whole-tree stage (9 521 rows) is refused
@@ -180,11 +163,11 @@ with the reasons named:
    carries is accepted only for the exact measured pending inventory above. Unknown or structural
    removals remain refused; the September refusal in `acceptance.md`, section 7 is historical.
 2. **A generation is made of** `root`, `version` and `versions`; `root` and `version` must have the text of the active rows.
-3. **Every other row** belongs to an existing, admitted body role. This includes common modules and common forms,
-   the measured object and manager modules, managed forms of typed existing owners, and the measured text, spreadsheet and HTML
-   templates. The configuration root and existing parent descriptor establish ownership of nested forms and templates.
-   An unchanged help row may accompany an admitted form. A changed help row, a new object, an unknown body role or
-   a structural `deleted` list refuses the stage.
+3. **Every other row** is the descriptor or the `.0` body of a **common module or common form** that already exists (the
+   kinds a session was measured with, `online-activation.md` section 4; the kind is read from the configuration row the
+   `root` row names). Only unchanged-text CommonForm `.1` HELP may accompany the body. A row of another kind,
+   a new object, a changed `.1` body, a structural `deleted` list, a name that is not an object's:
+   refused. More kinds are #345's, after they are measured with sessions.
 4. **A descriptor is published only unchanged in text** (compared with the row the configuration is read from now: an
    alias of an earlier generation counts). A change of an object's properties is not dynamic here.
 5. **The restructure check** (`ApplyCheckGate`) finds no restructuring. It is asked last, only for a stage nothing else
@@ -200,8 +183,7 @@ Nothing of this needs exclusive access, and none of it is asked for.
 
 ## 3. How it is built
 
-`crates/ibcmd-config-apply/src/mssql_config_apply/dynamic.rs` (formerly `src/mssql_config_apply/dynamic.rs`) plans and runs;
-it writes no row itself.
+`src/mssql_config_apply/dynamic.rs` plans and runs; it writes no row itself.
 
 * **The transition** is the online engine's (`mssql_main_activation`, mode `online`, unchanged): an application lock, the
   exact-stage and exact-active assertions, the alias rows and markers, `root` and `version` replaced in place, the
@@ -244,9 +226,9 @@ it writes no row itself.
   is open keeps its generation (measured for both), a new one reads the new generation.
 * **8.5 outside the exact initial CommonModule cohort above**, and **8.3.27.1989**.
 * **A stage of the platform's own import** (removals, structure): `требуется штатный config apply`.
-* **The overlay grows** with every generation. The stage and pending `Config` inventory are limited to 509 rows and
-  32 MiB. The `Params` inventory retains its separate 128-row limit. The historical growth warning remains.
-  Native exclusive apply settles databases with collected `Params` aliases.
+* **The overlay grows** with every generation. Stage and service inventories retain strict 128-row/32-MiB bounds;
+  this checkpoint does not promise an unlimited number of pending generations. The historical growth warning remains.
+  Native exclusive apply is the settlement route; this binary's exclusive guard still refuses collected Params aliases.
 
 ## 5. Findings for the apply track
 

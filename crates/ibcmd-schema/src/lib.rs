@@ -6,30 +6,13 @@
 
 #![forbid(unsafe_code)]
 
-pub mod characteristics;
-pub mod command_service_cache;
-pub mod common_resource;
 pub mod configuration_mobile;
 pub mod configuration_rights;
 pub mod configuration_root;
 pub mod configuration_v85_projection;
-pub mod dcs_parameter_names;
-pub mod defined_type;
-pub mod descriptor_values;
-pub mod event_subscription;
-pub mod extension_registry;
-pub mod extension_schema;
 pub mod external_artifact;
 pub mod external_data_source;
-pub mod external_data_source_children;
 pub mod external_named;
-pub mod form_source_defaults;
-pub mod graphical_scheme;
-pub mod interface;
-pub mod role_rights;
-pub mod service_relations;
-pub mod spreadsheet_value_list;
-pub mod subsystem_service_cache;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -42,151 +25,6 @@ use serde::de::{Error as DeError, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
-
-/// Native UUID-valued source text accepts the parser's standard spellings.
-pub fn source_uuid_is_nil(value: &str) -> bool {
-    Uuid::parse_str(value.trim()).is_ok_and(|uuid| uuid.is_nil())
-}
-
-/// Settings pictures in a 2.21 DCS template use one companion file per
-/// observed PNG. Multiple references to the same picture share that file.
-pub const DCS_PICTURE_PNG_FILE: &str = "value.png";
-pub const DCS_INLINE_PICTURE_NS: &str = "http://v8.1c.ru/8.1/data/ui";
-pub const DCS_PICTURE_PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
-pub const DCS_NONTRANSPARENT_ATTRIBUTE: &str = " t=\"false\"";
-
-pub fn dcs_readable_picture_xml(
-    tag: &str,
-    prefix: &str,
-    namespace: &str,
-    reference: &str,
-    transparent: bool,
-) -> String {
-    format!(
-        "<{tag} xmlns:{prefix}=\"{namespace}\" xsi:type=\"{prefix}:Picture\">\r\n\
-         \t<{prefix}:Ref>{reference}</{prefix}:Ref>\r\n\
-         \t<{prefix}:LoadTransparent>{transparent}</{prefix}:LoadTransparent>\r\n\
-         </{tag}>\r\n"
-    )
-}
-
-pub fn dcs_readable_picture_members<'a>(
-    prefix: &str,
-    reference: &'a str,
-    transparency: &str,
-) -> Option<(&'a str, bool)> {
-    let reference = reference
-        .strip_prefix(&format!("<{prefix}:Ref>"))?
-        .strip_suffix(&format!("</{prefix}:Ref>"))?;
-    let transparent = transparency
-        .strip_prefix(&format!("<{prefix}:LoadTransparent>"))?
-        .strip_suffix(&format!("</{prefix}:LoadTransparent>"))?
-        .parse()
-        .ok()?;
-    Some((reference, transparent))
-}
-
-pub fn dcs_picture_ends_line(closing_tag_and_tail: &str, tag: &str) -> bool {
-    closing_tag_and_tail
-        .strip_prefix(&format!("</{tag}>"))
-        .is_some_and(|trailing| trailing.trim().is_empty())
-}
-
-pub fn dcs_inline_picture_xml(tag: &str, base64: &str) -> String {
-    format!("<{tag} xsi:type=\"v8ui:Picture\">{base64}</{tag}>\r\n")
-}
-
-pub fn dcs_nontransparent_picture_xml(tag: &str, reference: &str) -> String {
-    format!("<{tag} xsi:type=\"v8ui:Picture\" t=\"false\" ref=\"{reference}\"/>\r\n")
-}
-
-pub fn dcs_absolute_picture_xml(tag: &str, prefix: &str, namespace: &str) -> String {
-    let [absolute, transparent] = dcs_absolute_picture_members(prefix);
-    format!(
-        "<{tag} xmlns:{prefix}=\"{namespace}\" xsi:type=\"{prefix}:Picture\">\r\n\
-         \t{absolute}\r\n\
-         \t{transparent}\r\n\
-         </{tag}>\r\n"
-    )
-}
-
-pub fn dcs_absolute_picture_members(prefix: &str) -> [String; 2] {
-    [
-        format!("<{prefix}:Abs>{DCS_PICTURE_PNG_FILE}</{prefix}:Abs>"),
-        format!("<{prefix}:LoadTransparent>true</{prefix}:LoadTransparent>"),
-    ]
-}
-
-/// Empty action panels generated in the appended field and table tails by 8.5.
-#[derive(Clone, Copy)]
-pub struct FormGeneratedActionPanel {
-    owner_revision: &'static str,
-    tail_offset: usize,
-    owner_name_slot: usize,
-    kind: u8,
-    suffix: &'static str,
-}
-
-/// Native catalog lists publish both names of an unresolved column.
-pub fn collapse_form_standard_attribute_list_twins(owner_kind: &str) -> bool {
-    owner_kind != "Catalog"
-}
-
-const FORM_GENERATED_ACTION_PANELS: [FormGeneratedActionPanel; 3] = [
-    FormGeneratedActionPanel {
-        owner_revision: "48",
-        tail_offset: 11,
-        owner_name_slot: 6,
-        kind: 10,
-        suffix: "ПанельДействийВыделенныхСтрок",
-    },
-    FormGeneratedActionPanel {
-        owner_revision: "73",
-        tail_offset: 20,
-        owner_name_slot: 5,
-        kind: 10,
-        suffix: "ПанельДействийВыделенныхСтрок",
-    },
-    FormGeneratedActionPanel {
-        owner_revision: "73",
-        tail_offset: 14,
-        owner_name_slot: 5,
-        kind: 11,
-        suffix: "ДействияСтроки",
-    },
-];
-
-impl FormGeneratedActionPanel {
-    pub const RECORD_REVISION: &str = "22";
-    pub const PAYLOAD_SLOT: usize = 2;
-
-    pub fn slots(
-        owner_revision: &str,
-        owner_len: usize,
-        has_common_prefix: bool,
-    ) -> impl Iterator<Item = (usize, usize, Self)> + '_ {
-        FORM_GENERATED_ACTION_PANELS
-            .into_iter()
-            .filter_map(move |panel| {
-                if panel.owner_revision != owner_revision {
-                    return None;
-                }
-                let slot = owner_len.checked_sub(panel.tail_offset)?;
-                let name = panel.owner_name_slot + usize::from(has_common_prefix);
-                Some((slot, name, panel))
-            })
-    }
-
-    /// The record after color and font tuples have been normalized to 8.3.
-    /// The owner name retains its wire quoting and any escaped quotes.
-    pub fn default_payload(self, owner_name: &str) -> Option<String> {
-        let name = owner_name.strip_suffix('"')?;
-        Some(format!(
-            "{{1,0,0,{},{name}{}\",{{1,0}},{{1,0}},0,1,0,0,0,2,2,{{3,4,{{0}}}},{{7,3,0,1,100}},{{0,0,0}},1,{{0,1,0,1}},0,1,0,0,0,3,3,0}}",
-            self.kind, self.suffix
-        ))
-    }
-}
 
 /// The optional direct `ContextMenu` owned exclusively by a serialized
 /// `TextDocumentField`.  The physical adapter supplies the decoded payload so
@@ -755,7 +593,6 @@ impl FormChoiceListItem {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum FormChoiceListValue {
-    EmptyCustomStandardPeriod,
     Boolean(bool),
     Decimal(String),
     /// A date, already in the `xs:dateTime` spelling (`YYYY-MM-DDThh:mm:ss`).
@@ -833,17 +670,6 @@ impl FormChoiceListValue {
     /// shape: their distinction is parser provenance, not XML syntax.
     pub fn wire_shape(&self) -> FormChoiceListValueWireShape<'_> {
         match self {
-            Self::EmptyCustomStandardPeriod => FormChoiceListValueWireShape {
-                xml_opening: Cow::Borrowed(concat!(
-                    "<Value xsi:type=\"v8:StandardPeriod\">\r\n",
-                    "\t<v8:variant xsi:type=\"v8:StandardPeriodVariant\">Custom</v8:variant>\r\n",
-                    "\t<v8:startDate>0001-01-01T00:00:00</v8:startDate>\r\n",
-                    "\t<v8:endDate>0001-01-01T00:00:00</v8:endDate>\r\n",
-                    "</Value>",
-                )),
-                xml_closing: "",
-                text: None,
-            },
             Self::Boolean(value) => FormChoiceListValueWireShape {
                 xml_opening: Cow::Borrowed("<Value xsi:type=\"xs:boolean\">"),
                 xml_closing: "</Value>",
@@ -1061,17 +887,6 @@ where
         {
             FormChoiceListValue::EmptyValueList
         }
-        ("#", [_, class_id, period])
-            if mode.trim() == "1"
-                && class_id.trim() == "2fdc88ec-7c9b-43cd-8ba5-873f043bdd88"
-                && literal_ids_are(type_id, value_id, class_id)
-                && braced_fields_bounded(period, 3)?
-                    .iter()
-                    .map(|s| s.trim())
-                    .eq(["0", "00010101000000", "00010101000000"]) =>
-        {
-            FormChoiceListValue::EmptyCustomStandardPeriod
-        }
         // A design-time value of a platform-defined type.  The value member
         // carries the type identifier and the member ordinal; the item's own
         // type slot either repeats that same identifier or is unset, exactly
@@ -1120,6 +935,18 @@ where
                 && reference_ids_are_set(type_id, value_id)
                 && decimal_is_valid(decimal.trim()) =>
         {
+            FormChoiceListValue::DesignTimeRef(resolve_reference(type_id.trim(), value_id.trim())?)
+        }
+        // A nonempty string can be a cached value of a design-time enum
+        // reference, not a string literal. Native V64 .2490 spells both
+        // records as references to their UUID pair and never prints the cache.
+        // Match the exact legacy revision-0 S carrier and require a
+        // resolvable non-empty pair. Revision 1 has a seventh member and
+        // remains outside this parser's measured physical envelope.
+        ("S", [_, cached])
+            if mode.trim() == "0" && reference_ids_are_set(type_id, value_id) =>
+        {
+            exact_1c_string(cached)?;
             FormChoiceListValue::DesignTimeRef(resolve_reference(type_id.trim(), value_id.trim())?)
         }
         ("B", [_, boolean])
@@ -1740,6 +1567,46 @@ mod form_choice_list_tests {
     }
 
     #[test]
+    fn stock_cached_string_choice_list_resolves_uuid_pair_without_literal_fallback() {
+        let type_key = "218cf837-51d9-4c0b-9ba9-7135f6760785";
+        let a = "539aaabc-ee9c-4308-a451-086a36fe3d00";
+        let b = "f4292ba6-a677-4ebe-9f60-1d3c29145218";
+        let read = |mode: &str, carrier: &str, ty: &str, value: &str| {
+            parse_form_choice_list(
+                &envelope(&item(mode, carrier, ty, value)),
+                FormChoiceListLayoutProfile::RadioButtonOptions,
+                |_| None,
+                |ty, v| match (ty == type_key, v == a, v == b) {
+                    (true, true, false) => Some("Enum.Test.EnumValue.A".to_owned()),
+                    (true, false, true) => Some("Enum.Test.EnumValue.B".to_owned()),
+                    _ => None,
+                },
+                |_, _| None,
+            )
+        };
+        for (physical, key, member) in [
+            (r#"{"S","cached A"}"#, a, "Enum.Test.EnumValue.A"),
+            (r#"{"S","cached ""B"""}"#, b, "Enum.Test.EnumValue.B"),
+            (r#"{"U"}"#, b, "Enum.Test.EnumValue.B"),
+        ] {
+            let item = read("0", physical, type_key, key).unwrap();
+            assert_eq!(item.items()[0].value(), &FormChoiceListValue::DesignTimeRef(member.to_owned()));
+        }
+        let literal = read("1", r#"{"S","cached A"}"#, FORM_CHOICE_LIST_STRING_TYPE_ID, NIL).unwrap();
+        assert_eq!(literal.items()[0].value(), &FormChoiceListValue::String("cached A".to_owned()));
+        for (mode, raw, ty, key) in [
+            ("0", r#"{"S","cached A"}"#, type_key, "aff86d80-56df-41ec-ac9f-cff1122d215d"),
+            ("0", r#"{"S","cached A"}"#, type_key, NIL),
+            ("0", r#"{"S","cached A"}"#, "not-a-uuid", a),
+            ("0", r#"{"S",7}"#, type_key, a),
+            ("0", r#"{"S","cached A",0}"#, type_key, a),
+            ("1", r#"{"S","cached A"}"#, type_key, a),
+        ] {
+            assert!(read(mode, raw, ty, key).is_none(), "{mode} {raw} {ty} {key}");
+        }
+    }
+
+    #[test]
     fn literal_values_admit_their_own_platform_type_in_the_item_type_slot() {
         for (value, own_type_id, expected) in [
             (
@@ -2123,10 +1990,6 @@ where
             let data_path = match link.reference {
                 FormChoiceParameterLinkReference::FormAttribute {
                     attribute_id,
-                    terminal: FormChoiceParameterLinkTerminal::Absent,
-                } if attribute_id == "0" => attribute_id,
-                FormChoiceParameterLinkReference::FormAttribute {
-                    attribute_id,
                     terminal,
                 } => {
                     let attribute_name = resolve_attribute(&attribute_id).ok_or(
@@ -2207,13 +2070,9 @@ where
             else {
                 unreachable!("table links are rejected by the terminal resolver")
             };
-            let data_path = if attribute_id == "0" {
-                attribute_id
-            } else {
-                resolve(&attribute_id, &terminal).ok_or(
-                    FormChoiceParameterLinksParseError::UnresolvedAttribute(attribute_id),
-                )?
-            };
+            let data_path = resolve(&attribute_id, &terminal).ok_or_else(|| {
+                FormChoiceParameterLinksParseError::UnresolvedAttribute(attribute_id.clone())
+            })?;
             Ok(FormChoiceParameterLink::new(
                 link.name,
                 data_path,
@@ -2302,12 +2161,6 @@ where
     primary
         .into_iter()
         .map(|link| {
-            if matches!(&link.reference,
-                FormChoiceParameterLinkReference::FormAttribute { attribute_id, terminal: FormChoiceParameterLinkTerminal::Absent }
-                if attribute_id == "0")
-            {
-                return Ok(FormChoiceParameterLink::new(link.name, "0".into(), link.value_change));
-            }
             let unresolved = match &link.reference {
                 FormChoiceParameterLinkReference::FormAttribute { attribute_id, .. } => {
                     attribute_id.clone()
@@ -2367,13 +2220,7 @@ fn parse_raw_form_choice_parameter_links(
         cursor += 1;
         let reference = match (mode, owner.as_slice()) {
             ("1", [attribute_id]) => FormChoiceParameterLinkReference::FormAttribute {
-                // A single zero path is exported as <DataPath>0</DataPath>.
-                // Owners of two-segment paths still require a positive id.
-                attribute_id: if attribute_id.trim() == "0" {
-                    "0".into()
-                } else {
-                    canonical_positive_id(attribute_id)?
-                },
+                attribute_id: canonical_positive_id(attribute_id)?,
                 terminal: FormChoiceParameterLinkTerminal::Absent,
             },
             ("2", [attribute_id]) => {
@@ -3950,48 +3797,6 @@ mod form_choice_parameters_tests {
             ))
         );
     }
-
-    #[test]
-    fn form_choice_parameter_links_keep_the_stored_zero_path() {
-        let primary = r#"{5006,1,"Filter.Example",1,{0},1}"#;
-        let mirror = r#"{5007,1,"Filter.Example",1,{0},1,"",""}"#;
-        let links =
-            parse_form_choice_parameter_links_with_reference_resolver(primary, mirror, |_| None)
-                .unwrap();
-        assert_eq!(links[0].data_path(), "0");
-        assert_eq!(
-            links[0].value_change(),
-            FormChoiceParameterLinkValueChange::DontChange
-        );
-        assert_eq!(
-            parse_form_choice_parameter_links(primary, mirror, |_| None).unwrap(),
-            links
-        );
-        assert_eq!(
-            parse_form_choice_parameter_links_with_terminal_resolver(primary, mirror, |_, _| None)
-                .unwrap(),
-            links
-        );
-        assert_eq!(
-            parse_form_choice_parameter_links_with_reference_resolver(
-                primary,
-                &mirror.replace("{0}", "{2}"),
-                |_| None
-            ),
-            Err(FormChoiceParameterLinksParseError::MirrorMismatch),
-        );
-        for invalid in [
-            primary.replace("{0}", "{00}"),
-            primary.replace("1,{0}", "2,{0},{-7}"),
-        ] {
-            assert_eq!(
-                parse_form_choice_parameter_links_with_reference_resolver(&invalid, mirror, |_| {
-                    None
-                }),
-                Err(FormChoiceParameterLinksParseError::PrimaryMalformed),
-            );
-        }
-    }
 }
 
 /// Embedded EDT-derived model inventory.
@@ -4315,7 +4120,6 @@ pub fn parse_task_include_help_in_contents_slot(value: &str) -> Option<bool> {
 pub enum TaskDataLockControlMode {
     Managed,
     Automatic,
-    AutomaticAndManaged,
 }
 
 impl TaskDataLockControlMode {
@@ -4323,7 +4127,6 @@ impl TaskDataLockControlMode {
         match self {
             Self::Managed => "Managed",
             Self::Automatic => "Automatic",
-            Self::AutomaticAndManaged => "AutomaticAndManaged",
         }
     }
 }
@@ -4347,7 +4150,6 @@ pub fn parse_task_data_lock_control_mode_slot(value: &str) -> Option<TaskDataLoc
     match value.trim() {
         "0" => Some(TaskDataLockControlMode::Automatic),
         "1" => Some(TaskDataLockControlMode::Managed),
-        "2" => Some(TaskDataLockControlMode::AutomaticAndManaged),
         _ => None,
     }
 }
@@ -4762,23 +4564,6 @@ impl<'a> MetadataDataPath<'a> {
     pub const fn member_name(self) -> &'a str {
         self.member_name
     }
-}
-
-/// The adopted owner families whose children may supply a form binding.
-pub fn form_metadata_owner_family(value: &str) -> Option<GeneratedMetadataOwnerFamily> {
-    let (family, name) = value.split_once('.')?;
-    if name.is_empty() || name.contains('.') {
-        return None;
-    }
-    let family = GeneratedMetadataOwnerFamily::parse(family)?;
-    matches!(
-        family,
-        GeneratedMetadataOwnerFamily::Catalog
-            | GeneratedMetadataOwnerFamily::Document
-            | GeneratedMetadataOwnerFamily::DataProcessor
-            | GeneratedMetadataOwnerFamily::InformationRegister
-    )
-    .then_some(family)
 }
 
 /// Parse one exact metadata data path used by form bindings.
@@ -5900,56 +5685,6 @@ pub const CONFIGURATION_PROPERTIES_EVIDENCED_DEFAULT_BLOCK_SOURCE_SHA256: &str =
 /// that must fail closed instead of calling into this policy.
 pub struct ConfigurationPropertiesEvidencedDefaultBlockPolicy;
 
-/// Adopted configuration property identifiers used in extension headers.
-pub const EXTENSION_DEFAULT_SEARCH_FORM_PROPERTY: &str = "5e3c8a23-7453-4785-a338-2c0d78700e74";
-pub const EXTENSION_DEFAULT_STYLE_PROPERTY: &str = "ac8f7099-e6c4-4a11-aa97-26105d03cfbc";
-pub const EXTENSION_EXTENDED_OBJECT_PROPERTY: &str = "9595ddd6-e72c-47ad-a156-672db811628c";
-
-/// The measured extension-header Notify state belongs to adopted attributes.
-pub fn extension_extended_object_notify_supported(kind: &str) -> bool {
-    kind == "Attribute"
-}
-
-/// An exchange plan's standard attributes may also be characteristic sources.
-pub fn characteristic_source_is_exchange_plan(source: &str) -> bool {
-    source.split('.').next() == Some("ExchangePlan")
-}
-
-/// Defaults evidenced for standard attributes in older source dialects.
-pub fn legacy_standard_attribute_property_default(
-    kind: &str,
-    attribute: Option<&str>,
-    property: &str,
-) -> Option<i64> {
-    if property != "TypeReductionMode" {
-        return None;
-    }
-    match (kind, attribute) {
-        ("Enum", Some("Ref" | "Order")) => Some(0),
-        ("Catalog", Some("Owner")) => Some(2),
-        (
-            "Catalog",
-            Some(
-                "PredefinedDataName" | "Predefined" | "Ref" | "DeletionMark" | "IsFolder"
-                | "Parent" | "Description" | "Code" | "LineNumber",
-            ),
-        ) => Some(0),
-        (
-            "Document"
-            | "DataProcessor"
-            | "Report"
-            | "ExchangePlan"
-            | "ChartOfCharacteristicTypes"
-            | "ChartOfAccounts"
-            | "ChartOfCalculationTypes"
-            | "BusinessProcess"
-            | "Task",
-            Some("LineNumber"),
-        ) => Some(0),
-        _ => None,
-    }
-}
-
 impl ConfigurationPropertiesEvidencedDefaultBlockPolicy {
     /// `ScriptVariant`, verbatim from the sha-bound evidence.
     ///
@@ -5999,16 +5734,6 @@ impl ConfigurationPropertiesEvidencedDefaultBlockPolicy {
         let end = whole
             .find("\t\t\t<DefaultReportForm/>")
             .expect("the evidenced default block always carries DefaultReportForm");
-        &whole[..end]
-    }
-
-    /// `DynamicListsUserSettingsStorage` and `URLExternalDataStorage`, before
-    /// `<Content>`.
-    pub fn storage_before_content_segment(&self) -> &'static str {
-        let whole = self.storage_and_content_segment();
-        let end = whole
-            .find("\t\t\t<Content/>")
-            .expect("the evidenced default block always carries Content");
         &whole[..end]
     }
 
@@ -6096,31 +5821,6 @@ impl ConfigurationPropertiesEvidencedDefaultBlockPolicy {
     /// writer's own (already-correct) `CompatibilityMode`.
     pub fn default_constants_form_segment(&self) -> &'static str {
         "\t\t\t<DefaultConstantsForm/>\r\n"
-    }
-
-    /// `DataLockControlMode` (tuple field 17): single ASCII digit proven
-    /// against native `8.3.27.2214` (`{68,...}`) and `8.5.1.1529` (`{76,...}`):
-    /// `'0'` = `Automatic`, `'1'` = `Managed` (platform default), `'2'` =
-    /// `AutomaticAndManaged`. Any other byte must fail closed.
-    pub fn data_lock_control_mode_xml(&self, digit: u8) -> Option<&'static str> {
-        match digit {
-            b'0' => Some("Automatic"),
-            b'1' => Some("Managed"),
-            b'2' => Some("AutomaticAndManaged"),
-            _ => None,
-        }
-    }
-
-    /// `ObjectAutonumerationMode` (tuple field 19): single ASCII digit proven
-    /// against native `8.3.27.2214` (`{68,...}`) and `8.5.1.1529` (`{76,...}`):
-    /// `'0'` = `AutoFree`, `'1'` = `NotAutoFree` (platform default). Any other
-    /// byte must fail closed.
-    pub fn object_autonumeration_mode_xml(&self, digit: u8) -> Option<&'static str> {
-        match digit {
-            b'0' => Some("AutoFree"),
-            b'1' => Some("NotAutoFree"),
-            _ => None,
-        }
     }
 
     /// `IncludeHelpInContents` (config-body tuple offset 428): single ASCII
@@ -6267,23 +5967,16 @@ impl ConfigurationPropertiesEvidencedDefaultBlockPolicy {
         32
     }
 
-    /// Tuple field of `<DataLockControlMode>` (`0` = `Automatic`, `1` =
-    /// `Managed`, `2` = `AutomaticAndManaged`), proven on both `8.3.27.2214`
-    /// and `8.5.1.1529`.
-    pub fn data_lock_control_mode_tuple_field(&self) -> usize {
-        17
+    /// CommonForm UUID in the 8.3.27.2490 and 8.5.1.1343 native matrix.
+    pub fn default_dynamic_list_settings_form_tuple_field(&self) -> usize {
+        35
     }
 
-    /// Tuple field of `<ObjectAutonumerationMode>` (`0` = `AutoFree`, `1` =
-    /// `NotAutoFree`), proven on both `8.3.27.2214` and `8.5.1.1529`.
-    pub fn object_autonumeration_mode_tuple_field(&self) -> usize {
-        19
-    }
-
-    /// Tuple field of `<Content>` (`{0,<count>,...}` design-time reference
-    /// list), proven on both `8.3.27.2214` and `8.5.1.1529`.
-    pub fn content_tuple_field(&self) -> usize {
-        27
+    /// Tuple field of `<DefaultSearchForm>`: 1Cv8 carries the design-time
+    /// uuid of `CommonForm.ФормаПоиска` there and prints it; the clean-room
+    /// fixture `search_form` (8.3.27.2214) pins it again.
+    pub fn default_search_form_tuple_field(&self) -> usize {
+        37
     }
 
     /// Tuple fields of the 61-field Configuration `<Properties>` tuple that
@@ -6291,13 +5984,13 @@ impl ConfigurationPropertiesEvidencedDefaultBlockPolicy {
     /// assumed -- only by requiring byte identity with the evidenced
     /// all-default reference. Everything not listed here is either decoded
     /// from its own coordinate (fields
-    /// 1..8, 10, 13, 14, 15, 16, 17, 19, 22..33, 36..39, 41, 43, 53, 59) or
+    /// 1..8, 10, 13, 14, 15, 16, 22..26, 28..33, 35..39, 41, 43, 53, 59) or
     /// carries no `<Properties>` output at all (fields 12, 40 and 51 -- see
     /// [`Self::tuple_fields_without_properties_output`]).
     pub fn unproven_tuple_fields(&self) -> &'static [usize] {
         &[
-            0, 9, 11, 18, 20, 21, 34, 35, 42, 44, 45, 46, 47, 48, 49, 50, 52, 54, 55, 56, 57, 58,
-            60,
+            0, 9, 11, 17, 18, 19, 20, 21, 27, 34, 42, 44, 45, 46, 47, 48, 49, 50, 52, 54, 55,
+            56, 57, 58, 60,
         ]
     }
 
@@ -6317,16 +6010,6 @@ impl ConfigurationPropertiesEvidencedDefaultBlockPolicy {
     /// mis-emitted rather than refused.
     pub fn tuple_fields_without_properties_output(&self) -> &'static [usize] {
         &[12, 40, 51]
-    }
-
-    /// Inverse of [`Self::data_lock_control_mode_xml`].
-    pub fn data_lock_control_mode_digit(&self, xml: &str) -> Option<u8> {
-        invert(xml, |digit| self.data_lock_control_mode_xml(digit))
-    }
-
-    /// Inverse of [`Self::object_autonumeration_mode_xml`].
-    pub fn object_autonumeration_mode_digit(&self, xml: &str) -> Option<u8> {
-        invert(xml, |digit| self.object_autonumeration_mode_xml(digit))
     }
 
     /// Inverse of [`Self::include_help_in_contents_xml`].
@@ -14678,13 +14361,6 @@ mod configuration_properties_evidenced_default_block_policy_tests {
         assert!(mobile.starts_with("\t\t\t<UsedMobileApplicationFunctionalities>\r\n"));
         assert!(mobile.ends_with("\t\t\t</UsedMobileApplicationFunctionalities>\r\n"));
         assert_eq!(mobile.matches("<app:functionality>\r\n").count(), 38);
-        assert_eq!(
-            policy.storage_and_content_segment(),
-            format!(
-                "{}\t\t\t<Content/>\r\n",
-                policy.storage_before_content_segment()
-            )
-        );
         assert_eq!(format!("{head}{report_forms}{middle}{mobile}{tail}"), whole);
     }
 
@@ -14772,22 +14448,6 @@ mod configuration_properties_evidenced_default_block_policy_tests {
     #[test]
     fn typed_field_maps_are_fail_closed() {
         let policy = configuration_properties_evidenced_default_block_policy();
-        assert_eq!(policy.data_lock_control_mode_xml(b'0'), Some("Automatic"));
-        assert_eq!(policy.data_lock_control_mode_xml(b'1'), Some("Managed"));
-        assert_eq!(
-            policy.data_lock_control_mode_xml(b'2'),
-            Some("AutomaticAndManaged")
-        );
-        assert_eq!(policy.data_lock_control_mode_xml(b'3'), None);
-        assert_eq!(
-            policy.object_autonumeration_mode_xml(b'0'),
-            Some("AutoFree")
-        );
-        assert_eq!(
-            policy.object_autonumeration_mode_xml(b'1'),
-            Some("NotAutoFree")
-        );
-        assert_eq!(policy.object_autonumeration_mode_xml(b'2'), None);
         assert_eq!(policy.include_help_in_contents_xml(b'0'), Some("false"));
         assert_eq!(policy.include_help_in_contents_xml(b'1'), Some("true"));
         assert_eq!(policy.include_help_in_contents_xml(b'2'), None);
@@ -14819,12 +14479,6 @@ mod configuration_properties_evidenced_default_block_policy_tests {
     fn reverse_value_maps_invert_the_proven_forward_maps_and_refuse_everything_else() {
         let policy = configuration_properties_evidenced_default_block_policy();
         for digit in b'0'..=b'9' {
-            if let Some(xml) = policy.data_lock_control_mode_xml(digit) {
-                assert_eq!(policy.data_lock_control_mode_digit(xml), Some(digit));
-            }
-            if let Some(xml) = policy.object_autonumeration_mode_xml(digit) {
-                assert_eq!(policy.object_autonumeration_mode_digit(xml), Some(digit));
-            }
             if let Some(xml) = policy.include_help_in_contents_xml(digit) {
                 assert_eq!(policy.include_help_in_contents_digit(xml), Some(digit));
             }
@@ -15662,12 +15316,7 @@ mod tests {
 
         assert!(parse_task_choice_history_on_input_slot("2").is_none());
         assert!(parse_task_include_help_in_contents_slot("2").is_none());
-        assert_eq!(
-            parse_task_data_lock_control_mode_slot("2")
-                .unwrap()
-                .xml_value(),
-            "AutomaticAndManaged"
-        );
+        assert!(parse_task_data_lock_control_mode_slot("2").is_none());
         assert!(parse_task_full_text_search_slot("2").is_none());
     }
 
@@ -18681,52 +18330,7 @@ mod tests {
 /// Closed physical layouts and platform type names shared by metadata readers.
 /// These are schema identifiers/revisions, never configuration object UUIDs.
 pub mod metadata_storage_facts {
-    /// Metadata families whose owned forms and field references share one
-    /// physical reader. The spelling is the platform family name used in
-    /// XML references and diagnostics.
-    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    pub enum OwnedFormFamily {
-        Catalog,
-        Document,
-        BusinessProcess,
-        Task,
-        ChartOfAccounts,
-        ChartOfCalculationTypes,
-        ChartOfCharacteristicTypes,
-        ExchangePlan,
-        InformationRegister,
-        AccumulationRegister,
-        CalculationRegister,
-        SettingsStorage,
-        DocumentJournal,
-    }
-
-    impl OwnedFormFamily {
-        pub const fn as_str(self) -> &'static str {
-            match self {
-                Self::Catalog => "Catalog",
-                Self::Document => "Document",
-                Self::BusinessProcess => "BusinessProcess",
-                Self::Task => "Task",
-                Self::ChartOfAccounts => "ChartOfAccounts",
-                Self::ChartOfCalculationTypes => "ChartOfCalculationTypes",
-                Self::ChartOfCharacteristicTypes => "ChartOfCharacteristicTypes",
-                Self::ExchangePlan => "ExchangePlan",
-                Self::InformationRegister => "InformationRegister",
-                Self::AccumulationRegister => "AccumulationRegister",
-                Self::CalculationRegister => "CalculationRegister",
-                Self::SettingsStorage => "SettingsStorage",
-                Self::DocumentJournal => "DocumentJournal",
-            }
-        }
-    }
-
-    /// Platform type names a data processor attribute can carry, keyed by the
-    /// type ID the stored pattern holds. The third column is the namespace the
-    /// name is declared in at a metadata root (`d7p1`; `fd`, `pdfdoc` and `pl`
-    /// are canonical in every document).
     const DATA_PROCESSOR_TYPES: &[(&str, &str, &str)] = &[
-        // Диаграмма
         (
             "3543ef08-3316-4f7e-9447-0cd0a1cbf1d5",
             "d7p1:Chart",
@@ -18737,161 +18341,10 @@ pub mod metadata_storage_facts {
             "d7p1:Filter",
             "http://v8.1c.ru/8.2/misc",
         ),
-        // ГрафическаяСхема
         (
             "4af83795-fc2a-48cd-9bea-ce665789a62c",
             "d7p1:FlowchartContextType",
             "http://v8.1c.ru/8.2/data/graphscheme",
-        ),
-        // ВидДанныхАнализа
-        (
-            "0bc96bbe-a6e8-4fdc-aecd-57f493904535",
-            "d7p1:AnalysisDataType",
-            "http://v8.1c.ru/8.2/data/data-analysis",
-        ),
-        // ТипИсточникаДанныхПоискаАссоциаций
-        (
-            "050f918e-cda3-4d92-997a-df4a76f00cd1",
-            "d7p1:AssociationRulesDataSourceType",
-            "http://v8.1c.ru/8.2/data/data-analysis",
-        ),
-        // ТипОтсеченияПравилАссоциации
-        (
-            "f8cdf4bc-4411-4b98-b8a3-d6f8e3ddb1c7",
-            "d7p1:AssociationRulesPruneType",
-            "http://v8.1c.ru/8.2/data/data-analysis",
-        ),
-        // МетодКластеризации
-        (
-            "df706cce-3392-469c-af4c-cd4a13bf13bb",
-            "d7p1:ClusterizationMethod",
-            "http://v8.1c.ru/8.2/data/data-analysis",
-        ),
-        // ТипУпорядочиванияПравилАссоциацииАнализаДанных
-        (
-            "e838bbb4-8cdd-4b96-8259-66a1c44ca631",
-            "d7p1:DataAnalysisAssociationRulesOrderType",
-            "http://v8.1c.ru/8.2/data/data-analysis",
-        ),
-        // ТипКолонкиАнализаДанныхПоискАссоциаций
-        (
-            "148a98e5-0ad6-42c9-8133-e5ebbff69734",
-            "d7p1:DataAnalysisColumnTypeAssociationRules",
-            "http://v8.1c.ru/8.2/data/data-analysis",
-        ),
-        // ТипКолонкиАнализаДанныхКластеризация
-        (
-            "ffdb46a2-3f23-4712-bad7-ad26997fb2d4",
-            "d7p1:DataAnalysisColumnTypeClusterization",
-            "http://v8.1c.ru/8.2/data/data-analysis",
-        ),
-        // ТипКолонкиАнализаДанныхДеревоРешений
-        (
-            "5f290fad-aa2a-4245-b200-cd035ab19571",
-            "d7p1:DataAnalysisColumnTypeDecisionTree",
-            "http://v8.1c.ru/8.2/data/data-analysis",
-        ),
-        // ТипКолонкиАнализаДанныхПоискПоследовательностей
-        (
-            "7d8b2989-2a0a-4334-afe1-82ceb63cf38a",
-            "d7p1:DataAnalysisColumnTypeSequentialPatterns",
-            "http://v8.1c.ru/8.2/data/data-analysis",
-        ),
-        // ТипКолонкиАнализаДанныхОбщаяСтатистика
-        (
-            "efb63b25-8150-4c82-9687-970924f5f1f8",
-            "d7p1:DataAnalysisColumnTypeSummaryStatistics",
-            "http://v8.1c.ru/8.2/data/data-analysis",
-        ),
-        // ТипМерыРасстоянияАнализаДанных
-        (
-            "0d3438ab-6412-4d39-91a9-a7d4e8418d27",
-            "d7p1:DataAnalysisDistanceMetricType",
-            "http://v8.1c.ru/8.2/data/data-analysis",
-        ),
-        // ТипИспользованияЧисловыхЗначенийАнализаДанных
-        (
-            "2ee0f1c6-3781-421d-b7de-c4c359cb159c",
-            "d7p1:DataAnalysisNumericValueUseType",
-            "http://v8.1c.ru/8.2/data/data-analysis",
-        ),
-        // ТипЗаполненияТаблицыРезультатаАнализаДанных
-        (
-            "18ae9d87-950e-44a6-883a-1cd1f63040fb",
-            "d7p1:DataAnalysisResultTableFillType",
-            "http://v8.1c.ru/8.2/data/data-analysis",
-        ),
-        // ТипУпорядочиванияШаблоновПоследовательностейАнализаДанных
-        (
-            "6359f32c-4192-46cf-86c0-2f897b70a339",
-            "d7p1:DataAnalysisSequentialPatternsOrderType",
-            "http://v8.1c.ru/8.2/data/data-analysis",
-        ),
-        // ТипСтандартизацииАнализаДанных
-        (
-            "afaa3f6e-29a1-4064-a825-73699c7db53b",
-            "d7p1:DataAnalysisStandardizationType",
-            "http://v8.1c.ru/8.2/data/data-analysis",
-        ),
-        // ТипЕдиницыИнтервалаВремениАнализаДанных
-        (
-            "77a01c71-e9b2-4617-af07-c95a4b74548a",
-            "d7p1:DataAnalysisTimeIntervalUnitType",
-            "http://v8.1c.ru/8.2/data/data-analysis",
-        ),
-        // ТипУпрощенияДереваРешений
-        (
-            "4622a61b-5817-4bf3-bf46-08bed102c02a",
-            "d7p1:DecisionTreeSimplificationType",
-            "http://v8.1c.ru/8.2/data/data-analysis",
-        ),
-        // Дендрограмма
-        (
-            "2957f638-fc52-4bbb-9bd5-614550730ca6",
-            "d7p1:Dendrogram",
-            "http://v8.1c.ru/8.2/data/chart",
-        ),
-        // ДиаграммаГанта
-        (
-            "3a6e63bf-16aa-42eb-b48c-2fff9670ad2f",
-            "d7p1:GanttChart",
-            "http://v8.1c.ru/8.2/data/chart",
-        ),
-        // ГеографическаяСхема
-        (
-            "95de81b0-81c3-4936-9dbb-6400e5c90378",
-            "d7p1:GeographicalSchema",
-            "http://v8.1c.ru/8.2/data/geo",
-        ),
-        // ТипКолонкиМоделиПрогноза
-        (
-            "d015cb03-c768-4078-bb5d-b9404d99bc4c",
-            "d7p1:PredictionModelColumnType",
-            "http://v8.1c.ru/8.2/data/data-analysis",
-        ),
-        // ТекстовыйДокумент
-        (
-            "ebf766b1-f32c-11d3-9851-008048da1252",
-            "d7p1:TextDocument",
-            "http://v8.1c.ru/8.1/data/txtedt",
-        ),
-        // ФорматированныйДокумент
-        (
-            "151f8778-e2d0-496a-9f02-d9ffd93b57ec",
-            "fd:FormattedDocument",
-            "http://v8.1c.ru/8.2/data/formatted-document",
-        ),
-        // ДокументPDF
-        (
-            "48510817-200c-48c2-9973-06cf90840514",
-            "pdfdoc:PDFDocument",
-            "http://v8.1c.ru/8.3/data/pdf",
-        ),
-        // Планировщик
-        (
-            "43dc7f37-5b1d-42a7-8f28-f545080d0255",
-            "pl:Planner",
-            "http://v8.1c.ru/8.3/data/planner",
         ),
     ];
 
@@ -18914,90 +18367,9 @@ pub mod metadata_storage_facts {
             .find_map(|(_, name, namespace)| (*name == reference).then_some(*namespace))
     }
 
-    /// The namespace of a processor type name whichever generated prefix the
-    /// writing document scopes its declaration to: a `d<N>p1` prefix is the
-    /// depth of the element carrying the declaration, so the same name reaches
-    /// this table as `d7p1:X` from a metadata root and `d5p1:X` from a form.
-    /// Only a generated prefix is looked through: a named prefix (`dcsset`,
-    /// `cfg`, `v8ui`) selects its own namespace and never matches by local name.
-    pub fn data_processor_builtin_type_namespace_uri_ignoring_prefix(
-        reference: &str,
-    ) -> Option<&'static str> {
-        if let Some(namespace) = data_processor_builtin_type_namespace_uri(reference) {
-            return Some(namespace);
-        }
-        let (prefix, local) = reference.split_once(':')?;
-        if !generated_type_prefix(prefix) {
-            return None;
-        }
-        DATA_PROCESSOR_TYPES
-            .iter()
-            .find_map(|(_, name, namespace)| {
-                let (known_prefix, known_local) = name.split_once(':')?;
-                (generated_type_prefix(known_prefix) && known_local == local).then_some(*namespace)
-            })
-    }
-
-    /// QName-valued members of a source type description. These tags are
-    /// schema vocabulary, not metadata object-name exceptions.
-    pub fn type_description_name_member(local_name: &str) -> bool {
-        matches!(local_name, "Type" | "TypeSet")
-    }
-
-    /// Canonical lexical prefix used by the storage type vocabulary when an
-    /// XML QName binds its prefix to this namespace. A generated-depth
-    /// spelling is canonicalized to d0p1, with the schema-known local name
-    /// and URI required together.
-    pub fn canonical_type_qname_prefix(namespace: &str, local: &str) -> Option<&'static str> {
-        Some(match namespace {
-            "http://v8.1c.ru/8.1/data/enterprise/current-config" => "cfg",
-            "http://www.w3.org/2001/XMLSchema" => "xs",
-            "http://v8.1c.ru/8.1/data/core" => "v8",
-            "http://v8.1c.ru/8.1/data/ui" => "v8ui",
-            "http://v8.1c.ru/8.1/data/enterprise" => "ent",
-            "http://v8.1c.ru/8.1/data-composition-system/core" => "dcscor",
-            "http://v8.1c.ru/8.1/data-composition-system/settings" => "dcsset",
-            "http://v8.1c.ru/8.2/data/spreadsheet" => "mxl",
-            "http://v8.1c.ru/8.2/data/formatted-document" => "fd",
-            "http://v8.1c.ru/8.3/data/pdf" => "pdfdoc",
-            "http://v8.1c.ru/8.3/data/planner" => "pl",
-            "http://v8.1c.ru/8.3/data/entext" if local == "ConditionalAppearance" => "d0p1",
-            other
-                if data_processor_builtin_type_namespace_uri_ignoring_prefix(&format!(
-                    "d0p1:{local}"
-                )) == Some(other) =>
-            {
-                "d0p1"
-            }
-            _ => return None,
-        })
-    }
-
-    /// Apply the schema's namespace policy to an XML type name. The caller
-    /// supplies the in-scope binding; unknown bindings cannot be guessed.
-    pub fn canonical_type_name_in_namespace(raw: &str, namespace: &str) -> Option<String> {
-        let (_, local) = raw.trim().split_once(':')?;
-        let prefix = canonical_type_qname_prefix(namespace, local)?;
-        Some(format!("{prefix}:{local}"))
-    }
-
-    /// Whether a namespace prefix is one the platform generates as
-    /// `d<N>p1`, N being the depth of the element that declares it.
-    pub fn generated_type_prefix(prefix: &str) -> bool {
-        prefix.len() > 3
-            && prefix.starts_with('d')
-            && prefix.ends_with("p1")
-            && prefix[1..prefix.len() - 2]
-                .bytes()
-                .all(|byte| byte.is_ascii_digit())
-    }
-
-    /// Direct Form headers have two measured revisions; revision 12 omits the interface mode.
+    /// Direct Form headers have two measured revisions; revision 12 omits the final flag.
     pub fn direct_form_header_layout(code: Option<&str>, field_count: usize) -> bool {
-        matches!(
-            (code, field_count),
-            (Some("12"), 5) | (Some("14"), 6) | (Some("15"), 7)
-        )
+        matches!((code, field_count), (Some("12"), 5) | (Some("14"), 6))
     }
 
     pub struct GeneratedTabularSectionLayout;
@@ -19045,10 +18417,11 @@ pub mod metadata_storage_facts {
                 fields.get(1).map(|v| v.trim()),
                 fields.len(),
             ) {
-                (Some("13"), Some("24"), 50) => (false, &[]),
-                // Revision 9 has the 23 keys of revision 12: ЗУП 3.1.18 stores
-                // it and 8.3.27.2214 dumps the absent data history as `Use`.
-                (Some("12" | "9"), Some("23"), 48) => (false, &[DATA_HISTORY]),
+                // Revision 9 occurs on both sides of ChoiceHistory. The
+                // count, arity and ordered property UUIDs must all agree.
+                (Some("12" | "13"), Some("24"), 50) => (false, &[]),
+                (Some("9" | "11" | "12"), Some("23"), 48) => (false, &[DATA_HISTORY]),
+                (Some("9"), Some("22"), 46) => (false, &[DATA_HISTORY, CHOICE_HISTORY]),
                 (Some("8"), Some("21"), 44) => {
                     (false, &[DATA_HISTORY, CREATE_ON_INPUT, CHOICE_HISTORY])
                 }
@@ -19073,203 +18446,6 @@ pub mod metadata_storage_facts {
         ]
     }
 
-    /// Family name of an information register.
-    pub const INFORMATION_REGISTER_KIND: &str = "InformationRegister";
-
-    /// Family name of a settings storage.
-    pub const SETTINGS_STORAGE_KIND: &str = "SettingsStorage";
-
-    /// XML spelling of a nonperiodical information register.
-    pub const INFORMATION_REGISTER_NONPERIODICAL: &str = "Nonperiodical";
-
-    /// XML spelling of a recorder-subordinate information register write mode.
-    pub const INFORMATION_REGISTER_RECORDER_SUBORDINATE: &str = "RecorderSubordinate";
-
-    /// An owned-child record with this kind stores a UUID reference.
-    pub fn owned_child_kind_is_reference(kind: &str) -> bool {
-        kind.trim() == "0"
-    }
-
-    /// Root collection that holds an ExchangePlan's owned forms.
-    pub fn exchange_plan_form_collection_uuid() -> &'static str {
-        "87c509ab-3d38-4d67-b379-aca796298578"
-    }
-
-    /// Root collection that holds a register's owned forms.
-    pub fn register_form_collection_uuid(kind: &str) -> Option<&'static str> {
-        match kind {
-            "InformationRegister" => Some("13134204-f60b-11d5-a3c7-0050bae0a776"),
-            "CalculationRegister" => Some("a2cb086c-db98-43e4-a1a9-0760ab048f8d"),
-            _ => None,
-        }
-    }
-
-    /// The order in which a chart of characteristic types may write its
-    /// `InputByString` standard attributes. The corpus contains all four
-    /// observed orders, including `Code,Description`.
-    pub fn chart_of_characteristic_types_input_by_string_order_is_valid(names: &[&str]) -> bool {
-        matches!(
-            names,
-            ["Description"] | ["Description", "Code"] | ["Code", "Description"] | ["Code"]
-        )
-    }
-
-    /// Stored control border styles with their XML spellings.
-    pub const CONTROL_BORDER_STYLES: &[(&str, i64)] = &[
-        ("WithoutBorder", 0),
-        ("Single", 1),
-        ("Embossed", 2),
-        ("Indented", 3),
-        ("Underline", 4),
-        ("DoubleUnderline", 5),
-        ("Rounded", 6),
-        ("Overline", 7),
-        ("Double", 200),
-    ];
-
-    /// Stored control border style to XML spelling.
-    pub fn border_style_xml(value: &str) -> Option<&'static str> {
-        let value = value.trim();
-        let code = value.parse::<i64>().ok()?;
-        if value != code.to_string() {
-            return None;
-        }
-        CONTROL_BORDER_STYLES
-            .iter()
-            .find_map(|&(name, candidate)| (candidate == code).then_some(name))
-    }
-
-    /// Stored font kind that names the automatic GUI font.
-    pub fn font_kind_is_auto(kind: &str) -> bool {
-        kind == "3"
-    }
-
-    /// Boolean value of a common attribute fill value.
-    pub fn common_attribute_boolean_xml(tag: &str, value: bool) -> String {
-        format!(
-            "<{tag} xsi:type=\"xs:boolean\">{}</{tag}>",
-            if value { "true" } else { "false" }
-        )
-    }
-
-    /// Reference to an owner's standard attribute.
-    pub fn standard_attribute_reference(family: &str, owner_name: &str, name: &str) -> String {
-        format!("{family}.{owner_name}.StandardAttribute.{name}")
-    }
-
-    /// The nil UUID stored in empty reference slots.
-    pub const NIL_UUID: &str = "00000000-0000-0000-0000-000000000000";
-
-    /// Stored type UUID of a style color value.
-    pub const STYLE_COLOR_TYPE_UUID: &str = "9cd510c7-abfc-11d4-9434-004095e12fc7";
-
-    /// Stored type UUID of a style font value.
-    pub const STYLE_FONT_TYPE_UUID: &str = "9cd510c8-abfc-11d4-9434-004095e12fc7";
-
-    /// Stored type UUID of a style border value.
-    pub const STYLE_BORDER_TYPE_UUID: &str = "4d10ca00-111a-4d43-9c96-92cd773716de";
-
-    /// XML tag of an attribute inside an owner's child collection.
-    pub const ATTRIBUTE_TAG: &str = "Attribute";
-
-    /// XML tag of a tabular section inside an owner's child collection.
-    pub const TABULAR_SECTION_TAG: &str = "TabularSection";
-
-    /// Stored numeric code is the zero value.
-    pub fn stored_code_is_zero(value: &str) -> bool {
-        value.trim() == "0"
-    }
-
-    /// Border record carries its own style rather than a standard style item.
-    pub fn border_carries_own_style(value: &str) -> bool {
-        value.trim() == "1"
-    }
-
-    /// Chart of characteristic types precondition code is one of the stored values.
-    pub fn chart_characteristics_precondition_code_is_valid(value: &str) -> bool {
-        matches!(value.trim(), "0" | "1" | "2")
-    }
-
-    /// Auto/DontUse/Use mode code to XML spelling.
-    pub fn auto_use_mode_xml(value: &str) -> Option<&'static str> {
-        match value.trim() {
-            "0" => Some("Auto"),
-            "1" => Some("DontUse"),
-            "2" => Some("Use"),
-            _ => None,
-        }
-    }
-
-    /// Code or number type code to XML spelling.
-    pub fn number_type_xml(value: &str) -> Option<&'static str> {
-        match value.trim() {
-            "0" => Some("Number"),
-            "1" => Some("String"),
-            _ => None,
-        }
-    }
-
-    /// Task default presentation code to XML spelling.
-    pub fn task_default_presentation(value: &str) -> Option<&'static str> {
-        match value.trim() {
-            "0" => Some("AsNumber"),
-            "1" => Some("AsDescription"),
-            _ => None,
-        }
-    }
-
-    /// Attribute edit type code to XML spelling.
-    pub fn edit_type_xml(value: &str) -> Option<&'static str> {
-        match value.trim() {
-            "0" => Some("InList"),
-            "1" => Some("InDialog"),
-            "2" => Some("BothWays"),
-            _ => None,
-        }
-    }
-
-    /// Attribute choice mode code to XML spelling.
-    pub fn choice_mode_xml(value: &str) -> Option<&'static str> {
-        match value.trim() {
-            "0" => Some("FromForm"),
-            "1" => Some("QuickChoice"),
-            "2" => Some("BothWays"),
-            _ => None,
-        }
-    }
-
-    /// Calculation register periodicity code to XML spelling.
-    pub fn calculation_register_periodicity_xml(value: &str) -> Option<&'static str> {
-        match value.trim() {
-            "0" => Some("Year"),
-            "1" => Some("Quarter"),
-            "2" => Some("Month"),
-            "3" => Some("Day"),
-            _ => None,
-        }
-    }
-
-    /// Calculation register dependence on calculation types.
-    pub fn calculation_register_dependence_on_calculation_types(
-        value: &str,
-    ) -> Option<&'static str> {
-        match value.trim() {
-            "0" => Some("DontUse"),
-            "1" => Some("OnActionPeriod"),
-            "2" => Some("OnRegistrationPeriod"),
-            _ => None,
-        }
-    }
-
-    /// Default presentation of a chart code/description pair.
-    pub fn chart_default_presentation(value: &str) -> Option<&'static str> {
-        match value.trim() {
-            "0" => Some("AsCode"),
-            "1" => Some("AsDescription"),
-            _ => None,
-        }
-    }
-
     pub fn document_number_periodicity(code: &str) -> Option<&'static str> {
         match code.trim() {
             "0" => Some("Nonperiodical"),
@@ -19281,82 +18457,16 @@ pub mod metadata_storage_facts {
         }
     }
 
-    /// The twelve-member revision-16 DataProcessor owner record measured in
-    /// ЗУП 3.1.18. Constants share its discriminator; the header position and
-    /// complete record length distinguish the generated object/manager pairs.
-    pub struct DataProcessorRevision16Layout;
-
-    impl DataProcessorRevision16Layout {
-        pub const OBJECT_CODE: u32 = 16;
-        pub const FIELD_COUNT: usize = 12;
-        pub const HEADER_INDEX: usize = 3;
-        pub const OBJECT_TYPE_ID: usize = 1;
-        pub const MANAGER_TYPE_ID: usize = 7;
-
-        pub fn recognizes(
-            object_code: u32,
-            header_index: Option<usize>,
-            field_count: usize,
-        ) -> bool {
-            object_code == Self::OBJECT_CODE
-                && header_index == Some(Self::HEADER_INDEX)
-                && field_count == Self::FIELD_COUNT
-        }
-    }
-
     pub fn data_processor_owner_revision(code: Option<&str>) -> bool {
         matches!(code, Some("16" | "17"))
     }
 
-    pub fn style_brand_has_color(record: &str) -> bool {
-        record.trim() != "{0}"
+    pub fn catalog_code_is_string(code: u32) -> bool {
+        code == 1
     }
 
-    /// The independent Style body row, not the StyleItem descriptor's value.
-    /// Platform 8.5 writes revision 2 even under 8.3 compatibility mode.
-    pub struct StyleBodyLayout;
-
-    impl StyleBodyLayout {
-        pub const KIND: &'static str = "Style";
-        pub const ITEM_KIND: &'static str = "StyleItem";
-        pub const SUFFIX: &'static str = "0";
-        pub const XML_DIALECT_83: &'static str = "2.20";
-        pub const XML_DIALECT_85: &'static str = "2.21";
-        pub const XML_ITEM: &'static str = "Item";
-        pub const XML_COLOR: &'static str = "Color";
-        pub const XML_FONT: &'static str = "Font";
-        pub const XML_BORDER: &'static str = "Border";
-        pub const REVISION_83: &'static str = "1";
-        pub const REVISION_85: &'static str = "2";
-        pub const COLOR_REVISION_83: &'static str = "3";
-        pub const COLOR_REVISION_85: &'static str = "4";
-        pub const FONT_REVISION_83: &'static str = "7";
-        pub const FONT_REVISION_85: &'static str = "8";
-        pub const COLOR_RGB: &'static str = "0";
-        pub const COLOR_WINDOWS: &'static str = "1";
-        pub const COLOR_WEB: &'static str = "2";
-        pub const COLOR_STYLE: &'static str = "3";
-        pub const COLOR_AUTO_OR_PALETTE: &'static str = "4";
-        pub const COLOR_PALETTE_TRAILER: &'static str = "5";
-        pub const ZERO: &'static str = "0";
-        pub const ONE: &'static str = "1";
-        pub const VALUE_COLOR: &'static str = "0";
-        pub const VALUE_FONT: &'static str = "1";
-        pub const VALUE_BORDER: &'static str = "2";
-        pub const FONT_ABSOLUTE: &'static str = "0";
-        pub const FONT_WINDOWS: &'static str = "1";
-        pub const FONT_STYLE: &'static str = "2";
-        pub const FONT_AUTO: &'static str = "3";
-        pub const WINDOWS_FONT_GUI: &'static str = "0";
-        pub const WINDOWS_FONT_ANSI_FIXED: &'static str = "2";
-        pub const FONT_FACE: u32 = 1;
-        pub const FONT_HEIGHT: u32 = 2;
-        pub const FONT_WEIGHT: u32 = 4;
-        pub const FONT_ITALIC: u32 = 8;
-        pub const FONT_UNDERLINE: u32 = 16;
-        pub const FONT_STRIKEOUT: u32 = 32;
-        pub const FONT_SCALE: u32 = 512;
-        pub const DIRECT_BORDER_APPEARANCE: &'static str = "00000000-0000-0000-0000-000000000000";
+    pub fn style_brand_has_color(record: &str) -> bool {
+        record.trim() != "{0}"
     }
 
     pub fn style_color_85_layout(fields: &[&str]) -> bool {
@@ -19391,24 +18501,6 @@ pub mod metadata_storage_facts {
     mod tests {
         use super::*;
         #[test]
-        fn revision_16_data_processor_requires_its_complete_owner_shape() {
-            assert!(DataProcessorRevision16Layout::recognizes(16, Some(3), 12));
-            for (code, header, count) in [
-                (16, Some(3), 11),
-                (16, Some(3), 13),
-                (16, Some(3), usize::MAX),
-                (16, Some(1), 12),
-                (16, None, 12),
-                (17, Some(3), 12),
-            ] {
-                assert!(
-                    !DataProcessorRevision16Layout::recognizes(code, header, count),
-                    "unexpected revision-16 shape: {code}, {header:?}, {count}",
-                );
-            }
-        }
-
-        #[test]
         fn declared_type_names_and_namespaces_share_one_registry() {
             for (id, name, namespace) in DATA_PROCESSOR_TYPES {
                 assert_eq!(
@@ -19428,46 +18520,6 @@ pub mod metadata_storage_facts {
                 data_processor_builtin_type_namespace_uri("d7p1:Unknown"),
                 None
             );
-        }
-
-        /// Only a generated `d<N>p1` prefix is looked through. A named prefix
-        /// selects its own namespace: `dcsset:Filter` and `cfg:Chart` are not
-        /// the `d7p1:` records of the same local name, and a form that spells
-        /// `d5p1:Chart` must reach the same namespace the root spells `d7p1`.
-        #[test]
-        fn the_generated_prefix_alone_is_looked_through() {
-            assert_eq!(
-                data_processor_builtin_type_namespace_uri_ignoring_prefix("d5p1:Chart"),
-                Some("http://v8.1c.ru/8.2/data/chart")
-            );
-            assert_eq!(
-                data_processor_builtin_type_namespace_uri_ignoring_prefix("d7p1:Chart"),
-                Some("http://v8.1c.ru/8.2/data/chart")
-            );
-            assert_eq!(
-                data_processor_builtin_type_namespace_uri_ignoring_prefix("d12p1:Chart"),
-                Some("http://v8.1c.ru/8.2/data/chart")
-            );
-            for named in [
-                "cfg:Chart",
-                "dcsset:Filter",
-                "ent:Chart",
-                "v8:Chart",
-                "Chart",
-            ] {
-                assert_eq!(
-                    data_processor_builtin_type_namespace_uri_ignoring_prefix(named),
-                    None,
-                    "{named} carries a named prefix and must not match by local name"
-                );
-            }
-            for not_generated in ["d5p2:Chart", "dxp1:Chart", "dp1:Chart", "d5p:Chart"] {
-                assert!(!generated_type_prefix(
-                    not_generated.split_once(':').unwrap().0
-                ));
-            }
-            assert!(generated_type_prefix("d5p1"));
-            assert!(generated_type_prefix("d12p1"));
         }
         #[test]
         fn revisions_require_their_complete_layout_and_preserve_unknown_refusal() {
@@ -19498,79 +18550,6 @@ pub mod metadata_storage_facts {
 /// Shared metadata child record shapes and standard-field registries.
 /// The SQL adapter owns byte parsing; these facts also serve metadata writers.
 pub mod metadata_child_storage_facts {
-    /// DBSchema table record. The last field of the fixed core is the
-    /// property count, followed by one key/value pair per property.
-    pub const TABLE_SEPARATOR: usize = 5;
-    pub const TABLE_INDEX_LIST: usize = 6;
-    pub const INDEX_CORE_LENGTH: usize = 9;
-    pub const EXTENDED_INDEX_LENGTH: usize = INDEX_CORE_LENGTH + 1;
-    pub const EXTENDED_TABLE_LENGTH: usize = TABLE_CORE_LENGTH + 1;
-    pub const TABLE_PROPERTY_COUNT: usize = 13;
-    pub const TABLE_CORE_LENGTH: usize = TABLE_PROPERTY_COUNT + 1;
-
-    pub const FILTER_CRITERION_FORM_COLLECTION: &str = "00867c40-06b1-11d6-a3c7-0050bae0a776";
-
-    /// Native AdditionalIndexes body and NewGen schema identities.
-    pub const ADDITIONAL_INDEX_CLASS: &str = "4b3b32e1-14f6-4ce8-b4c4-1bc85a74237e";
-    pub const ADDITIONAL_INDEX_FIELD_CLASS: &str = "07c5e7a4-56de-47f1-9895-724a499e8a8c";
-    pub const ADDITIONAL_INDEX_SCHEMA_KEY: &str = "NewGen.AdditionalIndexes";
-    pub const ADDITIONAL_INDEX_TAG: &str = "#";
-    pub const ADDITIONAL_INDEX_VERSION: &str = "1";
-    pub const ADDITIONAL_INDEX_MEMBER_REFERENCE: &str = "0";
-    pub const ADDITIONAL_INDEX_FIELD_KIND: &str = "Fld";
-
-    /// The native storage identity is an ordinal of the table's declared
-    /// additional indexes, not the source object's user-visible name.
-    pub fn additional_index_schema_name(ordinal: usize) -> String {
-        format!("Additional{ordinal}")
-    }
-
-    /// Native catalog additional-index field names differ from XML for
-    /// standard attributes whose physical relation uses another name.
-    pub fn catalog_additional_index_field_name(source: &str) -> &str {
-        match source {
-            "Ref" => "ID",
-            "Parent" => "ParentID",
-            "Owner" => "OwnerID",
-            "IsFolder" => "Folder",
-            "DeletionMark" => "Marked",
-            _ => source,
-        }
-    }
-
-    /// Exact owner-family storage elements measured in native CF archives.
-    pub fn additional_indexes_body_suffix(owner_kind: &str) -> Option<&'static str> {
-        match owner_kind {
-            "Catalog" => Some("1d"),
-            "Document" => Some("3"),
-            "AccumulationRegister" => Some("4"),
-            _ => None,
-        }
-    }
-
-    /// Implicit DynamicList system fields whose canonical output identity is
-    /// independent of the query's lexical projection. Other standard fields
-    /// retain their existing adapter policy until their behavior is evidenced.
-    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    pub enum DynamicListImplicitStandardField {
-        DeletionMark,
-    }
-
-    impl DynamicListImplicitStandardField {
-        pub fn from_canonical_name(name: &str) -> Option<Self> {
-            match name {
-                "DeletionMark" => Some(Self::DeletionMark),
-                _ => None,
-            }
-        }
-
-        pub const fn canonical_name(self) -> &'static str {
-            match self {
-                Self::DeletionMark => "DeletionMark",
-            }
-        }
-    }
-
     /// Catalog root standard attributes, shared by row encoding and index decoding.
     pub const CATALOG_STANDARD_FIELDS: &[(&str, i64)] = &[
         ("PredefinedDataName", -13),
@@ -19635,30 +18614,67 @@ pub mod metadata_child_storage_facts {
         }
     }
 
+    /// Candidate form metadata revisions. Legacy direct revision 12 is exactly
+    /// five members and requires application-purpose validation in its last slot.
+    /// Revisions 13/14 remain candidates until the caller resolves the header.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct FormMetadataRecordLayout {
+        pub application_purposes_slot: Option<usize>,
+    }
+
+    impl FormMetadataRecordLayout {
+        pub fn from_fields(fields: &[&str]) -> Option<Self> {
+            match fields.first()?.trim() {
+                "13" | "14" => Some(Self {
+                    application_purposes_slot: None,
+                }),
+                "12" if fields.len() == 5 => Some(Self {
+                    application_purposes_slot: Some(4),
+                }),
+                // Historical form descriptor rev 9 (`{9, header, includeHelp, formType}`)
+                // predates explicit UsePurposes and falls back to default purposes.
+                "9" if fields.len() == 4 => Some(Self {
+                    application_purposes_slot: None,
+                }),
+                _ => None,
+            }
+        }
+    }
+
+    /// Common typed-child revision 25 is the 21-member predecessor of revision
+    /// 27. The latter appends Auto create-on-input and choice-history codes.
+    #[derive(Clone, Copy, Debug)]
+    pub struct LegacyTypedMetadataChildLayout {
+        pub typed_payload_slot: usize,
+        pub following_members_slot: usize,
+        pub current_revision: &'static str,
+        pub appended_defaults: &'static [&'static str],
+    }
+
+    impl LegacyTypedMetadataChildLayout {
+        pub const RECORD_START: &'static [u8] = b"{25,";
+
+        pub fn from_fields(fields: &[&str]) -> Option<Self> {
+            if fields.len() != 21 || fields.first()?.trim() != "25" {
+                return None;
+            }
+            Some(Self {
+                typed_payload_slot: 1,
+                following_members_slot: 2,
+                current_revision: "27",
+                appended_defaults: &["0", "0"],
+            })
+        }
+
+        /// The typed payload still requires the adapter to parse its nested header.
+        pub fn typed_payload_is_valid(fields: &[&str]) -> bool {
+            fields.len() == 3 && fields[0].trim() == "2"
+        }
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
-
-        #[test]
-        fn dynamic_list_implicit_classification_is_exact_and_keeps_unproved_fields_unclassified() {
-            let field = DynamicListImplicitStandardField::from_canonical_name("DeletionMark")
-                .expect("evidenced implicit field");
-            assert_eq!(field, DynamicListImplicitStandardField::DeletionMark);
-            assert_eq!(field.canonical_name(), "DeletionMark");
-            for name in [
-                "",
-                "deletionmark",
-                "ПометкаУдаления",
-                "Ref",
-                "Code",
-                "Description",
-            ] {
-                assert_eq!(
-                    DynamicListImplicitStandardField::from_canonical_name(name),
-                    None
-                );
-            }
-        }
 
         #[test]
         fn index_standard_codes_remain_owner_specific_and_closed() {
@@ -19681,12 +18697,36 @@ pub mod metadata_child_storage_facts {
                 }
             }
         }
+
+        #[test]
+        fn legacy_form_and_typed_child_layouts_refuse_incomplete_records() {
+            assert!(FormMetadataRecordLayout::from_fields(&["12", "", "", ""]).is_none());
+            let form =
+                FormMetadataRecordLayout::from_fields(&["12", "", "", "", "purposes"]).unwrap();
+            assert_eq!(form.application_purposes_slot, Some(4));
+            let legacy9 = FormMetadataRecordLayout::from_fields(&["9", "", "", ""]).unwrap();
+            assert_eq!(legacy9.application_purposes_slot, None);
+            assert!(FormMetadataRecordLayout::from_fields(&["9", "", ""]).is_none());
+            assert!(FormMetadataRecordLayout::from_fields(&["11", "", "", "", ""]).is_none());
+            let mut fields = vec![""; 21];
+            fields[0] = "25";
+            let layout = LegacyTypedMetadataChildLayout::from_fields(&fields).unwrap();
+            assert_eq!(fields.len() + layout.appended_defaults.len(), 23);
+            fields.push("");
+            assert!(LegacyTypedMetadataChildLayout::from_fields(&fields).is_none());
+            assert!(LegacyTypedMetadataChildLayout::typed_payload_is_valid(&[
+                "2", "{header}", "pattern"
+            ]));
+            assert!(!LegacyTypedMetadataChildLayout::typed_payload_is_valid(&[
+                "2", "{header}"
+            ]));
+            assert!(!LegacyTypedMetadataChildLayout::typed_payload_is_valid(&[
+                "3", "{header}", "pattern"
+            ]));
+        }
     }
 }
-pub mod common_attribute;
-pub mod functional_option_cache;
 /// Closed legacy record revisions and normalized configuration coordinates.
-pub mod metadata_kind;
 pub mod metadata_record_upgrades;
 
 /// Canonical storage admission for source-asset bodies.
@@ -19696,17 +18736,3 @@ pub mod websocket_client;
 
 /// Native collection envelopes preserve absence independently of item count.
 pub mod optional_metadata_collection;
-
-pub mod account_chart;
-pub mod accounting_register;
-pub mod accumulation_register;
-pub mod business_task;
-pub mod calculation_chart;
-pub mod characteristic_chart;
-pub mod dcs_picture_values;
-pub mod document_journal;
-pub mod filter_service_cache;
-pub mod information_register;
-pub mod information_register_policy;
-pub mod metadata_attribute_body;
-pub mod sequence;

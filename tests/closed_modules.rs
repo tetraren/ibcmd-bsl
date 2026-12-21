@@ -1,7 +1,7 @@
 //! Modules delivered without source text. 8.3.27.2214 dumps each as
 //! `<Module>.bin`, the inflated storage entry byte for byte.
 
-use crate::common;
+mod common;
 
 use std::fs;
 

@@ -1,8 +1,7 @@
-//! Fail-closed direct MSSQL publication for one verified extension.
+//! Fail-closed direct MSSQL publication for one 8.3.27 extension.
 //!
-//! Only transactions observed in independent exact-build native controls are
-//! rendered here. An independently validated schema phase shares the same
-//! transaction as CAS and registry publication.
+//! Only the transaction observed in two clean 8.3.27 publication oracles is
+//! rendered here. Derived platform caches are deliberately outside its scope.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
@@ -49,15 +48,6 @@ pub struct ExtensionActivationRecovery {
     pub prior_root_sha1: String,
     pub published_root_sha1: String,
     pub service_marker_previously_present: bool,
-    #[serde(default = "legacy_service_marker")]
-    pub service_marker_managed: bool,
-    /// Registry-only recovery would detach a committed schema from its metadata.
-    #[serde(default)]
-    pub schema_changed: bool,
-}
-
-fn legacy_service_marker() -> bool {
-    true
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -74,21 +64,12 @@ pub struct ExtensionActivationDryRun {
     pub live_cache_invalidation_verified: bool,
     pub existing_sessions_retain_generation: bool,
     pub recovery_token: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub restructured_objects: Vec<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct CasRow {
     file_name: String,
     binary_data: Vec<u8>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct SchemaPublication {
-    sql: String,
-    tables: Vec<String>,
-    objects: Vec<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -102,12 +83,9 @@ pub struct ExtensionActivationPlan {
     staged_rows: Vec<(String, i16, Vec<u8>, i32)>,
     cas_rows: Vec<CasRow>,
     staged_bytes: u64,
-    storage_format: u32,
     service_marker: ExtensionServiceMarkerSnapshot,
     no_op: bool,
     own_ras_processes: Vec<crate::mssql_platform_profile::OwnRasProcess>,
-    manage_service_marker: bool,
-    schema: Option<SchemaPublication>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -148,10 +126,6 @@ impl Display for ExtensionActivationError {
 impl Error for ExtensionActivationError {}
 
 impl ExtensionActivationPlan {
-    pub(crate) fn storage_format(&self) -> u32 {
-        self.storage_format
-    }
-
     pub fn is_no_op(&self) -> bool {
         self.no_op
     }
@@ -167,30 +141,6 @@ impl ExtensionActivationPlan {
         self
     }
 
-    /// Attach only a complete schema plan validated against the active image
-    /// and the SQL snapshot. DDL shares the publication transaction.
-    pub(crate) fn with_restructuring(
-        mut self,
-        schema: &crate::mssql_extension_restructure::ExtensionRestructurePlan,
-    ) -> Result<Self, ExtensionActivationError> {
-        if self.mode != ExtensionActivationMode::Exclusive {
-            return Err(ExtensionActivationError::SafetyGate(
-                "extension restructuring requires exclusive activation".into(),
-            ));
-        }
-        if self.no_op || schema.phase_sql().trim().is_empty() {
-            return Err(ExtensionActivationError::InvalidStage(
-                "a schema transition must belong to a changed extension image".into(),
-            ));
-        }
-        self.schema = Some(SchemaPublication {
-            sql: schema.phase_sql().to_owned(),
-            tables: schema.touched_tables(),
-            objects: schema.objects(),
-        });
-        Ok(self)
-    }
-
     pub fn dry_run(&self) -> ExtensionActivationDryRun {
         ExtensionActivationDryRun {
             mode: self.mode,
@@ -203,26 +153,15 @@ impl ExtensionActivationPlan {
             touched_tables: if self.no_op {
                 vec!["ConfigCASSave".to_owned()]
             } else {
-                let mut tables = vec!["ConfigCAS", "ConfigCASSave", "_ExtensionsInfo"]
+                vec!["ConfigCAS", "ConfigCASSave", "_ExtensionsInfo"]
                     .into_iter()
                     .map(str::to_owned)
-                    .collect::<Vec<_>>();
-                if let Some(schema) = &self.schema {
-                    tables.extend(schema.tables.iter().cloned());
-                    tables.sort();
-                    tables.dedup();
-                }
-                tables
+                    .collect()
             },
             no_op: self.no_op,
             live_cache_invalidation_verified: self.mode == ExtensionActivationMode::Online,
             existing_sessions_retain_generation: self.mode == ExtensionActivationMode::Online,
             recovery_token: String::new(),
-            restructured_objects: self
-                .schema
-                .as_ref()
-                .map(|s| s.objects.clone())
-                .unwrap_or_default(),
         }
     }
 
@@ -236,8 +175,6 @@ impl ExtensionActivationPlan {
             prior_root_sha1: hex(&self.old_root),
             published_root_sha1: hex(&self.new_root),
             service_marker_previously_present: self.service_marker.present,
-            service_marker_managed: self.manage_service_marker,
-            schema_changed: self.schema.is_some(),
         }
     }
 }
@@ -274,67 +211,6 @@ pub fn prepare_extension_activation(
     stage: &ExtensionStagePlan,
     service_marker: ExtensionServiceMarkerSnapshot,
     allow_non_lab: bool,
-) -> Result<ExtensionActivationPlan, ExtensionActivationError> {
-    prepare_extension_activation_impl(
-        mode,
-        snapshot,
-        stage,
-        service_marker,
-        allow_non_lab,
-        false,
-        false,
-    )
-}
-
-pub(crate) fn prepare_extension_activation_for_profile(
-    profile: crate::mssql_platform_profile::MssqlNativePlatformProfile,
-    mode: ExtensionActivationMode,
-    snapshot: ExtensionRegistrySnapshot,
-    stage: &ExtensionStagePlan,
-    service_marker: ExtensionServiceMarkerSnapshot,
-    allow_non_lab: bool,
-) -> Result<ExtensionActivationPlan, ExtensionActivationError> {
-    let v85 =
-        profile == crate::mssql_platform_profile::MssqlNativePlatformProfile::Platform8_5_1_1150;
-    if v85 && mode != ExtensionActivationMode::Exclusive {
-        return Err(ExtensionActivationError::UnsupportedPlatform(
-            "8.5.1.1150 extension publication is measured only in exclusive mode".into(),
-        ));
-    }
-    let configinfo = stage
-        .rows()
-        .iter()
-        .find(|r| r.logical_name == "configinfo")
-        .ok_or_else(|| {
-            ExtensionActivationError::InvalidStage("configinfo row is missing".into())
-        })?;
-    let manifest = validate_configinfo_manifest(&inflate_raw_bounded(
-        &configinfo.binary_data,
-        MAX_PACKED_BYTES,
-    )?)
-    .map_err(|e| ExtensionActivationError::InvalidStage(e.to_string()))?;
-    profile
-        .require_extension_storage_format(manifest.storage_format)
-        .map_err(|e| ExtensionActivationError::UnsupportedPlatform(e.to_string()))?;
-    prepare_extension_activation_impl(
-        mode,
-        snapshot,
-        stage,
-        service_marker,
-        allow_non_lab,
-        v85,
-        true,
-    )
-}
-
-fn prepare_extension_activation_impl(
-    mode: ExtensionActivationMode,
-    snapshot: ExtensionRegistrySnapshot,
-    stage: &ExtensionStagePlan,
-    service_marker: ExtensionServiceMarkerSnapshot,
-    allow_non_lab: bool,
-    v85: bool,
-    synchronize_version: bool,
 ) -> Result<ExtensionActivationPlan, ExtensionActivationError> {
     if !allow_non_lab {
         return Err(ExtensionActivationError::SafetyGate(
@@ -405,7 +281,7 @@ fn prepare_extension_activation_impl(
         ));
     }
     let mut mapped = BTreeSet::new();
-    for entry in &manifest.entries {
+    for entry in manifest.entries {
         let packed = by_name.get(&entry.logical_name).ok_or_else(|| {
             ExtensionActivationError::InvalidStage(format!(
                 "configinfo maps missing row {}",
@@ -419,7 +295,7 @@ fn prepare_extension_activation_impl(
                 entry.logical_name
             )));
         }
-        mapped.insert(entry.logical_name.clone());
+        mapped.insert(entry.logical_name);
     }
     if by_name
         .keys()
@@ -440,17 +316,6 @@ fn prepare_extension_activation_impl(
     registry_after[4..24].copy_from_slice(&new_root);
     registry_after[30] = 0;
     registry_after[31..35].copy_from_slice(&snapshot.version[4..8]);
-    if synchronize_version {
-        let key = manifest.identity.configuration_id.hyphenated().to_string();
-        let packed = by_name.get(&key).ok_or_else(|| {
-            ExtensionActivationError::InvalidStage("staged extension root is missing".into())
-        })?;
-        let version = crate::mssql_extension_tree_load::stored_root_version(packed, &key)
-            .map_err(|e| ExtensionActivationError::InvalidStage(e.to_string()))?;
-        registry_after =
-            crate::mssql_extensions::replace_extension_registry_version(&registry_after, &version)
-                .map_err(|e| ExtensionActivationError::UnsupportedPlatform(e.to_string()))?;
-    }
     let after = decode_extension_zipped_info(&registry_after)
         .map_err(|e| ExtensionActivationError::UnsupportedPlatform(e.to_string()))?;
     if after.active_cas_root != hex(&new_root) || !after.active {
@@ -489,13 +354,9 @@ fn prepare_extension_activation_impl(
         staged_rows,
         cas_rows,
         staged_bytes,
-        storage_format: manifest.storage_format,
         service_marker,
         no_op: old_root == new_root,
         own_ras_processes: Vec::new(),
-        // 8.5 refreshes an existing legacy marker, but does not create one.
-        manage_service_marker: !v85 || service_marker.present,
-        schema: None,
     })
 }
 
@@ -517,7 +378,7 @@ pub fn render_extension_activation_sql(
     let pattern = format!("{}~_~_%", plan.namespace_prefix);
     let marker = format!("dbStruFinal{}", plan.namespace_prefix);
     let mut sql = String::new();
-    writeln!(sql, "SET NOCOUNT ON;\nSET XACT_ABORT ON;\nSET TRANSACTION ISOLATION LEVEL SERIALIZABLE;\nUSE {db};\nBEGIN TRY\nBEGIN TRANSACTION;").unwrap();
+    writeln!(sql, "SET NOCOUNT ON;\nSET XACT_ABORT ON;\nSET TRANSACTION ISOLATION LEVEL SERIALIZABLE;\nUSE {db};\nBEGIN TRANSACTION;").unwrap();
     writeln!(sql, "DECLARE @LockResult int; EXEC @LockResult = sys.sp_getapplock @Resource=N'{}', @LockMode='Exclusive', @LockOwner='Transaction', @LockTimeout=0; IF @LockResult < 0 THROW 57200, 'Extension activation lock unavailable', 1;", quote_string(&format!("ibcmd-rs:extension-activation:{}", plan.namespace_prefix))).unwrap();
     if plan.mode == ExtensionActivationMode::Exclusive {
         let gate = crate::mssql_platform_profile::exclusive_session_gate(
@@ -532,39 +393,33 @@ pub fn render_extension_activation_sql(
     sql.push_str("IF (SELECT COUNT_BIG(*) FROM dbo._ExtensionsInfo WITH (UPDLOCK,HOLDLOCK) WHERE _IDRRef=@ExtensionId AND _Version=@ExpectedVersion AND DATALENGTH(_ExtensionZippedInfo)=DATALENGTH(@Before) AND _ExtensionZippedInfo=@Before) <> 1 THROW 57201, 'Extension registry optimistic predicate failed', 1;\n");
     writeln!(sql, "IF (SELECT COUNT_BIG(*) FROM dbo.ConfigCASSave WITH (UPDLOCK,HOLDLOCK) WHERE FileName LIKE N'{}' ESCAPE N'~') <> {} THROW 57202, 'Selected ConfigCASSave prefix row count changed', 1;", quote_string(&pattern), plan.staged_rows.len()).unwrap();
     for (name, attributes, bytes, part) in &plan.staged_rows {
-        let full_name = quote_string(&format!("{}__{}", plan.namespace_prefix, name));
-        writeln!(sql, "IF (SELECT COUNT_BIG(*) FROM dbo.ConfigCASSave WITH (UPDLOCK,HOLDLOCK) WHERE FileName=N'{full_name}' AND CONVERT(varbinary(max), CONVERT(nvarchar(max), FileName)) = CONVERT(varbinary(max), N'{full_name}') AND DATALENGTH(CONVERT(nvarchar(max), FileName)) = DATALENGTH(N'{full_name}') AND Attributes={} AND DataSize={} AND DATALENGTH(BinaryData)={} AND BinaryData=0x{} AND PartNo={}) <> 1 THROW 57203, 'Selected ConfigCASSave row changed', 1;", attributes, bytes.len(), bytes.len(), hex(bytes), part).unwrap();
+        let full_name = format!("{}__{}", plan.namespace_prefix, name);
+        writeln!(sql, "IF (SELECT COUNT_BIG(*) FROM dbo.ConfigCASSave WITH (UPDLOCK,HOLDLOCK) WHERE FileName=N'{}' AND Attributes={} AND DataSize={} AND DATALENGTH(BinaryData)={} AND BinaryData=0x{} AND PartNo={}) <> 1 THROW 57203, 'Selected ConfigCASSave row changed', 1;", quote_string(&full_name), attributes, bytes.len(), bytes.len(), hex(bytes), part).unwrap();
     }
     if plan.no_op {
         writeln!(sql, "DELETE dbo.ConfigCASSave WHERE FileName LIKE N'{}' ESCAPE N'~'; IF @@ROWCOUNT<>{} THROW 57209, 'Selected ConfigCASSave cleanup count changed', 1;", quote_string(&pattern), plan.staged_rows.len()).unwrap();
         writeln!(sql, "IF EXISTS (SELECT 1 FROM dbo.ConfigCASSave WHERE FileName LIKE N'{}' ESCAPE N'~') THROW 57211, 'Selected staging prefix remains', 1;", quote_string(&pattern)).unwrap();
-        finish_publication_transaction(&mut sql);
+        sql.push_str("COMMIT TRANSACTION;\n");
         return Ok(ExtensionActivationScript {
             sql,
             report,
             recovery,
         });
     }
-    if let Some(schema) = &plan.schema {
-        sql.push_str(&schema.sql);
-        sql.push('\n');
-    }
     for row in &plan.cas_rows {
         writeln!(sql, "IF EXISTS (SELECT 1 FROM dbo.ConfigCAS WITH (UPDLOCK,HOLDLOCK) WHERE FileName=N'{}') BEGIN IF (SELECT COUNT_BIG(*) FROM dbo.ConfigCAS WITH (UPDLOCK,HOLDLOCK) WHERE FileName=N'{}') <> 1 OR (SELECT COUNT_BIG(*) FROM dbo.ConfigCAS WITH (UPDLOCK,HOLDLOCK) WHERE FileName=N'{}' AND Attributes=0 AND DataSize={} AND DATALENGTH(BinaryData)={} AND BinaryData=0x{} AND PartNo=0) <> 1 THROW 57204, 'Immutable ConfigCAS collision or drift', 1; END ELSE BEGIN INSERT dbo.ConfigCAS (FileName,Creation,Modified,Attributes,DataSize,BinaryData,PartNo) VALUES (N'{}',DATEADD(year,2000,SYSUTCDATETIME()),DATEADD(year,2000,SYSUTCDATETIME()),0,{},0x{},0); IF @@ROWCOUNT<>1 THROW 57205, 'ConfigCAS insert failed', 1; END;", row.file_name, row.file_name, row.file_name, row.binary_data.len(), row.binary_data.len(), hex(&row.binary_data), row.file_name, row.binary_data.len(), hex(&row.binary_data)).unwrap();
     }
-    if plan.manage_service_marker {
-        writeln!(sql, "DECLARE @Marker nvarchar(255)=N'{}'; DECLARE @MarkerCount bigint=(SELECT COUNT_BIG(*) FROM dbo.ConfigCAS WITH (UPDLOCK,HOLDLOCK) WHERE FileName=@Marker);", quote_string(&marker)).unwrap();
-        if plan.service_marker.present {
-            sql.push_str("IF @MarkerCount<>1 OR (SELECT COUNT_BIG(*) FROM dbo.ConfigCAS WHERE FileName=@Marker AND Attributes=0 AND DataSize=0 AND DATALENGTH(BinaryData)=0 AND PartNo=0)<>1 THROW 57206, 'dbStruFinal optimistic predicate failed', 1; UPDATE dbo.ConfigCAS SET Modified=DATEADD(year,2000,SYSUTCDATETIME()) WHERE FileName=@Marker AND Attributes=0 AND DataSize=0 AND DATALENGTH(BinaryData)=0 AND PartNo=0; IF @@ROWCOUNT<>1 THROW 57207, 'dbStruFinal refresh failed', 1;\n");
-        } else {
-            sql.push_str("IF @MarkerCount<>0 THROW 57206, 'dbStruFinal appeared after snapshot', 1; INSERT dbo.ConfigCAS (FileName,Creation,Modified,Attributes,DataSize,BinaryData,PartNo) VALUES (@Marker,DATEADD(year,2000,SYSUTCDATETIME()),DATEADD(year,2000,SYSUTCDATETIME()),0,0,0x,0); IF @@ROWCOUNT<>1 THROW 57207, 'dbStruFinal insert failed', 1;\n");
-        }
+    writeln!(sql, "DECLARE @Marker nvarchar(255)=N'{}'; DECLARE @MarkerCount bigint=(SELECT COUNT_BIG(*) FROM dbo.ConfigCAS WITH (UPDLOCK,HOLDLOCK) WHERE FileName=@Marker);", quote_string(&marker)).unwrap();
+    if plan.service_marker.present {
+        sql.push_str("IF @MarkerCount<>1 OR (SELECT COUNT_BIG(*) FROM dbo.ConfigCAS WHERE FileName=@Marker AND Attributes=0 AND DataSize=0 AND DATALENGTH(BinaryData)=0 AND PartNo=0)<>1 THROW 57206, 'dbStruFinal optimistic predicate failed', 1; UPDATE dbo.ConfigCAS SET Modified=DATEADD(year,2000,SYSUTCDATETIME()) WHERE FileName=@Marker AND Attributes=0 AND DataSize=0 AND DATALENGTH(BinaryData)=0 AND PartNo=0; IF @@ROWCOUNT<>1 THROW 57207, 'dbStruFinal refresh failed', 1;\n");
+    } else {
+        sql.push_str("IF @MarkerCount<>0 THROW 57206, 'dbStruFinal appeared after snapshot', 1; INSERT dbo.ConfigCAS (FileName,Creation,Modified,Attributes,DataSize,BinaryData,PartNo) VALUES (@Marker,DATEADD(year,2000,SYSUTCDATETIME()),DATEADD(year,2000,SYSUTCDATETIME()),0,0,0x,0); IF @@ROWCOUNT<>1 THROW 57207, 'dbStruFinal insert failed', 1;\n");
     }
     sql.push_str("UPDATE dbo._ExtensionsInfo SET _UpdateTime=DATEADD(year,2000,SYSUTCDATETIME()), _ExtensionZippedInfo=@After WHERE _IDRRef=@ExtensionId AND _Version=@ExpectedVersion AND DATALENGTH(_ExtensionZippedInfo)=DATALENGTH(@Before) AND _ExtensionZippedInfo=@Before; IF @@ROWCOUNT<>1 THROW 57208, 'Extension registry update lost race', 1;\n");
     writeln!(sql, "DELETE dbo.ConfigCASSave WHERE FileName LIKE N'{}' ESCAPE N'~'; IF @@ROWCOUNT<>{} THROW 57209, 'Selected ConfigCASSave cleanup count changed', 1;", quote_string(&pattern), plan.staged_rows.len()).unwrap();
     sql.push_str("IF (SELECT COUNT_BIG(*) FROM dbo._ExtensionsInfo WHERE _IDRRef=@ExtensionId AND _Version<>@ExpectedVersion AND DATALENGTH(_ExtensionZippedInfo)=DATALENGTH(@After) AND _ExtensionZippedInfo=@After)<>1 THROW 57210, 'Registry postcondition failed', 1;\n");
     writeln!(sql, "IF EXISTS (SELECT 1 FROM dbo.ConfigCASSave WHERE FileName LIKE N'{}' ESCAPE N'~') THROW 57211, 'Selected staging prefix remains', 1;", quote_string(&pattern)).unwrap();
-    finish_publication_transaction(&mut sql);
+    sql.push_str("COMMIT TRANSACTION;\n");
     if sql.len() > MAX_SCRIPT_BYTES {
         return Err(ExtensionActivationError::Limit(format!(
             "SQL script has {} bytes, maximum is {MAX_SCRIPT_BYTES}",
@@ -576,13 +431,6 @@ pub fn render_extension_activation_sql(
         report,
         recovery,
     })
-}
-
-/// Roll back errors that SQL Server does not abort automatically as well.
-fn finish_publication_transaction(sql: &mut String) {
-    sql.push_str(
-        "COMMIT TRANSACTION;\nEND TRY\nBEGIN CATCH\nIF @@TRANCOUNT > 0 ROLLBACK TRANSACTION;\nTHROW;\nEND CATCH;\n",
-    );
 }
 
 /// Binds a recovery transaction to the exact post-publication rowversion/blob.
@@ -597,11 +445,6 @@ pub fn render_extension_recovery_sql(
     if !allow_non_lab {
         return Err(ExtensionActivationError::SafetyGate(
             "--allow-non-lab acknowledgement is required".to_owned(),
-        ));
-    }
-    if recovery.schema_changed {
-        return Err(ExtensionActivationError::Recovery(
-            "this publication changed the extension schema; registry-only recovery would detach stored data from its metadata; restore the verified database backup instead".into(),
         ));
     }
     if current_blob != recovery.published_registry_blob {
@@ -625,11 +468,6 @@ pub fn render_extension_recovery_sql(
     after[4..24].copy_from_slice(&old_root);
     after[30] = 0;
     after[31..35].copy_from_slice(&current_version[4..8]);
-    let after = crate::mssql_extensions::restore_extension_registry_version(
-        &after,
-        &recovery.prior_registry_blob,
-    )
-    .map_err(|e| ExtensionActivationError::Recovery(e.to_string()))?;
     decode_extension_zipped_info(&after)
         .map_err(|e| ExtensionActivationError::Recovery(e.to_string()))?;
     let marker = format!("dbStruFinal{}", recovery.namespace_prefix);
@@ -640,12 +478,10 @@ pub fn render_extension_recovery_sql(
     writeln!(sql, "DECLARE @LockResult int; EXEC @LockResult=sys.sp_getapplock @Resource=N'{}',@LockMode='Exclusive',@LockOwner='Transaction',@LockTimeout=0; IF @LockResult<0 THROW 57220,'Extension recovery lock unavailable',1;", quote_string(&format!("ibcmd-rs:extension-activation:{}", recovery.namespace_prefix))).unwrap();
     writeln!(sql, "DECLARE @Id binary(16)=0x{}; DECLARE @Version binary(8)=0x{}; DECLARE @Before varbinary(max)=0x{}; DECLARE @After varbinary(max)=0x{};", hex(&id), hex(&current_version), hex(current_blob), hex(&after)).unwrap();
     sql.push_str("UPDATE dbo._ExtensionsInfo WITH (UPDLOCK,HOLDLOCK) SET _UpdateTime=DATEADD(year,2000,SYSUTCDATETIME()),_ExtensionZippedInfo=@After WHERE _IDRRef=@Id AND _Version=@Version AND DATALENGTH(_ExtensionZippedInfo)=DATALENGTH(@Before) AND _ExtensionZippedInfo=@Before; IF @@ROWCOUNT<>1 THROW 57221,'Extension recovery optimistic predicate failed',1;\n");
-    if recovery.service_marker_managed {
-        if recovery.service_marker_previously_present {
-            writeln!(sql, "IF (SELECT COUNT_BIG(*) FROM dbo.ConfigCAS WITH (UPDLOCK,HOLDLOCK) WHERE FileName=N'{}')<>1 OR (SELECT COUNT_BIG(*) FROM dbo.ConfigCAS WITH (UPDLOCK,HOLDLOCK) WHERE FileName=N'{}' AND Attributes=0 AND DataSize=0 AND DATALENGTH(BinaryData)=0 AND PartNo=0)<>1 THROW 57222,'dbStruFinal recovery predicate failed',1; UPDATE dbo.ConfigCAS SET Modified=DATEADD(year,2000,SYSUTCDATETIME()) WHERE FileName=N'{}' AND Attributes=0 AND DataSize=0 AND DATALENGTH(BinaryData)=0 AND PartNo=0;", quote_string(&marker), quote_string(&marker), quote_string(&marker)).unwrap();
-        } else {
-            writeln!(sql, "DELETE dbo.ConfigCAS WHERE FileName=N'{}' AND Attributes=0 AND DataSize=0 AND DATALENGTH(BinaryData)=0 AND PartNo=0; IF @@ROWCOUNT<>1 THROW 57222,'dbStruFinal recovery predicate failed',1;", quote_string(&marker)).unwrap();
-        }
+    if recovery.service_marker_previously_present {
+        writeln!(sql, "IF (SELECT COUNT_BIG(*) FROM dbo.ConfigCAS WITH (UPDLOCK,HOLDLOCK) WHERE FileName=N'{}')<>1 OR (SELECT COUNT_BIG(*) FROM dbo.ConfigCAS WITH (UPDLOCK,HOLDLOCK) WHERE FileName=N'{}' AND Attributes=0 AND DataSize=0 AND DATALENGTH(BinaryData)=0 AND PartNo=0)<>1 THROW 57222,'dbStruFinal recovery predicate failed',1; UPDATE dbo.ConfigCAS SET Modified=DATEADD(year,2000,SYSUTCDATETIME()) WHERE FileName=N'{}' AND Attributes=0 AND DataSize=0 AND DATALENGTH(BinaryData)=0 AND PartNo=0;", quote_string(&marker), quote_string(&marker), quote_string(&marker)).unwrap();
+    } else {
+        writeln!(sql, "DELETE dbo.ConfigCAS WHERE FileName=N'{}' AND Attributes=0 AND DataSize=0 AND DATALENGTH(BinaryData)=0 AND PartNo=0; IF @@ROWCOUNT<>1 THROW 57222,'dbStruFinal recovery predicate failed',1;", quote_string(&marker)).unwrap();
     }
     sql.push_str("COMMIT TRANSACTION;\n");
     Ok(sql)
@@ -744,7 +580,6 @@ mod tests {
                 storage_format: 80321,
                 configuration_id: root,
                 descriptor: vec![1, 2, 3],
-                features: Vec::new(),
             },
             vec![
                 ExtensionStageRow::new(root.to_string(), vec![1, 2, 3]),
@@ -763,78 +598,6 @@ mod tests {
             },
             plan,
         )
-    }
-
-    #[test]
-    fn schema_phase_shares_the_registry_transaction_and_cannot_use_registry_only_recovery() {
-        let (snapshot, stage) = fixture();
-        let mut plan = prepare_extension_activation(
-            ExtensionActivationMode::Exclusive,
-            snapshot,
-            &stage,
-            ExtensionServiceMarkerSnapshot { present: true },
-            true,
-        )
-        .unwrap();
-        plan.schema = Some(SchemaPublication {
-            sql: "CREATE TABLE dbo.[_Reference900X1] ([_IDRRef] binary(16) NOT NULL);".into(),
-            tables: vec!["_Reference900X1".into(), "SchemaStorage".into()],
-            objects: vec!["Catalog.Example".into()],
-        });
-        let script = render_extension_activation_sql("db", &plan).unwrap();
-        let text = script.sql();
-        let begin = text.find("BEGIN TRANSACTION").unwrap();
-        let ddl = text.find("CREATE TABLE dbo.[_Reference900X1]").unwrap();
-        let registry = text.find("UPDATE dbo._ExtensionsInfo SET").unwrap();
-        let commit = text.find("COMMIT TRANSACTION").unwrap();
-        assert!(begin < ddl && ddl < registry && registry < commit);
-        assert!(
-            script
-                .report
-                .touched_tables
-                .contains(&"SchemaStorage".to_owned())
-        );
-        assert_eq!(script.report.restructured_objects, vec!["Catalog.Example"]);
-        assert!(script.recovery.schema_changed);
-        let error = render_extension_recovery_sql(
-            "db",
-            &script.recovery,
-            [0; 8],
-            &script.recovery.published_registry_blob,
-            true,
-        )
-        .unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("registry-only recovery would detach stored data")
-        );
-    }
-
-    #[test]
-    fn publication_catches_errors_and_explicitly_rolls_back() {
-        let (snapshot, stage) = fixture();
-        let plan = prepare_extension_activation(
-            ExtensionActivationMode::Exclusive,
-            snapshot,
-            &stage,
-            ExtensionServiceMarkerSnapshot { present: true },
-            true,
-        )
-        .unwrap();
-        let script = render_extension_activation_sql("db", &plan).unwrap();
-        let text = script.sql();
-        let begin = text
-            .find("BEGIN TRY")
-            .expect("publication must catch failures");
-        let write = text.find("INSERT dbo.ConfigCAS").unwrap();
-        let commit = text.find("COMMIT TRANSACTION").unwrap();
-        let catch = text
-            .find("BEGIN CATCH")
-            .expect("publication must roll back");
-        assert!(begin < write && write < commit && commit < catch);
-        assert!(text[catch..].contains("IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION"));
-        assert!(text[catch..].contains("THROW;"));
     }
 
     #[test]
@@ -875,17 +638,6 @@ mod tests {
         assert!(script.sql().contains("USE [db]]name]"));
         assert!(script.sql().contains("ConfigCASSave"));
         assert!(script.sql().contains("ESCAPE N'~'"));
-        let exact_name = "347eea02-0773-11e8-8780-107b44a2858a__configinfo";
-        assert!(script.sql().lines().any(|line| {
-            line.contains("THROW 57203")
-                && line.contains(&format!("WHERE FileName=N'{exact_name}'"))
-                && line.contains(&format!(
-                    "CONVERT(varbinary(max), CONVERT(nvarchar(max), FileName)) = CONVERT(varbinary(max), N'{exact_name}')"
-                ))
-                && line.contains(&format!(
-                    "DATALENGTH(CONVERT(nvarchar(max), FileName)) = DATALENGTH(N'{exact_name}')"
-                ))
-        }));
         assert!(
             script
                 .sql()
@@ -1013,267 +765,5 @@ mod tests {
         assert!(script.sql().contains("DELETE dbo.ConfigCASSave"));
         assert!(!script.sql().contains("UPDATE dbo._ExtensionsInfo SET"));
         assert_eq!(script.report.touched_tables, vec!["ConfigCASSave"]);
-    }
-}
-
-#[cfg(test)]
-mod platform85_tests {
-    use super::*;
-    use crate::mssql_extension_stage::ExtensionStageRow;
-    use crate::mssql_platform_profile::MssqlNativePlatformProfile;
-
-    fn native_fixture() -> (ExtensionRegistrySnapshot, ExtensionStagePlan, Vec<u8>) {
-        native_fixture_parts(
-            include_str!(
-                "../tests/fixtures/native-evidence/extension-apply-851150/registry-snapshot.json"
-            ),
-            include_str!(
-                "../tests/fixtures/native-evidence/extension-apply-851150/registry-before.hex"
-            ),
-            include_str!(
-                "../tests/fixtures/native-evidence/extension-apply-851150/native-stage.json"
-            ),
-            include_str!(
-                "../tests/fixtures/native-evidence/extension-apply-851150/registry-applied.hex"
-            ),
-        )
-    }
-
-    fn native_fixture_parts(
-        metadata: &str,
-        before: &str,
-        rows: &str,
-        after: &str,
-    ) -> (ExtensionRegistrySnapshot, ExtensionStagePlan, Vec<u8>) {
-        let metadata: serde_json::Value = serde_json::from_str(metadata).unwrap();
-        let array = |name: &str| {
-            metadata[name]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|x| x.as_u64().unwrap() as u8)
-                .collect::<Vec<_>>()
-        };
-        let id: [u8; 16] = array("extension_id").try_into().unwrap();
-        let decode = |text: &str| {
-            text.trim()
-                .as_bytes()
-                .chunks_exact(2)
-                .map(|p| (digit(p[0]).unwrap() << 4) | digit(p[1]).unwrap())
-                .collect::<Vec<_>>()
-        };
-        let snapshot = ExtensionRegistrySnapshot {
-            extension_id: id,
-            version: array("version").try_into().unwrap(),
-            zipped_info: decode(before),
-        };
-        let rows: Vec<serde_json::Value> = serde_json::from_str(rows).unwrap();
-        let rows = rows
-            .iter()
-            .map(|r| {
-                ExtensionStageRow::new(
-                    r["name"].as_str().unwrap(),
-                    crate::module_blob::decode_base64_mime(r["packed"].as_str().unwrap()).unwrap(),
-                )
-            })
-            .collect();
-        (
-            snapshot,
-            ExtensionStagePlan::from_complete_rows(id, rows).unwrap(),
-            decode(after),
-        )
-    }
-
-    #[test]
-    fn review_579_recovery_restores_prior_version_and_envelope_on_both_builds() {
-        let native27 = native_fixture_parts(
-            include_str!(
-                "../tests/fixtures/native-evidence/extension-apply-83272214/registry-snapshot.json"
-            ),
-            include_str!(
-                "../tests/fixtures/native-evidence/extension-apply-83272214/registry-before.hex"
-            ),
-            include_str!(
-                "../tests/fixtures/native-evidence/extension-apply-83272214/native-stage.json"
-            ),
-            include_str!(
-                "../tests/fixtures/native-evidence/extension-apply-83272214/registry-applied.hex"
-            ),
-        );
-        for (profile, (snapshot, stage, _)) in [
-            (
-                MssqlNativePlatformProfile::Platform8_5_1_1150,
-                native_fixture(),
-            ),
-            (MssqlNativePlatformProfile::Platform8_3_27_2214, native27),
-        ] {
-            let prior_blob = snapshot.zipped_info.clone();
-            let prior = decode_extension_zipped_info(&prior_blob).unwrap();
-            let plan = prepare_extension_activation_for_profile(
-                profile,
-                ExtensionActivationMode::Exclusive,
-                snapshot,
-                &stage,
-                ExtensionServiceMarkerSnapshot { present: true },
-                true,
-            )
-            .unwrap();
-            let recovery = plan.recovery();
-            assert_ne!(
-                decode_extension_zipped_info(&recovery.published_registry_blob)
-                    .unwrap()
-                    .version,
-                prior.version
-            );
-            let current_version = [0, 0, 0, 0, 0, 1, 2, 3];
-            let sql = render_extension_recovery_sql(
-                "synthetic",
-                &recovery,
-                current_version,
-                &recovery.published_registry_blob,
-                true,
-            )
-            .unwrap();
-            let after_hex = sql
-                .split("DECLARE @After varbinary(max)=0x")
-                .nth(1)
-                .unwrap()
-                .split(';')
-                .next()
-                .unwrap();
-            let after = after_hex
-                .as_bytes()
-                .chunks_exact(2)
-                .map(|pair| (digit(pair[0]).unwrap() << 4) | digit(pair[1]).unwrap())
-                .collect::<Vec<_>>();
-            let decoded = decode_extension_zipped_info(&after).unwrap();
-            assert_eq!(decoded.version, prior.version, "{}", profile.id());
-            assert_eq!(decoded.active_cas_root, prior.active_cas_root);
-            let mut expected = prior_blob;
-            expected[30] = 0;
-            expected[31..35].copy_from_slice(&current_version[4..8]);
-            assert_eq!(after, expected, "{}", profile.id());
-        }
-    }
-
-    #[test]
-    fn native_83272214_storage_and_version_transition_are_exact() {
-        let (snapshot, stage, expected) = native_fixture_parts(
-            include_str!(
-                "../tests/fixtures/native-evidence/extension-apply-83272214/registry-snapshot.json"
-            ),
-            include_str!(
-                "../tests/fixtures/native-evidence/extension-apply-83272214/registry-before.hex"
-            ),
-            include_str!(
-                "../tests/fixtures/native-evidence/extension-apply-83272214/native-stage.json"
-            ),
-            include_str!(
-                "../tests/fixtures/native-evidence/extension-apply-83272214/registry-applied.hex"
-            ),
-        );
-        let plan = prepare_extension_activation_for_profile(
-            MssqlNativePlatformProfile::Platform8_3_27_2214,
-            ExtensionActivationMode::Exclusive,
-            snapshot,
-            &stage,
-            ExtensionServiceMarkerSnapshot { present: true },
-            true,
-        )
-        .unwrap();
-        assert_eq!(plan.registry_after, expected);
-        assert!(plan.recovery().service_marker_managed);
-    }
-
-    #[test]
-    fn native_851150_registry_transition_and_marker_policy_are_exact() {
-        let (snapshot, stage, expected) = native_fixture();
-        let plan = prepare_extension_activation_for_profile(
-            MssqlNativePlatformProfile::Platform8_5_1_1150,
-            ExtensionActivationMode::Exclusive,
-            snapshot,
-            &stage,
-            ExtensionServiceMarkerSnapshot { present: false },
-            true,
-        )
-        .unwrap();
-        assert_eq!(plan.registry_after, expected);
-        assert!(!plan.recovery().service_marker_managed);
-        let script = render_extension_activation_sql("synthetic", &plan).unwrap();
-        assert!(!script.sql().contains("dbStruFinal"));
-        assert!(!script.sql().contains("dbo.Params"));
-        assert!(script.sql().contains("optimistic predicate failed"));
-        let recovery = render_extension_recovery_sql(
-            "synthetic",
-            &script.recovery,
-            [0; 8],
-            &script.recovery.published_registry_blob,
-            true,
-        )
-        .unwrap();
-        assert!(!recovery.contains("dbStruFinal"));
-    }
-
-    #[test]
-    fn native_851150_refreshes_existing_legacy_marker() {
-        let (snapshot, stage, _) = native_fixture();
-        let plan = prepare_extension_activation_for_profile(
-            MssqlNativePlatformProfile::Platform8_5_1_1150,
-            ExtensionActivationMode::Exclusive,
-            snapshot,
-            &stage,
-            ExtensionServiceMarkerSnapshot { present: true },
-            true,
-        )
-        .unwrap();
-        assert!(plan.recovery().service_marker_managed);
-        let script = render_extension_activation_sql("synthetic", &plan).unwrap();
-        assert!(script.sql().contains("dbStruFinal refresh failed"));
-        assert!(!script.sql().contains("dbStruFinal insert failed"));
-    }
-
-    #[test]
-    fn native_851150_stage_rejects_drift_online_and_cross_profile() {
-        let (snapshot, stage, _) = native_fixture();
-        assert!(
-            prepare_extension_activation_for_profile(
-                MssqlNativePlatformProfile::Platform8_5_1_1150,
-                ExtensionActivationMode::Online,
-                snapshot.clone(),
-                &stage,
-                ExtensionServiceMarkerSnapshot { present: false },
-                true
-            )
-            .is_err()
-        );
-        assert!(
-            prepare_extension_activation_for_profile(
-                MssqlNativePlatformProfile::Platform8_3_27_2214,
-                ExtensionActivationMode::Exclusive,
-                snapshot.clone(),
-                &stage,
-                ExtensionServiceMarkerSnapshot { present: false },
-                true
-            )
-            .is_err()
-        );
-        let mut rows = stage.rows().to_vec();
-        rows.iter_mut()
-            .find(|r| r.logical_name != "configinfo")
-            .unwrap()
-            .binary_data
-            .push(0);
-        let broken = ExtensionStagePlan::from_complete_rows(snapshot.extension_id, rows).unwrap();
-        assert!(
-            prepare_extension_activation_for_profile(
-                MssqlNativePlatformProfile::Platform8_5_1_1150,
-                ExtensionActivationMode::Exclusive,
-                snapshot,
-                &broken,
-                ExtensionServiceMarkerSnapshot { present: false },
-                true
-            )
-            .is_err()
-        );
     }
 }

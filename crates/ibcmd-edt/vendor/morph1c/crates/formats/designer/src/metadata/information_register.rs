@@ -149,15 +149,7 @@ fn base_lookup(field: FieldId) -> Option<FieldProjection> {
 pub struct DesignerResource;
 impl LocusMap for DesignerResource {
     fn lookup(&self, field: FieldId) -> Option<FieldProjection> {
-        if let Some(p) = base_lookup(field) {
-            return Some(p);
-        }
-        match field {
-            base::F_BINARY_DATA_STORAGE_LOCATION_USE => {
-                Some(fp(&["BinaryDataStorageLocationUse"], Codec::EnumSparse))
-            }
-            _ => None,
-        }
+        base_lookup(field)
     }
 }
 pub struct DesignerAttribute;

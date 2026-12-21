@@ -25,7 +25,7 @@
 //!   панели на platform-uuid и несёт список `<panelDef>`; EDT (`g5.1c.ru/v8/dt/cai`,
 //!   атрибутный) зовёт панели ИМЕНАМИ и перечисляет неразмещённые `<unset>`. Связка —
 //!   [`STANDARD_CLIENT_PANELS`]; ОБЕ проекции выводимы из одного канона (§1.6):
-//!   designer-`<panelDef>` хранит объявленное упорядоченное подмножество таблицы, EDT-`<unset>`
+//!   designer-`<panelDef>`-список ОБЯЗАН быть полной таблицей в её порядке, EDT-`<unset>`
 //!   ОБЯЗАН быть дополнением размещённых панелей в порядке таблицы (§1.0-проверяется);
 //!   `displayType="PictureAndText"` witnessed ТОЛЬКО у SectionPanel — константа проекции.
 
@@ -33,13 +33,13 @@ use std::path::Path;
 
 use formats_xml::registry::Format;
 use morph1c_core::ir::{
-    CaiGroup, CaiPanel, CaiRegion, ClientApplicationInterface, CommandInterface, HomePageItem,
+    CaiGroup, CaiPanel, ClientApplicationInterface, CommandInterface, HomePageItem,
     HomePageWorkArea, MetadataObject, RoleVisibility, STANDARD_CLIENT_PANELS,
 };
 use morph1c_core::version::FormatVersion;
 
+use crate::standalone_content_read::{bool_text, name_text, parse_bool, parse_u64, Cursor};
 use crate::ConvertError;
-use crate::standalone_content_read::{Cursor, bool_text, name_text, parse_bool, parse_u64};
 
 /// UTF-8 BOM — Designer-файлы его несут, EDT нет (witnessed ERP, как все Ext-сайдкары).
 const BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
@@ -117,12 +117,7 @@ pub(crate) fn write_config_interfaces(
     }
     let target = crate::sidecar_version::write_target();
     if let Some(ci) = &obj.root_command_interface {
-        write_file(
-            format,
-            ext_dir,
-            ROOT_CI_FILES,
-            &config_cmi_bytes(format, ci, target),
-        )?;
+        write_file(format, ext_dir, ROOT_CI_FILES, &config_cmi_bytes(format, ci, target))?;
     }
     if let Some(ci) = &obj.main_section_command_interface {
         write_file(
@@ -133,8 +128,6 @@ pub(crate) fn write_config_interfaces(
         )?;
     }
     if let Some(hp) = &obj.home_page_work_area {
-        validate_hpwa(hp)
-            .map_err(|reason| read_err(obj, &ext_dir.join(file_name(format, HPWA_FILES)), reason))?;
         let bytes = match format {
             Format::Designer => serialize_hpwa_designer(hp, target),
             Format::Edt => serialize_hpwa_edt(hp),
@@ -143,8 +136,6 @@ pub(crate) fn write_config_interfaces(
         write_file(format, ext_dir, HPWA_FILES, &bytes)?;
     }
     if let Some(cai) = &obj.client_application_interface {
-        validate_cai(cai)
-            .map_err(|reason| read_err(obj, &ext_dir.join(file_name(format, CAI_FILES)), reason))?;
         let bytes = match format {
             Format::Designer => serialize_cai_designer(cai),
             Format::Edt => serialize_cai_edt(cai),
@@ -258,20 +249,7 @@ fn read_config_cmi(
                 crate::cmi_read::PLACEMENT_MANUAL,
             )
         }
-        Format::Edt => {
-            // EDT sidecars checked out with LF (.gitattributes) or written by
-            // current EDT use pure LF while older exports use CRLF. Re-apply
-            // pure-LF framing to the self-check bytes without normalizing mixed EOL.
-            let back = crate::cmi_read::serialize_edt(&ci);
-            if !bytes.contains(&b'\r') && bytes.contains(&b'\n') {
-                String::from_utf8(back)
-                    .expect("cmi EDT serialization is UTF-8")
-                    .replace("\r\n", "\n")
-                    .into_bytes()
-            } else {
-                back
-            }
-        }
+        Format::Edt => crate::cmi_read::serialize_edt(&ci),
         Format::Cf => unreachable!("cf returned in the caller"),
     };
     self_check(obj, &path, &bytes, &back)?;
@@ -318,33 +296,6 @@ const HPWA_DESIGNER_HEAD: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n
 const HPWA_EDT_HEAD: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<hpwa:HomePageWorkArea \
                              xmlns:hpwa=\"http://g5.1c.ru/v8/dt/hpwa\">\r\n";
 
-/// Default EDT HomePageWorkArea template (enum literal 0, omitted by EMF/EDT).
-const HPWA_ONE_COLUMN: &str = "OneColumn";
-const HPWA_TWO_EQUAL: &str = "TwoColumnsEqualWidth";
-const HPWA_TWO_VARIABLE: &str = "TwoColumnsVariableWidth";
-
-fn is_known_hpwa_template(template: &str) -> bool {
-    matches!(
-        template,
-        HPWA_ONE_COLUMN | HPWA_TWO_EQUAL | HPWA_TWO_VARIABLE
-    )
-}
-
-fn validate_hpwa(hp: &HomePageWorkArea) -> Result<(), String> {
-    if !is_known_hpwa_template(&hp.template) {
-        return Err(format!(
-            "unsupported HomePageWorkArea template {:?} — §1.0",
-            hp.template
-        ));
-    }
-    if hp.template == HPWA_ONE_COLUMN && !hp.right.is_empty() {
-        return Err(
-            "OneColumn HomePageWorkArea cannot carry right-column items — §1.0".to_string(),
-        );
-    }
-    Ok(())
-}
-
 /// Прочитать сайдкар рабочей области (если существует): строгий парс + §1.0-самопроверка.
 fn read_hpwa(
     format: Format,
@@ -366,27 +317,8 @@ fn read_hpwa(
             (hp, back)
         }
         Format::Edt => {
-            // Current-EDT writers frame sidecars with LF while older ones used CRLF.
-            // The witnessed byte shape is preserved per source: parse a normalized
-            // CRLF copy, then re-apply the source framing to the self-check bytes.
-            let text = std::str::from_utf8(&bytes).map_err(|e| {
-                read_err(obj, &path, format!("not UTF-8: {e}"))
-            })?;
-            let lf = !text.contains("\r\n");
-            let normalized = if lf {
-                text.replace('\n', "\r\n")
-            } else {
-                text.to_string()
-            };
-            let hp = parse_hpwa_edt(normalized.as_bytes()).map_err(|r| read_err(obj, &path, r))?;
-            let back = if lf {
-                String::from_utf8(serialize_hpwa_edt(&hp))
-                    .expect("hpwa EDT serialization is UTF-8")
-                    .replace("\r\n", "\n")
-                    .into_bytes()
-            } else {
-                serialize_hpwa_edt(&hp)
-            };
+            let hp = parse_hpwa_edt(&bytes).map_err(|r| read_err(obj, &path, r))?;
+            let back = serialize_hpwa_edt(&hp);
             (hp, back)
         }
         Format::Cf => unreachable!("cf returned in the caller"),
@@ -408,61 +340,43 @@ fn parse_hpwa_designer(bytes: &[u8]) -> Result<(HomePageWorkArea, FormatVersion)
     let version = crate::sidecar_version::parse_witnessed(&version, "home page work area")?;
     cur.expect(">\r\n\t<WorkingAreaTemplate>")?;
     let template = name_text(cur.until("</WorkingAreaTemplate>\r\n")?)?;
-    if !is_known_hpwa_template(&template) {
-        return Err(format!(
-            "unsupported Designer WorkingAreaTemplate {template:?} — §1.0"
-        ));
-    }
-    let (left, right) = if template == HPWA_ONE_COLUMN {
-        (parse_hpwa_designer_column(&mut cur, "Column")?, Vec::new())
-    } else {
-        (
-            parse_hpwa_designer_column(&mut cur, "LeftColumn")?,
-            parse_hpwa_designer_column(&mut cur, "RightColumn")?,
-        )
+    let mut hp = HomePageWorkArea {
+        template,
+        left: Vec::new(),
+        right: Vec::new(),
     };
+    for region in ["LeftColumn", "RightColumn"] {
+        cur.expect(&format!("\t<{region}>\r\n"))?;
+        let mut items = Vec::new();
+        while cur.try_expect("\t\t<Item>\r\n\t\t\t<Form>") {
+            let form = name_text(cur.until("</Form>\r\n\t\t\t<Height>")?)?;
+            let height = parse_u64(&cur.until("</Height>\r\n")?)?;
+            cur.expect("\t\t\t<Visibility>\r\n\t\t\t\t<xr:Common>")?;
+            let common_visible = parse_bool(&cur.until("</xr:Common>\r\n")?)?;
+            let mut role_values = Vec::new();
+            while cur.try_expect("\t\t\t\t<xr:Value name=\"") {
+                let role = name_text(cur.until("\">")?)?;
+                let visible = parse_bool(&cur.until("</xr:Value>\r\n")?)?;
+                role_values.push(RoleVisibility { role, visible });
+            }
+            cur.expect("\t\t\t</Visibility>\r\n\t\t</Item>\r\n")?;
+            items.push(HomePageItem {
+                form,
+                height,
+                common_visible,
+                role_values,
+            });
+        }
+        cur.expect(&format!("\t</{region}>\r\n"))?;
+        if region == "LeftColumn" {
+            hp.left = items;
+        } else {
+            hp.right = items;
+        }
+    }
     cur.expect("</HomePageWorkArea>")?;
     cur.expect_eof()?;
-    Ok((
-        HomePageWorkArea {
-            template,
-            left,
-            right,
-        },
-        version,
-    ))
-}
-
-fn parse_hpwa_designer_column(
-    cur: &mut Cursor<'_>,
-    region: &str,
-) -> Result<Vec<HomePageItem>, String> {
-    if cur.try_expect(&format!("\t<{region}/>\r\n")) {
-        return Ok(Vec::new());
-    }
-    cur.expect(&format!("\t<{region}>\r\n"))?;
-    let mut items = Vec::new();
-    while cur.try_expect("\t\t<Item>\r\n\t\t\t<Form>") {
-        let form = name_text(cur.until("</Form>\r\n\t\t\t<Height>")?)?;
-        let height = parse_u64(&cur.until("</Height>\r\n")?)?;
-        cur.expect("\t\t\t<Visibility>\r\n\t\t\t\t<xr:Common>")?;
-        let common_visible = parse_bool(&cur.until("</xr:Common>\r\n")?)?;
-        let mut role_values = Vec::new();
-        while cur.try_expect("\t\t\t\t<xr:Value name=\"") {
-            let role = name_text(cur.until("\">")?)?;
-            let visible = parse_bool(&cur.until("</xr:Value>\r\n")?)?;
-            role_values.push(RoleVisibility { role, visible });
-        }
-        cur.expect("\t\t\t</Visibility>\r\n\t\t</Item>\r\n")?;
-        items.push(HomePageItem {
-            form,
-            height,
-            common_visible,
-            role_values,
-        });
-    }
-    cur.expect(&format!("\t</{region}>\r\n"))?;
-    Ok(items)
+    Ok((hp, version))
 }
 
 /// Designer-байты из канона под ЗАДАННОЙ версией (обратная [`parse_hpwa_designer`]).
@@ -473,42 +387,31 @@ fn serialize_hpwa_designer(hp: &HomePageWorkArea, version: FormatVersion) -> Vec
     out.push_str("\">\r\n\t<WorkingAreaTemplate>");
     out.push_str(&hp.template);
     out.push_str("</WorkingAreaTemplate>\r\n");
-    if hp.template == HPWA_ONE_COLUMN {
-        push_hpwa_designer_column(&mut out, "Column", &hp.left);
-    } else {
-        push_hpwa_designer_column(&mut out, "LeftColumn", &hp.left);
-        push_hpwa_designer_column(&mut out, "RightColumn", &hp.right);
+    for (region, items) in [("LeftColumn", &hp.left), ("RightColumn", &hp.right)] {
+        out.push_str(&format!("\t<{region}>\r\n"));
+        for it in items {
+            out.push_str("\t\t<Item>\r\n\t\t\t<Form>");
+            out.push_str(&it.form);
+            out.push_str("</Form>\r\n\t\t\t<Height>");
+            out.push_str(&it.height.to_string());
+            out.push_str("</Height>\r\n\t\t\t<Visibility>\r\n\t\t\t\t<xr:Common>");
+            out.push_str(bool_text(it.common_visible));
+            out.push_str("</xr:Common>\r\n");
+            for rv in &it.role_values {
+                out.push_str("\t\t\t\t<xr:Value name=\"");
+                out.push_str(&rv.role);
+                out.push_str("\">");
+                out.push_str(bool_text(rv.visible));
+                out.push_str("</xr:Value>\r\n");
+            }
+            out.push_str("\t\t\t</Visibility>\r\n\t\t</Item>\r\n");
+        }
+        out.push_str(&format!("\t</{region}>\r\n"));
     }
     out.push_str("</HomePageWorkArea>");
     let mut bytes = BOM.to_vec();
     bytes.extend_from_slice(out.as_bytes());
     bytes
-}
-
-fn push_hpwa_designer_column(out: &mut String, region: &str, items: &[HomePageItem]) {
-    if items.is_empty() {
-        out.push_str(&format!("\t<{region}/>\r\n"));
-        return;
-    }
-    out.push_str(&format!("\t<{region}>\r\n"));
-    for it in items {
-        out.push_str("\t\t<Item>\r\n\t\t\t<Form>");
-        out.push_str(&it.form);
-        out.push_str("</Form>\r\n\t\t\t<Height>");
-        out.push_str(&it.height.to_string());
-        out.push_str("</Height>\r\n\t\t\t<Visibility>\r\n\t\t\t\t<xr:Common>");
-        out.push_str(bool_text(it.common_visible));
-        out.push_str("</xr:Common>\r\n");
-        for rv in &it.role_values {
-            out.push_str("\t\t\t\t<xr:Value name=\"");
-            out.push_str(&rv.role);
-            out.push_str("\">");
-            out.push_str(bool_text(rv.visible));
-            out.push_str("</xr:Value>\r\n");
-        }
-        out.push_str("\t\t\t</Visibility>\r\n\t\t</Item>\r\n");
-    }
-    out.push_str(&format!("\t</{region}>\r\n"));
 }
 
 // ---------------------------------------------------------------------------
@@ -517,7 +420,6 @@ fn push_hpwa_designer_column(out: &mut String, region: &str, items: &[HomePageIt
 
 /// Разобрать EDT-байты → канон. `<visibility/>` == Common false без ролей; `<common>true`
 /// эмитится только при TRUE; роли — `<for>` по образцу `.cmi` (общая под-схема Visibility).
-/// Опущенный `<workingAreaTemplate>` означает дефолтный шаблон `OneColumn` с одной колонкой.
 fn parse_hpwa_edt(bytes: &[u8]) -> Result<HomePageWorkArea, String> {
     if bytes.starts_with(BOM) {
         return Err("EDT sidecar carries a BOM (witnessed: it does NOT) — §1.0".into());
@@ -525,122 +427,93 @@ fn parse_hpwa_edt(bytes: &[u8]) -> Result<HomePageWorkArea, String> {
     let text = std::str::from_utf8(bytes).map_err(|e| format!("not UTF-8: {e}"))?;
     let mut cur = Cursor::new(text);
     cur.expect(HPWA_EDT_HEAD)?;
-    let template = if cur.try_expect("  <workingAreaTemplate>") {
-        let template = name_text(cur.until("</workingAreaTemplate>\r\n")?)?;
-        if !matches!(template.as_str(), HPWA_TWO_EQUAL | HPWA_TWO_VARIABLE) {
-            return Err(format!(
-                "unsupported explicit EDT workingAreaTemplate {template:?} — §1.0"
-            ));
+    cur.expect("  <workingAreaTemplate>")?;
+    let template = name_text(cur.until("</workingAreaTemplate>\r\n")?)?;
+    let mut hp = HomePageWorkArea {
+        template,
+        left: Vec::new(),
+        right: Vec::new(),
+    };
+    for side in 0..2 {
+        cur.expect("  <columns>\r\n")?;
+        let mut items = Vec::new();
+        while cur.try_expect("    <items>\r\n      <form>") {
+            let form = name_text(cur.until("</form>\r\n      <height>")?)?;
+            let height = parse_u64(&cur.until("</height>\r\n")?)?;
+            let (common_visible, role_values) = if cur.try_expect("      <visibility/>\r\n") {
+                (false, Vec::new())
+            } else {
+                cur.expect("      <visibility>\r\n")?;
+                let common = cur.try_expect("        <common>true</common>\r\n");
+                let mut roles = Vec::new();
+                while cur.try_expect("        <for>\r\n") {
+                    let visible = cur.try_expect("          <value>true</value>\r\n");
+                    cur.expect("          <role>")?;
+                    let role = name_text(cur.until("</role>\r\n        </for>\r\n")?)?;
+                    roles.push(RoleVisibility { role, visible });
+                }
+                cur.expect("      </visibility>\r\n")?;
+                (common, roles)
+            };
+            cur.expect("    </items>\r\n")?;
+            items.push(HomePageItem {
+                form,
+                height,
+                common_visible,
+                role_values,
+            });
         }
-        template
-    } else {
-        HPWA_ONE_COLUMN.to_string()
-    };
-    let (left, right) = if template == HPWA_ONE_COLUMN {
-        (parse_hpwa_edt_column(&mut cur)?, Vec::new())
-    } else {
-        (
-            parse_hpwa_edt_column(&mut cur)?,
-            parse_hpwa_edt_column(&mut cur)?,
-        )
-    };
+        cur.expect("  </columns>\r\n")?;
+        if side == 0 {
+            hp.left = items;
+        } else {
+            hp.right = items;
+        }
+    }
     cur.expect("</hpwa:HomePageWorkArea>\r\n")?;
     cur.expect_eof()?;
-    Ok(HomePageWorkArea {
-        template,
-        left,
-        right,
-    })
-}
-
-fn parse_hpwa_edt_column(cur: &mut Cursor<'_>) -> Result<Vec<HomePageItem>, String> {
-    if cur.try_expect("  <columns/>\r\n") {
-        return Ok(Vec::new());
-    }
-    cur.expect("  <columns>\r\n")?;
-    let mut items = Vec::new();
-    while cur.try_expect("    <items>\r\n      <form>") {
-        let form = name_text(cur.until("</form>\r\n      <height>")?)?;
-        let height = parse_u64(&cur.until("</height>\r\n")?)?;
-        let (common_visible, role_values) = if cur.try_expect("      <visibility/>\r\n") {
-            (false, Vec::new())
-        } else {
-            cur.expect("      <visibility>\r\n")?;
-            let common = cur.try_expect("        <common>true</common>\r\n");
-            let mut roles = Vec::new();
-            while cur.try_expect("        <for>\r\n") {
-                let visible = cur.try_expect("          <value>true</value>\r\n");
-                cur.expect("          <role>")?;
-                let role = name_text(cur.until("</role>\r\n        </for>\r\n")?)?;
-                roles.push(RoleVisibility { role, visible });
-            }
-            cur.expect("      </visibility>\r\n")?;
-            (common, roles)
-        };
-        cur.expect("    </items>\r\n")?;
-        items.push(HomePageItem {
-            form,
-            height,
-            common_visible,
-            role_values,
-        });
-    }
-    cur.expect("  </columns>\r\n")?;
-    Ok(items)
+    Ok(hp)
 }
 
 /// EDT-байты из канона (обратная [`parse_hpwa_edt`]).
 fn serialize_hpwa_edt(hp: &HomePageWorkArea) -> Vec<u8> {
     let mut out = String::new();
     out.push_str(HPWA_EDT_HEAD);
-    if hp.template != HPWA_ONE_COLUMN {
-        out.push_str("  <workingAreaTemplate>");
-        out.push_str(&hp.template);
-        out.push_str("</workingAreaTemplate>\r\n");
-    }
-    if hp.template == HPWA_ONE_COLUMN {
-        push_hpwa_edt_column(&mut out, &hp.left);
-    } else {
-        push_hpwa_edt_column(&mut out, &hp.left);
-        push_hpwa_edt_column(&mut out, &hp.right);
+    out.push_str("  <workingAreaTemplate>");
+    out.push_str(&hp.template);
+    out.push_str("</workingAreaTemplate>\r\n");
+    for items in [&hp.left, &hp.right] {
+        out.push_str("  <columns>\r\n");
+        for it in items {
+            out.push_str("    <items>\r\n      <form>");
+            out.push_str(&it.form);
+            out.push_str("</form>\r\n      <height>");
+            out.push_str(&it.height.to_string());
+            out.push_str("</height>\r\n");
+            if !it.common_visible && it.role_values.is_empty() {
+                out.push_str("      <visibility/>\r\n");
+            } else {
+                out.push_str("      <visibility>\r\n");
+                if it.common_visible {
+                    out.push_str("        <common>true</common>\r\n");
+                }
+                for rv in &it.role_values {
+                    out.push_str("        <for>\r\n");
+                    if rv.visible {
+                        out.push_str("          <value>true</value>\r\n");
+                    }
+                    out.push_str("          <role>");
+                    out.push_str(&rv.role);
+                    out.push_str("</role>\r\n        </for>\r\n");
+                }
+                out.push_str("      </visibility>\r\n");
+            }
+            out.push_str("    </items>\r\n");
+        }
+        out.push_str("  </columns>\r\n");
     }
     out.push_str("</hpwa:HomePageWorkArea>\r\n");
     out.into_bytes()
-}
-
-fn push_hpwa_edt_column(out: &mut String, items: &[HomePageItem]) {
-    if items.is_empty() {
-        out.push_str("  <columns/>\r\n");
-        return;
-    }
-    out.push_str("  <columns>\r\n");
-    for it in items {
-        out.push_str("    <items>\r\n      <form>");
-        out.push_str(&it.form);
-        out.push_str("</form>\r\n      <height>");
-        out.push_str(&it.height.to_string());
-        out.push_str("</height>\r\n");
-        if !it.common_visible && it.role_values.is_empty() {
-            out.push_str("      <visibility/>\r\n");
-        } else {
-            out.push_str("      <visibility>\r\n");
-            if it.common_visible {
-                out.push_str("        <common>true</common>\r\n");
-            }
-            for rv in &it.role_values {
-                out.push_str("        <for>\r\n");
-                if rv.visible {
-                    out.push_str("          <value>true</value>\r\n");
-                }
-                out.push_str("          <role>");
-                out.push_str(&rv.role);
-                out.push_str("</role>\r\n        </for>\r\n");
-            }
-            out.push_str("      </visibility>\r\n");
-        }
-        out.push_str("    </items>\r\n");
-    }
-    out.push_str("  </columns>\r\n");
 }
 
 // ---------------------------------------------------------------------------
@@ -649,7 +522,8 @@ fn push_hpwa_edt_column(out: &mut String, items: &[HomePageItem]) {
 
 /// Designer: пролог + корневой тег ЦЕЛИКОМ (версии НЕТ — witnessed ERP; диалект
 /// `managed-application/core`, `xsi:type="InterfaceLayouter"`).
-const CAI_DESIGNER_HEAD: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<ClientApplicationInterface \
+const CAI_DESIGNER_HEAD: &str =
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<ClientApplicationInterface \
      xmlns=\"http://v8.1c.ru/8.2/managed-application/core\" \
      xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" \
      xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" \
@@ -695,17 +569,17 @@ fn panel_uuid_for_name(name: &str) -> Result<&'static str, String> {
 
 /// Неразмещённые панели канона = таблица МИНУС размещённые, в порядке таблицы (§1.6:
 /// designer-`<panelDef>`-список и EDT-`<unset>`-список оба выводимы из канона).
-fn unset_panels(cai: &ClientApplicationInterface) -> Vec<&str> {
+fn unset_panels(cai: &ClientApplicationInterface) -> Vec<&'static str> {
     let used: Vec<&str> = cai
         .top
         .iter()
         .chain(cai.left.iter())
-        .flat_map(CaiRegion::panels)
+        .flat_map(|group| &group.panels)
         .map(|p| p.name.as_str())
         .collect();
-    cai.available_panels
+    STANDARD_CLIENT_PANELS
         .iter()
-        .map(String::as_str)
+        .map(|(n, _)| *n)
         .filter(|n| !used.contains(n))
         .collect()
 }
@@ -742,69 +616,9 @@ fn read_cai(
     Ok(Some(cai))
 }
 
-/// Both witnessed shapes retain their identity: one direct panel or a group.
-fn validate_cai(cai: &ClientApplicationInterface) -> Result<(), String> {
-    let ordered: Vec<&str> = STANDARD_CLIENT_PANELS
-        .iter()
-        .map(|(name, _)| *name)
-        .filter(|name| {
-            cai.available_panels
-                .iter()
-                .any(|value| value.as_str() == *name)
-        })
-        .collect();
-    if !cai.available_panels.iter().map(String::as_str).eq(ordered) {
-        return Err("unknown, duplicate or reordered panel definitions (§1.0)".into());
-    }
-    for panel in cai.top.iter().chain(&cai.left).flat_map(CaiRegion::panels) {
-        panel_uuid_for_name(&panel.name)?;
-        if !cai.available_panels.contains(&panel.name) {
-            return Err("placed panel is missing from declared definitions (§1.0)".into());
-        }
-    }
-    Ok(())
-}
-
-fn designer_panel(cur: &mut Cursor<'_>, indent: &str) -> Result<CaiPanel, String> {
-    let id = name_text(cur.until(&format!("\">\r\n{indent}\t<uuid>"))?)?;
-    let uuid = name_text(cur.until("</uuid>\r\n")?)?;
-    let mut height = None;
-    let mut designer_default_height = false;
-    if cur.try_expect(&format!("{indent}\t<height>")) {
-        let h = parse_u64(&cur.until("</height>\r\n")?)?;
-        if h == 1 {
-            designer_default_height = true;
-        } else {
-            height = Some(h);
-        }
-    }
-    cur.expect(&format!("{indent}</panel>\r\n"))?;
-    Ok(CaiPanel {
-        id,
-        name: panel_name_for_uuid(&uuid)?.to_owned(),
-        height,
-        designer_default_height,
-    })
-}
-
-/// Одна Designer-область (`<top>`/`<left>`): панель либо группа, чьи дети —
-/// вложенные группы с id или анонимные группы с одной панелью.
-fn designer_cai_region(cur: &mut Cursor<'_>) -> Result<CaiRegion, String> {
-    if cur.try_expect("\t\t<panel id=\"") {
-        Ok(CaiRegion::Panel(designer_panel(cur, "\t\t")?))
-    } else {
-        cur.expect("\t\t<group id=\"")?;
-        let id = name_text(cur.until("\">\r\n")?)?;
-        let mut panels = Vec::new();
-        while cur.try_expect("\t\t\t<group>\r\n\t\t\t\t<panel id=\"") {
-            panels.push(designer_panel(cur, "\t\t\t\t")?);
-            cur.expect("\t\t\t</group>\r\n")?;
-        }
-        cur.expect("\t\t</group>\r\n")?;
-        Ok(CaiRegion::Group(CaiGroup { id, panels }))
-    }
-}
-
+/// Разобрать Designer-байты → канон. Каждая панель обёрнута АНОНИМНОЙ `<group>` с ровно
+/// одним `<panel>` (структурный шум разметки — в каноне не представлен); `<panelDef>`-список
+/// §1.0-ОБЯЗАН быть полной таблицей [`STANDARD_CLIENT_PANELS`] в её порядке.
 fn parse_cai_designer(bytes: &[u8]) -> Result<ClientApplicationInterface, String> {
     let body = bytes
         .strip_prefix(BOM)
@@ -812,70 +626,58 @@ fn parse_cai_designer(bytes: &[u8]) -> Result<ClientApplicationInterface, String
     let text = std::str::from_utf8(body).map_err(|e| format!("not UTF-8: {e}"))?;
     let mut cur = Cursor::new(text);
     cur.expect(CAI_DESIGNER_HEAD)?;
-    let mut top = Vec::new();
-    while cur.try_expect("\t<top>\r\n") {
-        top.push(designer_cai_region(&mut cur)?);
-        cur.expect("\t</top>\r\n")?;
+    let mut groups: Vec<Option<CaiGroup>> = Vec::new();
+    for region in ["top", "left"] {
+        if !cur.try_expect(&format!("\t<{region}>\r\n\t\t<group id=\"")) {
+            groups.push(None);
+            continue;
+        }
+        let id = name_text(cur.until("\">\r\n")?)?;
+        let mut panels = Vec::new();
+        while cur.try_expect("\t\t\t<group>\r\n\t\t\t\t<panel id=\"") {
+            let pid = name_text(cur.until("\">\r\n\t\t\t\t\t<uuid>")?)?;
+            let uuid = name_text(cur.until("</uuid>\r\n\t\t\t\t</panel>\r\n\t\t\t</group>\r\n")?)?;
+            panels.push(CaiPanel {
+                id: pid,
+                name: panel_name_for_uuid(&uuid)?.to_string(),
+            });
+        }
+        cur.expect(&format!("\t\t</group>\r\n\t</{region}>\r\n"))?;
+        groups.push(Some(CaiGroup { id, panels }));
     }
-    let mut left = Vec::new();
-    while cur.try_expect("\t<left>\r\n") {
-        left.push(designer_cai_region(&mut cur)?);
-        cur.expect("\t</left>\r\n")?;
-    }
-    let mut available_panels = Vec::new();
-    while cur.try_expect("\t<panelDef id=\"") {
-        let uuid = name_text(cur.until("\"/>\r\n")?)?;
-        available_panels.push(panel_name_for_uuid(&uuid)?.to_owned());
+    // `<panelDef>`-список: ПОЛНАЯ таблица в её порядке (witnessed ERP; §1.0 — отклонение
+    // означает не смоделированную проекцию, не тихий пере-порядок).
+    for (_, uuid) in STANDARD_CLIENT_PANELS {
+        cur.expect(&format!("\t<panelDef id=\"{uuid}\"/>\r\n"))?;
     }
     cur.expect("</ClientApplicationInterface>")?;
     cur.expect_eof()?;
-    let cai = ClientApplicationInterface {
-        top,
-        left,
-        available_panels,
-        edt_lf: false,
-    };
-    validate_cai(&cai)?;
-    Ok(cai)
+    let left = groups.pop().expect("two regions parsed");
+    let top = groups.pop().expect("two regions parsed");
+    Ok(ClientApplicationInterface { top, left })
 }
 
-fn write_designer_panel(out: &mut String, panel: &CaiPanel, indent: &str) {
-    out.push_str(&format!(
-        "{indent}<panel id=\"{}\">\r\n{indent}\t<uuid>",
-        panel.id
-    ));
-    out.push_str(panel_uuid_for_name(&panel.name).unwrap_or(&panel.name));
-    out.push_str("</uuid>\r\n");
-    if let Some(h) = panel.height {
-        out.push_str(&format!("{indent}\t<height>{h}</height>\r\n"));
-    } else if panel.designer_default_height {
-        out.push_str(&format!("{indent}\t<height>1</height>\r\n"));
-    }
-    out.push_str(&format!("{indent}</panel>\r\n"));
-}
-
+/// Designer-байты из канона (обратная [`parse_cai_designer`]).
 fn serialize_cai_designer(cai: &ClientApplicationInterface) -> Vec<u8> {
-    let mut out = String::from(CAI_DESIGNER_HEAD);
-    for (region, regions) in [("top", &cai.top), ("left", &cai.left)] {
-        for value in regions {
-            out.push_str(&format!("\t<{region}>\r\n"));
-            match value {
-                CaiRegion::Panel(panel) => write_designer_panel(&mut out, panel, "\t\t"),
-                CaiRegion::Group(group) => {
-                    out.push_str(&format!("\t\t<group id=\"{}\">\r\n", group.id));
-                    for panel in &group.panels {
-                        out.push_str("\t\t\t<group>\r\n");
-                        write_designer_panel(&mut out, panel, "\t\t\t\t");
-                        out.push_str("\t\t\t</group>\r\n");
-                    }
-                    out.push_str("\t\t</group>\r\n");
-                }
-            }
-            out.push_str(&format!("\t</{region}>\r\n"));
+    let mut out = String::new();
+    out.push_str(CAI_DESIGNER_HEAD);
+    for (region, group) in [("top", &cai.top), ("left", &cai.left)] {
+        let Some(group) = group else { continue };
+        out.push_str(&format!("\t<{region}>\r\n\t\t<group id=\""));
+        out.push_str(&group.id);
+        out.push_str("\">\r\n");
+        for p in &group.panels {
+            out.push_str("\t\t\t<group>\r\n\t\t\t\t<panel id=\"");
+            out.push_str(&p.id);
+            out.push_str("\">\r\n\t\t\t\t\t<uuid>");
+            // Канон гарантированно несёт witnessed-имя (парсеры §1.0-гейтят) — но чужой
+            // IR мог быть собран вручную: отказ громкий, не panic.
+            out.push_str(panel_uuid_for_name(&p.name).unwrap_or(&p.name));
+            out.push_str("</uuid>\r\n\t\t\t\t</panel>\r\n\t\t\t</group>\r\n");
         }
+        out.push_str(&format!("\t\t</group>\r\n\t</{region}>\r\n"));
     }
-    for name in &cai.available_panels {
-        let uuid = panel_uuid_for_name(name).unwrap_or(name);
+    for (_, uuid) in STANDARD_CLIENT_PANELS {
         out.push_str(&format!("\t<panelDef id=\"{uuid}\"/>\r\n"));
     }
     out.push_str("</ClientApplicationInterface>");
@@ -884,150 +686,84 @@ fn serialize_cai_designer(cai: &ClientApplicationInterface) -> Vec<u8> {
     bytes
 }
 
-fn edt_panel(cur: &mut Cursor<'_>, eol: &str) -> Result<CaiPanel, String> {
-    let id = name_text(cur.until("\" name=\"")?)?;
-    let name = name_text(cur.until("\"")?)?;
-    panel_uuid_for_name(&name)?;
-    let mut height = None;
-    if cur.try_expect(" height=\"") {
-        let h = parse_u64(&cur.until("\"")?)?;
-        if h != 1 {
-            height = Some(h);
-        }
-    }
-    if name == SECTION_PANEL {
-        cur.expect(&format!(" displayType=\"{SECTION_DISPLAY_TYPE}\"/>{eol}"))?;
-    } else {
-        cur.expect(&format!("/>{eol}"))?;
-    }
-    Ok(CaiPanel {
-        id,
-        name,
-        height,
-        designer_default_height: false,
-    })
-}
+// ---------------------------------------------------------------------------
+// ClientApplicationInterface — EDT-диалект
+// ---------------------------------------------------------------------------
 
-/// Одна EDT-область (`<top>`/`<left>`): панель напрямую либо группа панелей.
-fn edt_cai_region(
-    cur: &mut Cursor<'_>,
-    region: &str,
-    eol: &str,
-) -> Result<Option<CaiRegion>, String> {
-    if cur.try_expect(&format!("  <{region} xsi:type=\"cai:CaiPanel\" id=\"")) {
-        Ok(Some(CaiRegion::Panel(edt_panel(cur, eol)?)))
-    } else if cur.try_expect(&format!("  <{region} xsi:type=\"cai:CaiGroup\" id=\"")) {
-        let id = name_text(cur.until(&format!("\">{eol}"))?)?;
-        let mut panels = Vec::new();
-        while cur.try_expect("    <panels id=\"") {
-            panels.push(edt_panel(cur, eol)?);
-        }
-        cur.expect(&format!("  </{region}>{eol}"))?;
-        Ok(Some(CaiRegion::Group(CaiGroup { id, panels })))
-    } else {
-        Ok(None)
-    }
-}
-
+/// Разобрать EDT-байты → канон. Панели — по ИМЕНИ; `displayType` witnessed ТОЛЬКО у
+/// SectionPanel (константа проекции); `<unset>` §1.0-ОБЯЗАН быть дополнением размещённых
+/// панелей в порядке таблицы, с таблично-верными id.
 fn parse_cai_edt(bytes: &[u8]) -> Result<ClientApplicationInterface, String> {
     if bytes.starts_with(BOM) {
         return Err("EDT sidecar carries a BOM (witnessed: it does NOT) — §1.0".into());
     }
     let text = std::str::from_utf8(bytes).map_err(|e| format!("not UTF-8: {e}"))?;
-    // Infer only the witnessed XML framing; no authored value is transcoded.
-    let edt_lf = text.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
-    let eol = if edt_lf { "\n" } else { "\r\n" };
     let mut cur = Cursor::new(text);
-    cur.expect(&CAI_EDT_HEAD.replace("\r\n", eol))?;
-    // Каждый `<top>`/`<left>` — отдельная область; текущие писатели повторяют
-    // область (witnessed ZUP: два `<top>`).
-    let mut top = Vec::new();
-    while let Some(region) = edt_cai_region(&mut cur, "top", eol)? {
-        top.push(region);
-    }
-    let mut left = Vec::new();
-    while let Some(region) = edt_cai_region(&mut cur, "left", eol)? {
-        left.push(region);
-    }
-    let mut unset = Vec::new();
-    while cur.try_expect("  <unset id=\"") {
-        let id = name_text(cur.until("\" name=\"")?)?;
-        let name = name_text(cur.until(&format!("\"/>{eol}"))?)?;
-        if panel_uuid_for_name(&name)? != id.as_str() || unset.contains(&name) {
-            return Err("unknown/duplicate unset panel or mismatching identity (§1.0)".into());
+    cur.expect(CAI_EDT_HEAD)?;
+    let mut groups: Vec<Option<CaiGroup>> = Vec::new();
+    for region in ["top", "left"] {
+        if !cur.try_expect(&format!("  <{region} xsi:type=\"cai:CaiGroup\" id=\"")) {
+            groups.push(None);
+            continue;
         }
-        unset.push(name);
+        let id = name_text(cur.until("\">\r\n")?)?;
+        let mut panels = Vec::new();
+        while cur.try_expect("    <panels id=\"") {
+            let pid = name_text(cur.until("\" name=\"")?)?;
+            let name = name_text(cur.until("\"")?)?;
+            // §1.0: `displayType` — witnessed-константа SectionPanel; прочие панели без него.
+            if name == SECTION_PANEL {
+                cur.expect(&format!(" displayType=\"{SECTION_DISPLAY_TYPE}\"/>\r\n"))?;
+            } else {
+                cur.expect("/>\r\n")?;
+            }
+            panel_uuid_for_name(&name)?; // §1.0: незнакомое имя — отказ уже на чтении.
+            panels.push(CaiPanel { id: pid, name });
+        }
+        cur.expect(&format!("  </{region}>\r\n"))?;
+        groups.push(Some(CaiGroup { id, panels }));
     }
-    cur.expect(&format!("</cai:ClientApplicationInterface>{eol}"))?;
+    let left = groups.pop().expect("two regions parsed");
+    let top = groups.pop().expect("two regions parsed");
+    let cai = ClientApplicationInterface { top, left };
+    // `<unset>`-список: дополнение размещённых панелей в порядке таблицы, id — платформенный
+    // uuid панели (witnessed ERP; §1.0 — отклонение не смоделировано).
+    for name in unset_panels(&cai) {
+        let uuid = panel_uuid_for_name(name).expect("table name");
+        cur.expect(&format!("  <unset id=\"{uuid}\" name=\"{name}\"/>\r\n"))?;
+    }
+    cur.expect("</cai:ClientApplicationInterface>\r\n")?;
     cur.expect_eof()?;
-    let placed: Vec<&str> = top
-        .iter()
-        .chain(&left)
-        .flat_map(CaiRegion::panels)
-        .map(|panel| panel.name.as_str())
-        .collect();
-    if unset.iter().any(|name| placed.contains(&name.as_str())) {
-        return Err("placed panel also occurs in unset (§1.0)".into());
-    }
-    let available_panels = STANDARD_CLIENT_PANELS
-        .iter()
-        .map(|(name, _)| *name)
-        .filter(|name| placed.contains(name) || unset.iter().any(|value| value.as_str() == *name))
-        .map(str::to_owned)
-        .collect();
-    let cai = ClientApplicationInterface {
-        top,
-        left,
-        available_panels,
-        edt_lf,
-    };
-    validate_cai(&cai)?;
-    if unset.iter().map(String::as_str).ne(unset_panels(&cai)) {
-        return Err("reordered unset panel definitions (§1.0)".into());
-    }
     Ok(cai)
 }
 
-fn write_edt_panel(out: &mut String, panel: &CaiPanel, eol: &str) {
-    out.push_str(&format!(" id=\"{}\" name=\"{}\"", panel.id, panel.name));
-    if let Some(h) = panel.height {
-        out.push_str(&format!(" height=\"{h}\""));
-    }
-    if panel.name == SECTION_PANEL {
-        out.push_str(&format!(" displayType=\"{SECTION_DISPLAY_TYPE}\""));
-    }
-    out.push_str(&format!("/>{eol}"));
-}
-
+/// EDT-байты из канона (обратная [`parse_cai_edt`]).
 fn serialize_cai_edt(cai: &ClientApplicationInterface) -> Vec<u8> {
-    let eol = if cai.edt_lf { "\n" } else { "\r\n" };
-    let mut out = CAI_EDT_HEAD.replace("\r\n", eol);
-    for (region, regions) in [("top", &cai.top), ("left", &cai.left)] {
-        for value in regions {
-            match value {
-            CaiRegion::Panel(panel) => {
-                out.push_str(&format!("  <{region} xsi:type=\"cai:CaiPanel\""));
-                write_edt_panel(&mut out, panel, eol);
-            }
-                CaiRegion::Group(group) => {
-                    out.push_str(&format!(
-                        "  <{region} xsi:type=\"cai:CaiGroup\" id=\"{}\">{eol}",
-                        group.id
-                    ));
-                    for panel in &group.panels {
-                        out.push_str("    <panels");
-                        write_edt_panel(&mut out, panel, eol);
-                    }
-                    out.push_str(&format!("  </{region}>{eol}"));
-                }
+    let mut out = String::new();
+    out.push_str(CAI_EDT_HEAD);
+    for (region, group) in [("top", &cai.top), ("left", &cai.left)] {
+        let Some(group) = group else { continue };
+        out.push_str(&format!("  <{region} xsi:type=\"cai:CaiGroup\" id=\""));
+        out.push_str(&group.id);
+        out.push_str("\">\r\n");
+        for p in &group.panels {
+            out.push_str("    <panels id=\"");
+            out.push_str(&p.id);
+            out.push_str("\" name=\"");
+            out.push_str(&p.name);
+            if p.name == SECTION_PANEL {
+                out.push_str(&format!("\" displayType=\"{SECTION_DISPLAY_TYPE}\"/>\r\n"));
+            } else {
+                out.push_str("\"/>\r\n");
             }
         }
+        out.push_str(&format!("  </{region}>\r\n"));
     }
     for name in unset_panels(cai) {
-        let uuid = panel_uuid_for_name(name).unwrap_or(name);
-        out.push_str(&format!("  <unset id=\"{uuid}\" name=\"{name}\"/>{eol}"));
+        let uuid = panel_uuid_for_name(name).expect("table name");
+        out.push_str(&format!("  <unset id=\"{uuid}\" name=\"{name}\"/>\r\n"));
     }
-    out.push_str(&format!("</cai:ClientApplicationInterface>{eol}"));
+    out.push_str("</cai:ClientApplicationInterface>\r\n");
     out.into_bytes()
 }
 
@@ -1099,11 +835,7 @@ mod tests {
         let (from_dsn, v) = parse_hpwa_designer(&dsn).expect("designer parse");
         assert_eq!(v, ERP);
         assert_eq!(from_dsn, hp);
-        assert_eq!(
-            serialize_hpwa_designer(&from_dsn, ERP),
-            dsn,
-            "designer byte-exact"
-        );
+        assert_eq!(serialize_hpwa_designer(&from_dsn, ERP), dsn, "designer byte-exact");
 
         let edt = serialize_hpwa_edt(&hp);
         let from_edt = parse_hpwa_edt(&edt).expect("edt parse");
@@ -1146,11 +878,7 @@ mod tests {
         let dsn = serialize_cai_designer(&cai);
         let from_dsn = parse_cai_designer(&dsn).expect("designer parse");
         assert_eq!(from_dsn, cai);
-        assert_eq!(
-            serialize_cai_designer(&from_dsn),
-            dsn,
-            "designer byte-exact"
-        );
+        assert_eq!(serialize_cai_designer(&from_dsn), dsn, "designer byte-exact");
 
         let edt = serialize_cai_edt(&cai);
         let from_edt = parse_cai_edt(&edt).expect("edt parse");
@@ -1178,10 +906,7 @@ mod tests {
             "00000000-0000-0000-0000-000000000000</uuid>",
         );
         let err = parse_cai_designer(bad.as_bytes()).unwrap_err();
-        assert!(
-            err.contains("not a witnessed standard client panel"),
-            "{err}"
-        );
+        assert!(err.contains("not a witnessed standard client panel"), "{err}");
         // panelDef-список не в порядке таблицы.
         let bad = dsn.replacen(
             "\t<panelDef id=\"b553047f-c9aa-4157-978d-448ecad24248\"/>\r\n",
@@ -1248,11 +973,7 @@ mod tests {
             dsn,
             "root CI designer byte-exact"
         );
-        assert_eq!(
-            crate::cmi_read::serialize_edt(&ci_edt),
-            edt,
-            "root CI edt byte-exact"
-        );
+        assert_eq!(crate::cmi_read::serialize_edt(&ci_edt), edt, "root CI edt byte-exact");
 
         // (b) MainSectionCommandInterface — cmi-кодек, placement `Manual`.
         let dsn = rd(&dsn_ext.join("MainSectionCommandInterface.xml"));
@@ -1282,11 +1003,7 @@ mod tests {
             dsn,
             "MSCI designer byte-exact"
         );
-        assert_eq!(
-            crate::cmi_read::serialize_edt(&ci_edt),
-            edt,
-            "MSCI edt byte-exact"
-        );
+        assert_eq!(crate::cmi_read::serialize_edt(&ci_edt), edt, "MSCI edt byte-exact");
 
         // (c) HomePageWorkArea.
         let dsn = rd(&dsn_ext.join("HomePageWorkArea.xml"));
@@ -1298,11 +1015,7 @@ mod tests {
         assert_eq!(hp_dsn.template, "TwoColumnsVariableWidth");
         assert_eq!((hp_dsn.left.len(), hp_dsn.right.len()), (10, 3));
         assert!(hp_dsn.left.iter().all(|i| i.height == 10));
-        assert_eq!(
-            serialize_hpwa_designer(&hp_dsn, ERP),
-            dsn,
-            "hpwa designer byte-exact"
-        );
+        assert_eq!(serialize_hpwa_designer(&hp_dsn, ERP), dsn, "hpwa designer byte-exact");
         assert_eq!(serialize_hpwa_edt(&hp_edt), edt, "hpwa edt byte-exact");
 
         // (d) ClientApplicationInterface.
@@ -1314,11 +1027,7 @@ mod tests {
         assert_eq!(cai_dsn.top.panels.len(), 2);
         assert_eq!(cai_dsn.left.panels.len(), 1);
         assert_eq!(cai_dsn.left.panels[0].name, "SectionPanel");
-        assert_eq!(
-            serialize_cai_designer(&cai_dsn),
-            dsn,
-            "cai designer byte-exact"
-        );
+        assert_eq!(serialize_cai_designer(&cai_dsn), dsn, "cai designer byte-exact");
         assert_eq!(serialize_cai_edt(&cai_edt), edt, "cai edt byte-exact");
     }
 
@@ -1353,8 +1062,8 @@ mod tests {
     impl Harvest {
         fn doc(&mut self, path: std::path::PathBuf) -> &formats_xml::Descriptor {
             self.cache.entry(path.clone()).or_insert_with(|| {
-                let bytes =
-                    std::fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+                let bytes = std::fs::read(&path)
+                    .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
                 formats_xml::parse(&bytes)
                     .unwrap_or_else(|e| panic!("parse {}: {e}", path.display()))
             })
@@ -1493,14 +1202,11 @@ mod tests {
             let uuid = harvest.top_uuid("Subsystem", name);
             reg.insert_object_path(uuid, sub.clone());
         }
-        let img =
-            formats_cf::cmi_body::build_config_command_interface_body_image_with(&ci_root, &reg)
-                .expect("encode .a");
-        assert_eq!(
-            img,
-            rd(refs.join("ref_cfg_a.bin")),
-            ".a byte-exact vs erp.cf"
-        );
+        let img = formats_cf::cmi_body::build_config_command_interface_body_image_with(
+            &ci_root, &reg,
+        )
+        .expect("encode .a");
+        assert_eq!(img, rd(refs.join("ref_cfg_a.bin")), ".a byte-exact vs erp.cf");
 
         // (9) MainSectionCommandInterface → `<host>.9` (cmi-кодек, placement Manual).
         let msci = crate::cmi_read::parse_command_interface_with_placement(
@@ -1519,26 +1225,18 @@ mod tests {
                 harvest.feed_command_ref(cmd, &mut reg);
             }
         }
-        let img = formats_cf::cmi_body::build_config_command_interface_body_image_with(&msci, &reg)
-            .expect("encode .9");
-        assert_eq!(
-            img,
-            rd(refs.join("ref_cfg_9.bin")),
-            ".9 byte-exact vs erp.cf"
-        );
+        let img =
+            formats_cf::cmi_body::build_config_command_interface_body_image_with(&msci, &reg)
+                .expect("encode .9");
+        assert_eq!(img, rd(refs.join("ref_cfg_9.bin")), ".9 byte-exact vs erp.cf");
 
         // (8) HomePageWorkArea → `<host>.8` (форм-ссылки — form roster из фикстуры).
-        let (hp, _) =
-            parse_hpwa_designer(&rd(fix.join("Ext/HomePageWorkArea.xml"))).expect("hpwa parses");
+        let (hp, _) = parse_hpwa_designer(&rd(fix.join("Ext/HomePageWorkArea.xml")))
+            .expect("hpwa parses");
         let mut roster = formats_cf::FormRoster::default();
         for it in hp.left.iter().chain(hp.right.iter()) {
             let seg: Vec<&str> = it.form.split('.').collect();
-            assert_eq!(
-                seg.len(),
-                4,
-                "witnessed Kind.Name.Form.FormName: {}",
-                it.form
-            );
+            assert_eq!(seg.len(), 4, "witnessed Kind.Name.Form.FormName: {}", it.form);
             assert_eq!(seg[2], "Form");
             let uuid = harvest.form_uuid(seg[0], seg[1], seg[3]);
             roster.insert(it.form.clone(), uuid);
@@ -1549,21 +1247,13 @@ mod tests {
             &roster,
         )
         .expect("encode .8");
-        assert_eq!(
-            img,
-            rd(refs.join("ref_cfg_8.bin")),
-            ".8 byte-exact vs erp.cf"
-        );
+        assert_eq!(img, rd(refs.join("ref_cfg_8.bin")), ".8 byte-exact vs erp.cf");
 
         // (b) ClientApplicationInterface → `<host>.b` (реестры не нужны).
         let cai = parse_cai_designer(&rd(fix.join("Ext/ClientApplicationInterface.xml")))
             .expect("cai parses");
         let img = formats_cf::cai_body::build_client_application_interface_body_image(&cai)
             .expect("encode .b");
-        assert_eq!(
-            img,
-            rd(refs.join("ref_cfg_b.bin")),
-            ".b byte-exact vs erp.cf"
-        );
+        assert_eq!(img, rd(refs.join("ref_cfg_b.bin")), ".b byte-exact vs erp.cf");
     }
 }

@@ -6,7 +6,7 @@
 //! Configuration.xml stub and its forms declared `dcssch` whatever its
 //! compatibility mode (MONITOR-TRIAL-2.cf, Src/1Cv8.cf).
 
-use crate::common;
+mod common;
 
 use std::fs;
 

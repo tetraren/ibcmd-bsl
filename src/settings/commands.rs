@@ -105,11 +105,9 @@ pub fn prepare_dump_config_with(
         let platform = {
             let probe_args: &MssqlDumpConfigArgs = args;
             let probe = || {
-                ibcmd_cancel::exclusive(|| {
-                    crate::mssql_dump::model_export::configuration_compatibility_8_5_or_later(
-                        probe_args,
-                    )
-                })
+                crate::mssql_dump::model_export::configuration_compatibility_8_5_or_later(
+                    probe_args,
+                )
             };
             let server = (!offline || given(matches, "server")).then_some(args.server.as_str());
             resolve_platform(
@@ -157,10 +155,8 @@ struct Load<'a> {
 }
 
 fn prepare_load(load: Load<'_>, read_settings: Loader<'_>) -> Result<()> {
-    crate::platform::clear_export_platform();
     if let Some(platform) = load.platform {
         check_tree(platform, load.source_root, load.database)?;
-        crate::platform::note_export_platform(platform);
         *load.source_version = Some(platform.xml_version());
     }
     let open = Open {
@@ -193,11 +189,6 @@ fn prepare_load(load: Load<'_>, read_settings: Loader<'_>) -> Result<()> {
         // the settings existed.
         if resolved.source != SettingSource::Default {
             check_tree(resolved.value, load.source_root, load.database)?;
-            // A source dialect does not identify an exact native writer.
-            // Keep the legacy unprofiled spelling when only the tree chose it.
-            if !matches!(resolved.source, SettingSource::SourceTree { .. }) {
-                crate::platform::note_export_platform(resolved.value);
-            }
             *load.source_version = Some(resolved.value.xml_version());
         }
     }
@@ -286,7 +277,11 @@ fn profile_xml(
     explicit_xml: bool,
     source_version: &mut InfobaseConfigSourceVersion,
 ) -> Result<()> {
-    let profile_platform = crate::platform::for_native_profile(profile)?;
+    let build = profile
+        .id()
+        .strip_prefix("platform-")
+        .unwrap_or(profile.id());
+    let profile_platform = crate::platform::parse(build)?;
     match platform {
         Some(platform) => {
             if platform != profile_platform && platform != profile_platform.release_spec()? {

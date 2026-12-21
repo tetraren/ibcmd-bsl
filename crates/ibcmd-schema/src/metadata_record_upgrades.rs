@@ -22,14 +22,14 @@ pub fn enum_owner_upgrade(revision: &str, members: usize) -> Option<OwnerRecordU
 pub fn history_owner_upgrade(revision: &str, members: usize) -> Option<OwnerRecordUpgrade> {
     let (target_revision, appended_members) = match (revision, members) {
         ("29", 47) => ("30", ",0,0"),
-        // ChartOfCharacteristicTypes: revision 32 (56 members) ends before
-        // revision 34's (59 members) three trailing data-history slots
-        // (`DataHistory`, `UpdateDataHistoryImmediatelyAfterWrite`,
-        // `ExecuteAfterWriteDataHistoryVersionProcessing`), all zero (`DontUse`,
-        // `false`, `false`). Revision 33 (57 members) already stores
-        // `DataHistory` and lacks only the two trailing boolean flags.
-        ("33", 57) => ("34", ",0,0"),
-        ("32", 56) => ("34", ",0,0,0"),
+        ("54", 59) => ("56", ",0,0"),
+        ("52" | "53", 58) => ("56", ",0,0,0"),
+        ("46" | "47", 53) => ("56", ",2,{1,{0,0}},0,{1,2,0},0,0,0,0"),
+        ("38", 51) => ("40", ",0,0"),
+        ("37", 50) => ("40", ",0,0,0"),
+        ("34", 46) => ("40", ",2,{1,{0,0}},{1,2,0},0,0,0,0"),
+        // ChartOfCalculationTypes rev 33 (60 members) predates the 3 DataHistory fields of rev 35 (63).
+        ("33", 60) => ("35", ",0,0,0"),
         _ => return None,
     };
     Some(OwnerRecordUpgrade {
@@ -38,37 +38,123 @@ pub fn history_owner_upgrade(revision: &str, members: usize) -> Option<OwnerReco
     })
 }
 
+/// Two families share the same five-collection envelope. Their owner
+/// revisions and appended members are not interchangeable; the kind comes
+/// from the configuration, never from an application name or XML path.
+pub fn plan_owner_upgrade(kind: &str, rev: &str, members: usize) -> Option<OwnerRecordUpgrade> {
+    let (target_revision, appended_members) = match (kind, rev, members) {
+        ("ExchangePlan", "35", 49) => ("36", ",0"),
+        ("ExchangePlan", "33", 46) => ("36", ",0,0,0,0"),
+        ("ExchangePlan", "31" | "32", 45) => ("36", ",0,0,0,0,0"),
+        ("ExchangePlan", "28", 41) => ("36", ",1,{1,{0,0}},{1,2,0},0,0,0,0,0,0"),
+        ("ChartOfCharacteristicTypes", "32", 56) => ("34", ",0,0,0"),
+        ("ChartOfCharacteristicTypes", "27", 51) => ("34", ",1,{1,{0,0}},0,{1,2,0},0,0,0,0"),
+        _ => return None,
+    };
+    Some(OwnerRecordUpgrade {
+        target_revision,
+        appended_members,
+    })
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct AttributeWrapperUpgrade {
+    pub collection_id: &'static str,
+    pub source_revision: &'static str,
+    pub source_members: usize,
+    pub target_revision: &'static str,
+    pub appended_members: &'static str,
+}
+
+/// Catalog/document/tabular-section wrappers; later variants already contain history.
+pub const ATTRIBUTE_WRAPPER_UPGRADES: &[AttributeWrapperUpgrade] = &[
+    AttributeWrapperUpgrade {
+        collection_id: "cf4abea7-37b2-11d4-940f-008048da11f9",
+        source_revision: "3",
+        source_members: 5,
+        target_revision: "5",
+        appended_members: ",1",
+    },
+    AttributeWrapperUpgrade {
+        collection_id: "cf4abea7-37b2-11d4-940f-008048da11f9",
+        source_revision: "4",
+        source_members: 6,
+        target_revision: "5",
+        appended_members: "",
+    },
+    AttributeWrapperUpgrade {
+        collection_id: "45e46cbc-3e24-4165-8b7b-cc98a6f80211",
+        source_revision: "3",
+        source_members: 4,
+        target_revision: "5",
+        appended_members: ",1",
+    },
+    AttributeWrapperUpgrade {
+        collection_id: "45e46cbc-3e24-4165-8b7b-cc98a6f80211",
+        source_revision: "4",
+        source_members: 5,
+        target_revision: "5",
+        appended_members: "",
+    },
+    AttributeWrapperUpgrade {
+        collection_id: "888744e1-b616-11d4-9436-004095e12fc7",
+        source_revision: "6",
+        source_members: 4,
+        target_revision: "8",
+        appended_members: ",1",
+    },
+    AttributeWrapperUpgrade {
+        collection_id: "888744e1-b616-11d4-9436-004095e12fc7",
+        source_revision: "7",
+        source_members: 5,
+        target_revision: "8",
+        appended_members: "",
+    },
+    AttributeWrapperUpgrade {
+        collection_id: "1a1b4fea-e093-470d-94ff-1d2f16cda2ab",
+        source_revision: "1",
+        source_members: 4,
+        target_revision: "3",
+        appended_members: ",1",
+    },
+    AttributeWrapperUpgrade {
+        collection_id: "31182525-9346-4595-81f8-6f91a72ebe06",
+        source_revision: "1",
+        source_members: 5,
+        target_revision: "2",
+        appended_members: ",1",
+    },
+    // ChartOfCalculationTypes direct attribute wrapper rev 2 (4 members) predates
+    // rev 4 (7 members: DataHistory=Use, 0, {1, nil-uuid}); rev 3 (5 members)
+    // already carries DataHistory and predates the trailing 0 and {1, nil-uuid}.
+    AttributeWrapperUpgrade {
+        collection_id: "0dc22ad2-476a-4794-afae-cfa7ed251752",
+        source_revision: "2",
+        source_members: 4,
+        target_revision: "4",
+        appended_members: ",1,0,{1,00000000-0000-0000-0000-000000000000}",
+    },
+    AttributeWrapperUpgrade {
+        collection_id: "0dc22ad2-476a-4794-afae-cfa7ed251752",
+        source_revision: "3",
+        source_members: 5,
+        target_revision: "4",
+        appended_members: ",0,{1,00000000-0000-0000-0000-000000000000}",
+    },
+];
+
+impl AttributeWrapperUpgrade {
+    pub fn accepts(&self, revision: &str, members: usize, common_record: &str) -> bool {
+        members == self.source_members
+            && revision == self.source_revision
+            && (common_record.starts_with("{27,") || common_record.starts_with("{25,"))
+    }
+}
+
 /// Structural revisions are tested separately from adapter-owned list traversal.
 pub struct LegacyMetadataRecordLayout;
 impl LegacyMetadataRecordLayout {
-    /// The present, zero-count payload is distinct from an absent collection.
-    pub fn empty_standard_attribute_set(tag: Option<&str>, count: Option<&str>) -> bool {
-        tag == Some("1") && count == Some("0")
-    }
-
     pub const ENUM_KIND: &'static str = "Enum";
-    pub const DATA_PROCESSOR_KIND: &'static str = "DataProcessor";
-    pub const DATA_PROCESSOR_V16_REVISION: &'static str = "16";
-    pub const DATA_PROCESSOR_V16_MEMBERS: usize = 12;
-    pub const DATA_PROCESSOR_TARGET_REVISION: &'static str = "17";
-
-    /// Returns the owner UUID of a predefined-data storage row (`.1c` Catalog,
-    /// `.7` ChartOfCharacteristicTypes, `.9` ChartOfAccounts, `.2` / `.8`
-    /// ChartOfCalculationTypes).
-    pub fn predefined_row_owner(logical_name: &str) -> Option<&str> {
-        let (owner, suffix) = logical_name.rsplit_once('.')?;
-        matches!(suffix, "1c" | "7" | "9" | "2" | "8").then_some(owner)
-    }
-
-    /// Storage rows whose raw packed bytes must be retained for post-export
-    /// extension adjustments (forms `.0` and predefined-data bodies).
-    pub fn is_extension_cached_body_row(logical_name: &str) -> bool {
-        logical_name.ends_with(".0") || Self::predefined_row_owner(logical_name).is_some()
-    }
-
-    pub fn is_predefined_output_path(output: &str) -> bool {
-        output.replace('\\', "/").ends_with("/Ext/Predefined.xml")
-    }
     pub fn ordinary_root(tag: &str) -> bool {
         tag == "1"
     }
@@ -77,6 +163,12 @@ impl LegacyMetadataRecordLayout {
     }
     pub fn document_journal_owner(members: usize, attribute_prefix: &str) -> bool {
         members == 17 && attribute_prefix == "{1,{1,6,{-60003},"
+    }
+    pub fn command_group_owner(tag: &str, members: usize) -> bool {
+        tag == "3" && members == 7
+    }
+    pub fn command_picture(tag: &str, members: usize) -> bool {
+        tag == "3" && members == 8
     }
     pub fn common_command_root(tag: &str, members: usize) -> bool {
         tag == "1" && members == 3
@@ -90,86 +182,16 @@ impl LegacyMetadataRecordLayout {
     pub fn common_command_envelope(tag: &str, members: usize) -> bool {
         members == 3 && matches!(tag, "0" | "1")
     }
-    pub const COMMON_COMMAND_TARGET_REVISION: &'static str = "9";
-    pub const COMMON_COMMAND_DEFAULT_BEHAVIOR: &'static str = ",0";
     pub fn common_command_record(tag: &str, members: usize) -> bool {
-        matches!(tag, "7" | "8") && members == 12
+        tag == "7" && members == 12
     }
-}
-
-/// The form record fields shared by the 8.3 and 8.5 descriptors.
-pub struct FormDescriptorRecordLayout;
-impl FormDescriptorRecordLayout {
-    pub const REVISION_SLOT: usize = 0;
-    pub const FORM_TYPE_SLOT: usize = 3;
-    pub const LEGACY_MEMBERS: usize = 5;
-    pub const INTERFACE_MODE_SLOT: usize = Self::LEGACY_MEMBERS;
-    pub const LEGACY_REVISION: &str = "13";
-    pub const EXTENDED_REVISION: &str = "14";
-    pub const REVISION_854: &str = "15";
-    pub const DEFAULT_INTERFACE_MODE: &str = "0";
-    pub const MANAGED_TYPE: &str = "1";
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ConfigurationPrefix {
-    V52,
-    V59,
-    V66,
+    pub fn form_has_nested_wrapper(tag: &str, members: usize) -> bool {
+        tag == "1" && matches!(members, 2 | 3)
+    }
 }
 
 pub struct ConfigurationRecordLayout;
 impl ConfigurationRecordLayout {
-    pub const ELEVATED_CONFIGURATION_MODE: &str = "Version8_3_27";
-    pub const LEGACY_CONFIGURATION_MODE: &str = "Version8_1";
-    pub const LEGACY_INTERFACE_MODE: &str = "Version8_2";
-
-    /// No padding or alternate numeric spellings in the measured V76 pairs.
-    pub fn is_legacy_interface(first: &str, second: &str) -> bool {
-        (first, second) == ("0", "0")
-    }
-
-    pub fn is_8327_projection(
-        dialect: &str,
-        first: &str,
-        second: &str,
-        caption: &str,
-        short_caption: &str,
-    ) -> bool {
-        (dialect, first, second, caption, short_caption) == ("2.20", "3", "3", "{0}", "{0}")
-    }
-
-    pub const V79_TAG: &str = "79";
-    pub const V79_MEMBERS: usize = 81;
-    pub const V79_TAIL_START: usize = 77;
-
-    pub fn is_legacy_projection_854(
-        first: &str,
-        second: &str,
-        caption: &str,
-        short_caption: &str,
-    ) -> bool {
-        Self::is_legacy_interface(first, second) && caption == "{0}" && short_caption == "{0}"
-    }
-
-    pub const INTERFACE_MODE: usize = 38;
-    pub const V76_INTERFACE_MODE: usize = 62;
-    pub const V76_CAPTION: usize = 64;
-    pub const V76_SHORT_CAPTION: usize = 65;
-    pub const PERMISSION_TABLE_SLOT: usize = 40;
-    pub const FUNCTIONALITY_TABLE_SLOT: usize = 53;
-
-    /// Complete prefixes measured by tests/fixtures/external/old_roots.
-    /// A tag alone cannot distinguish these from truncated native rows.
-    pub fn export_prefix(tag: &str, fields: usize) -> Option<ConfigurationPrefix> {
-        match (tag, fields) {
-            ("52", 46) => Some(ConfigurationPrefix::V52),
-            ("59", 53) => Some(ConfigurationPrefix::V59),
-            ("66", 59) => Some(ConfigurationPrefix::V66),
-            _ => None,
-        }
-    }
-
     pub const PROPERTIES_CLASS_ID: &'static str = "9cd510cd-abfc-11d4-9434-004095e12fc7";
     pub const SCRIPT_VARIANT_SLOT: usize = 3;
     pub const DEFAULT_RUN_MODE_SLOT: usize = 21;
@@ -181,14 +203,6 @@ pub enum ConfigurationScriptVariant {
     Russian,
 }
 impl ConfigurationScriptVariant {
-    pub fn from_metadata_name(name: &str) -> Option<Self> {
-        match name {
-            "English" => Some(Self::English),
-            "Russian" => Some(Self::Russian),
-            _ => None,
-        }
-    }
-
     pub fn from_record_code(code: &str) -> Option<Self> {
         match code {
             "0" => Some(Self::English),
@@ -212,31 +226,26 @@ mod tests {
         assert!(enum_owner_upgrade("19", 19).is_none());
         assert!(history_owner_upgrade("46", 54).is_none());
         assert!(history_owner_upgrade("999", 53).is_none());
-        // Catalog and Document historical owner revisions are decoded declaratively in `ibcmd-ir`.
-        assert!(history_owner_upgrade("46", 53).is_none());
-        assert!(history_owner_upgrade("55", 59).is_none());
-        assert!(history_owner_upgrade("34", 46).is_none());
-        assert!(history_owner_upgrade("38", 51).is_none());
+        assert_eq!(
+            history_owner_upgrade("46", 53).unwrap().target_revision,
+            "56"
+        );
+        let coct = history_owner_upgrade("33", 60).unwrap();
+        assert_eq!(coct.target_revision, "35");
+        assert_eq!(coct.appended_members, ",0,0,0");
+        assert!(history_owner_upgrade("33", 61).is_none());
+        assert!(!ATTRIBUTE_WRAPPER_UPGRADES[0].accepts("3", 5, "{24,x}"));
+        assert!(ATTRIBUTE_WRAPPER_UPGRADES[0].accepts("3", 5, "{27,x}"));
+        let coct_attr = ATTRIBUTE_WRAPPER_UPGRADES
+            .iter()
+            .find(|u| u.collection_id == "0dc22ad2-476a-4794-afae-cfa7ed251752")
+            .unwrap();
+        assert!(coct_attr.accepts("2", 4, "{27,x}"));
+        assert!(!coct_attr.accepts("4", 7, "{27,x}"));
+        assert_eq!(coct_attr.target_revision, "4");
+        assert!(!LegacyMetadataRecordLayout::command_picture("4", 8));
         assert!(!LegacyMetadataRecordLayout::common_command_envelope("2", 3));
     }
-    #[test]
-    fn older_wave2_owners_have_upgrades() {
-        let cct = history_owner_upgrade("32", 56).unwrap();
-        assert_eq!(
-            (cct.target_revision, cct.appended_members),
-            ("34", ",0,0,0")
-        );
-        let cct33 = history_owner_upgrade("33", 57).unwrap();
-        assert_eq!(
-            (cct33.target_revision, cct33.appended_members),
-            ("34", ",0,0")
-        );
-        assert!(history_owner_upgrade("33", 56).is_none());
-        assert!(history_owner_upgrade("33", 58).is_none());
-        assert!(history_owner_upgrade("32", 57).is_none());
-        assert!(history_owner_upgrade("32", 55).is_none());
-    }
-
     #[test]
     fn script_and_run_mode_coordinates_are_independent() {
         assert_ne!(
@@ -253,15 +262,4 @@ mod tests {
         );
         assert_eq!(ConfigurationScriptVariant::from_record_code("2"), None);
     }
-}
-
-/// Native descriptor revisions measured on the 8.5.4.2072 file writer.
-pub mod file_854 {
-    pub const HEADER_MEMBERS: usize = 9;
-    pub const HEADER_REVISION: i64 = 3;
-    pub const NEW_HEADER_REVISION: i64 = 4;
-    pub const HEADER_SUFFIX: [i64; 2] = [0, 3];
-    pub const FORM: (usize, i64, i64) = (6, 14, 15);
-    pub const TEMPLATE: (usize, i64, i64) = (3, 4, 5);
-    pub const WRAPPER_SUFFIX: i64 = 1;
 }

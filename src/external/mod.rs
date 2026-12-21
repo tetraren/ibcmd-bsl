@@ -6,8 +6,7 @@
 //! rewritten into the internal row shape, the pipeline runs unchanged, and
 //! the produced tree is moved and renamed into the external layout.
 
-// The brace-list reader, moved to the dump readers' crate; its paths stay.
-pub use ibcmd_dump_readers::external::brace;
+pub mod brace;
 pub mod copyinfo;
 pub mod export;
 pub mod header;

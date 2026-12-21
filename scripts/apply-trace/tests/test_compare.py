@@ -21,9 +21,7 @@ def writes(*rows):
 
 class Families(unittest.TestCase):
     def _write(self, text):
-        scratch = tempfile.TemporaryDirectory()
-        self.addCleanup(scratch.cleanup)
-        d = scratch.name
+        d = tempfile.mkdtemp()
         with open(os.path.join(d, "service-writes.tsv"), "w", encoding="utf-8", newline="") as fh:
             fh.write(text)
         return d

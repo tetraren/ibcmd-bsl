@@ -53,10 +53,6 @@ pub const CHILD_KIND_TABLE: &[ChildKind] = &[
         edt_plural: "commonPictures",
     },
     ChildKind {
-        kind: "Interface",
-        edt_plural: "interfaces",
-    },
-    ChildKind {
         kind: "SessionParameter",
         edt_plural: "sessionParameters",
     },

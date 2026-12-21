@@ -1,4 +1,5 @@
 //! A bounded, portable inventory of a 1C XML source tree.
+mod inventory;
 mod reader;
 mod writer;
 
@@ -8,10 +9,8 @@ use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 use std::sync::Arc;
 
-pub use reader::{
-    BootstrapTemplate, ReaderLimits, SourceTreeReader, read_bootstrap_inventory, read_source_tree,
-    read_source_tree_strict,
-};
+pub use inventory::SourceInventory;
+pub use reader::{ReaderLimits, SourceTreeReader, read_source_tree, read_source_tree_strict};
 #[doc(hidden)]
 pub use writer::rename_directory_new;
 pub use writer::{SourceTreeWriter, publish_new, publish_new_with_limits};
@@ -263,57 +262,13 @@ impl SourceTree {
         &self.entries
     }
     pub fn validate(&self) -> Result<(), SourceTreeError> {
-        self.validate_with_templates(&[])
-    }
-
-    fn validate_with_templates(
-        &self,
-        templates: &[BootstrapTemplate],
-    ) -> Result<(), SourceTreeError> {
-        if self.entries.len() + templates.len() > MAX_SOURCE_FILES {
+        if self.entries.len() > MAX_SOURCE_FILES {
             return Err(SourceTreeError::TooManyFiles);
         }
-        let paths = self
-            .entries
-            .iter()
-            .map(SourceEntry::path)
-            .chain(templates.iter().map(|template| &template.path));
-        count_path_directories(paths.clone(), MAX_SOURCE_DIRECTORIES)?;
+        count_directories(&self.entries, MAX_SOURCE_DIRECTORIES)?;
         let mut folded = BTreeMap::new();
-        for path in paths.clone() {
-            let fold = path
-                .as_str()
-                .chars()
-                .flat_map(char::to_lowercase)
-                .collect::<String>();
-            if let Some(old) = folded.insert(fold, path.clone()) {
-                return Err(SourceTreeError::PathConflict {
-                    first: old,
-                    second: path.clone(),
-                });
-            }
-        }
-        for path in paths {
-            for p in path
-                .as_str()
-                .match_indices('/')
-                .map(|(i, _)| &path.as_str()[..i])
-            {
-                let parent_fold = p.chars().flat_map(char::to_lowercase).collect::<String>();
-                if let Some(previous) = folded.get(&parent_fold) {
-                    return Err(SourceTreeError::PathConflict {
-                        first: previous.clone(),
-                        second: path.clone(),
-                    });
-                }
-            }
-        }
         let mut uuids = BTreeMap::new();
-        let mut provenance_uuids = BTreeMap::new();
-        let mut total = templates
-            .iter()
-            .map(|template| template.size)
-            .sum::<usize>();
+        let mut total = 0usize;
         for e in &self.entries {
             total = total
                 .checked_add(e.bytes.len())
@@ -321,37 +276,55 @@ impl SourceTree {
             if total > MAX_SOURCE_RETAINED_BYTES {
                 return Err(SourceTreeError::TotalTooLarge);
             }
-            if let Some(u) = e.uuid {
-                let scope = if e.path.as_str().starts_with(".ibcmd-provenance/") {
-                    &mut provenance_uuids
-                } else {
-                    &mut uuids
-                };
-                if let Some(old) = scope.insert(u, e.path.clone()) {
-                    return Err(SourceTreeError::UuidConflict {
-                        uuid: u,
-                        first: old,
+            let fold = e
+                .path
+                .as_str()
+                .chars()
+                .flat_map(char::to_lowercase)
+                .collect::<String>();
+            if let Some(old) = folded.insert(fold, e.path.clone()) {
+                return Err(SourceTreeError::PathConflict {
+                    first: old,
+                    second: e.path.clone(),
+                });
+            }
+        }
+        for e in &self.entries {
+            for p in e
+                .path
+                .as_str()
+                .match_indices('/')
+                .map(|(i, _)| &e.path.as_str()[..i])
+            {
+                let parent_fold = p.chars().flat_map(char::to_lowercase).collect::<String>();
+                if let Some(previous) = folded.get(&parent_fold) {
+                    return Err(SourceTreeError::PathConflict {
+                        first: previous.clone(),
                         second: e.path.clone(),
                     });
                 }
+            }
+        }
+        for e in &self.entries {
+            if let Some(u) = e.uuid
+                && let Some(old) = uuids.insert(u, e.path.clone())
+            {
+                return Err(SourceTreeError::UuidConflict {
+                    uuid: u,
+                    first: old,
+                    second: e.path.clone(),
+                });
             }
         }
         Ok(())
     }
 }
 fn count_directories(entries: &[SourceEntry], maximum: usize) -> Result<(), SourceTreeError> {
-    count_path_directories(entries.iter().map(SourceEntry::path), maximum)
-}
-
-fn count_path_directories<'a>(
-    paths: impl Iterator<Item = &'a SourcePath>,
-    maximum: usize,
-) -> Result<(), SourceTreeError> {
     let mut directories = BTreeMap::<String, String>::new();
     directories.insert(String::new(), String::new());
-    for path in paths {
-        for (index, _) in path.as_str().match_indices('/') {
-            let raw = path.as_str()[..index].to_owned();
+    for entry in entries {
+        for (index, _) in entry.path.as_str().match_indices('/') {
+            let raw = entry.path.as_str()[..index].to_owned();
             let fold = raw.chars().flat_map(char::to_lowercase).collect::<String>();
             if let Some(old) = directories.insert(fold, raw.clone())
                 && old != raw
@@ -380,11 +353,6 @@ pub enum SourceTreeError {
         actual: usize,
     },
     TotalTooLarge,
-    ReadTotalTooLarge {
-        path: SourcePath,
-        actual: usize,
-        limit: usize,
-    },
     TooManyFiles,
     PathConflict {
         first: SourcePath,
@@ -417,14 +385,6 @@ impl Display for SourceTreeError {
         match self {
             Self::UnsafePath(p) => write!(f, "unsafe source path: {p}"),
             Self::AssetTooLarge { path, actual } => write!(f, "asset {path} too large: {actual}"),
-            Self::ReadTotalTooLarge {
-                path,
-                actual,
-                limit,
-            } => write!(
-                f,
-                "source tree exceeds retained-byte limit at {path}: {actual} bytes (limit {limit} bytes)"
-            ),
             Self::TotalTooLarge => f.write_str("source tree exceeds retained-byte limit"),
             Self::TooManyFiles => f.write_str("source tree has too many files"),
             Self::PathConflict { first, second } => {
@@ -537,6 +497,89 @@ mod tests {
             let streaming = reader::derive_uuid_from_bytes(&path, source.as_bytes());
             assert_eq!(format!("{old:?}"), format!("{streaming:?}"), "{source}");
         }
+    }
+
+    #[test]
+    fn disk_inventory_parses_xml_without_retaining_large_opaque_source() {
+        let t = Temp::new();
+        t.file("CommonTemplates/Probe.xml", b"<MetaDataObject/>");
+        let file = t.0.join("CommonTemplates/Probe/Ext/Template.bin");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let length = 33 * 1024 * 1024 + 17;
+        fs::File::create(file).unwrap().set_len(length).unwrap();
+        assert!(matches!(
+            read_source_tree(&t.0),
+            Err(SourceTreeError::AssetTooLarge { .. })
+        ));
+        let limits = ReaderLimits {
+            asset_bytes: MAX_SOURCE_FILE_BYTES,
+            ..ReaderLimits::default()
+        };
+        let inventory = SourceInventory::scan(&t.0, limits).unwrap();
+        assert_eq!(inventory.files, 2);
+        assert_eq!(inventory.bytes, length as usize + b"<MetaDataObject/>".len());
+        assert!(matches!(
+            SourceInventory::scan(&t.0, ReaderLimits { total_bytes: 33 * 1024 * 1024, ..limits }),
+            Err(SourceTreeError::TotalTooLarge)
+        ));
+        t.file("CommonTemplates/Broken.xml", b"<broken>");
+        assert!(matches!(
+            SourceInventory::scan(&t.0, limits),
+            Err(SourceTreeError::Xml { .. })
+        ));
+    }
+
+    #[test]
+    fn disk_inventory_uses_only_exact_owned_vendor_parent_lengths() {
+        let t = Temp::new();
+        let parent = "Ext/ParentConfigurations/Declared.cf";
+        let owned = SourcePath::new(parent).unwrap();
+        let limits = ReaderLimits {
+            asset_bytes: 64,
+            total_bytes: 512,
+            ..ReaderLimits::default()
+        };
+        t.file(parent, &[0_u8; 128]);
+        assert!(matches!(
+            SourceInventory::scan(&t.0, limits),
+            Err(SourceTreeError::AssetTooLarge { .. })
+        ));
+        let approved = BTreeMap::from([(owned.clone(), 128)]);
+        let counted =
+            SourceInventory::scan_with_owned_parent_lengths(&t.0, limits, approved.clone()).unwrap();
+        assert_eq!(counted.files, 1);
+        assert_eq!(counted.bytes, 128);
+        assert!(matches!(
+            SourceInventory::scan_with_owned_parent_lengths(
+                &t.0, ReaderLimits { total_bytes: 127, ..limits }, approved.clone(),
+            ),
+            Err(SourceTreeError::TotalTooLarge)
+        ));
+        assert!(matches!(
+            SourceInventory::scan_with_owned_parent_lengths(
+                &t.0, limits, BTreeMap::from([(owned, 127)]),
+            ),
+            Err(SourceTreeError::UnsafePath(_))
+        ));
+        let nested = SourcePath::new("Ext/ParentConfigurations/Unowned/Nested.cf").unwrap();
+        assert!(matches!(
+            SourceInventory::scan_with_owned_parent_lengths(
+                &t.0, limits, BTreeMap::from([(nested, 128)]),
+            ),
+            Err(SourceTreeError::UnsafePath(_))
+        ));
+        let missing = SourcePath::new("Ext/ParentConfigurations/Absent.cf").unwrap();
+        let mut expected = approved.clone();
+        expected.insert(missing, 128);
+        assert!(matches!(
+            SourceInventory::scan_with_owned_parent_lengths(&t.0, limits, expected),
+            Err(SourceTreeError::UnsafePath(_))
+        ));
+        t.file("CommonTemplates/Opaque.bin", &[0_u8; 128]);
+        assert!(matches!(
+            SourceInventory::scan_with_owned_parent_lengths(&t.0, limits, approved),
+            Err(SourceTreeError::AssetTooLarge { .. })
+        ));
     }
 
     #[test]
@@ -955,76 +998,9 @@ mod tests {
             })
             .unwrap()
             .read(&t.0),
-            Err(SourceTreeError::ReadTotalTooLarge {
-                actual: 3,
-                limit: 2,
-                ..
-            })
+            Err(SourceTreeError::TotalTooLarge)
         ));
     }
-    #[test]
-    fn cf_bootstrap_excludes_index_before_charging_limits() {
-        let t = Temp::new();
-        t.file("a", b"123");
-        t.file(".ibcmd/index.tsv", b"4567");
-        let reader = SourceTreeReader::new(ReaderLimits {
-            files: 1,
-            directories: 1,
-            depth: 1,
-            asset_bytes: 3,
-            total_bytes: 3,
-        })
-        .unwrap();
-        assert_eq!(reader.read_cf_bootstrap(&t.0).unwrap().entries().len(), 1);
-        assert!(reader.read(&t.0).is_err());
-        assert_eq!(read_source_tree(&t.0).unwrap().entries().len(), 2);
-        t.file("b", b"4");
-        let reader = SourceTreeReader::new(ReaderLimits {
-            total_bytes: 3,
-            ..ReaderLimits::default()
-        })
-        .unwrap();
-        assert!(matches!(
-            reader.read_cf_bootstrap(&t.0),
-            Err(SourceTreeError::ReadTotalTooLarge {
-                actual: 4,
-                limit: 3,
-                ..
-            })
-        ));
-    }
-
-    #[test]
-    fn cf_bootstrap_preserves_other_names_and_nested_resources() {
-        let t = Temp::new();
-        for path in ["Ext/.ibcmd/index.tsv", ".ibcmd-other/index.tsv", ".ibcmd"] {
-            t.file(path, b"1234");
-        }
-        let tree = SourceTreeReader::default().read_cf_bootstrap(&t.0).unwrap();
-        assert_eq!(tree.entries().len(), 3);
-        let reader = SourceTreeReader::new(ReaderLimits {
-            asset_bytes: 3,
-            ..ReaderLimits::default()
-        })
-        .unwrap();
-        assert!(matches!(
-            reader.read_cf_bootstrap(&t.0),
-            Err(SourceTreeError::AssetTooLarge { .. })
-        ));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn cf_bootstrap_rejects_redirected_index() {
-        let t = Temp::new();
-        let other = Temp::new();
-        std::os::unix::fs::symlink(&other.0, t.0.join(".ibcmd")).unwrap();
-        assert!(matches!(
-            SourceTreeReader::default().read_cf_bootstrap(&t.0),
-            Err(SourceTreeError::UnsafePath(_))
-        ));
-    }
-
     #[test]
     fn reader_file_dir_depth_limits() {
         let t = Temp::new();
