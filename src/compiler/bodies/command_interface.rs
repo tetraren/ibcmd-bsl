@@ -58,6 +58,8 @@ pub struct CommandInterfaceModel {
 pub enum CommandReference {
     /// The explicit `{0}` sentinel observed in order/visibility sections.
     Empty,
+    /// A native one-slot command reference `{100}`, not `{100,<uuid>}`.
+    Bare100,
     Resolved {
         kind: u32,
         uuid: ObjectUuid,
@@ -224,6 +226,7 @@ fn push_section<T>(
 fn native_command_reference(reference: &CommandReference) -> NativeValue {
     match reference {
         CommandReference::Empty => platform_list(vec![token("0")]),
+        CommandReference::Bare100 => platform_list(vec![token("100")]),
         CommandReference::Resolved { kind, uuid } => {
             platform_list(vec![token(kind.to_string()), token(uuid.to_string())])
         }
@@ -409,8 +412,11 @@ fn parse_command_reference(
 ) -> Result<CommandReference, CommandInterfaceCodecError> {
     let fields = required_list(value, "command reference")?;
     if allow_empty && fields.len() == 1 {
-        exact_token(&fields[0], "0", "empty command reference")?;
-        return Ok(CommandReference::Empty);
+        return match required_token(&fields[0], "one-slot command reference")? {
+            "0" => Ok(CommandReference::Empty),
+            "100" => Ok(CommandReference::Bare100),
+            _ => Err(CommandInterfaceCodecError::InvalidShape("one-slot command reference code")),
+        };
     }
     if fields.len() != 2 {
         return Err(CommandInterfaceCodecError::InvalidShape(
@@ -422,6 +428,14 @@ fn parse_command_reference(
         .map_err(|_| CommandInterfaceCodecError::InvalidShape("command kind"))?;
     let uuid = parse_uuid(&fields[1], "command UUID")?;
     Ok(CommandReference::Resolved { kind, uuid })
+}
+
+#[cfg(test)]
+#[test]
+fn measured_interface_bare_100_is_not_empty_nor_a_uuid_pair() {
+    assert_eq!(parse_command_reference(&platform_list(vec![token("0")]), true).unwrap(), CommandReference::Empty);
+    assert_eq!(parse_command_reference(&platform_list(vec![token("100")]), true).unwrap(), CommandReference::Bare100);
+    assert!(parse_command_reference(&platform_list(vec![token("42")]), true).is_err());
 }
 
 fn parse_uuid(

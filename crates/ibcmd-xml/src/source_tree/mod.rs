@@ -1,4 +1,5 @@
 //! A bounded, portable inventory of a 1C XML source tree.
+mod inventory;
 mod reader;
 mod writer;
 
@@ -8,6 +9,7 @@ use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 use std::sync::Arc;
 
+pub use inventory::SourceInventory;
 pub use reader::{ReaderLimits, SourceTreeReader, read_source_tree, read_source_tree_strict};
 #[doc(hidden)]
 pub use writer::rename_directory_new;
@@ -495,6 +497,89 @@ mod tests {
             let streaming = reader::derive_uuid_from_bytes(&path, source.as_bytes());
             assert_eq!(format!("{old:?}"), format!("{streaming:?}"), "{source}");
         }
+    }
+
+    #[test]
+    fn disk_inventory_parses_xml_without_retaining_large_opaque_source() {
+        let t = Temp::new();
+        t.file("CommonTemplates/Probe.xml", b"<MetaDataObject/>");
+        let file = t.0.join("CommonTemplates/Probe/Ext/Template.bin");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let length = 33 * 1024 * 1024 + 17;
+        fs::File::create(file).unwrap().set_len(length).unwrap();
+        assert!(matches!(
+            read_source_tree(&t.0),
+            Err(SourceTreeError::AssetTooLarge { .. })
+        ));
+        let limits = ReaderLimits {
+            asset_bytes: MAX_SOURCE_FILE_BYTES,
+            ..ReaderLimits::default()
+        };
+        let inventory = SourceInventory::scan(&t.0, limits).unwrap();
+        assert_eq!(inventory.files, 2);
+        assert_eq!(inventory.bytes, length as usize + b"<MetaDataObject/>".len());
+        assert!(matches!(
+            SourceInventory::scan(&t.0, ReaderLimits { total_bytes: 33 * 1024 * 1024, ..limits }),
+            Err(SourceTreeError::TotalTooLarge)
+        ));
+        t.file("CommonTemplates/Broken.xml", b"<broken>");
+        assert!(matches!(
+            SourceInventory::scan(&t.0, limits),
+            Err(SourceTreeError::Xml { .. })
+        ));
+    }
+
+    #[test]
+    fn disk_inventory_uses_only_exact_owned_vendor_parent_lengths() {
+        let t = Temp::new();
+        let parent = "Ext/ParentConfigurations/Declared.cf";
+        let owned = SourcePath::new(parent).unwrap();
+        let limits = ReaderLimits {
+            asset_bytes: 64,
+            total_bytes: 512,
+            ..ReaderLimits::default()
+        };
+        t.file(parent, &[0_u8; 128]);
+        assert!(matches!(
+            SourceInventory::scan(&t.0, limits),
+            Err(SourceTreeError::AssetTooLarge { .. })
+        ));
+        let approved = BTreeMap::from([(owned.clone(), 128)]);
+        let counted =
+            SourceInventory::scan_with_owned_parent_lengths(&t.0, limits, approved.clone()).unwrap();
+        assert_eq!(counted.files, 1);
+        assert_eq!(counted.bytes, 128);
+        assert!(matches!(
+            SourceInventory::scan_with_owned_parent_lengths(
+                &t.0, ReaderLimits { total_bytes: 127, ..limits }, approved.clone(),
+            ),
+            Err(SourceTreeError::TotalTooLarge)
+        ));
+        assert!(matches!(
+            SourceInventory::scan_with_owned_parent_lengths(
+                &t.0, limits, BTreeMap::from([(owned, 127)]),
+            ),
+            Err(SourceTreeError::UnsafePath(_))
+        ));
+        let nested = SourcePath::new("Ext/ParentConfigurations/Unowned/Nested.cf").unwrap();
+        assert!(matches!(
+            SourceInventory::scan_with_owned_parent_lengths(
+                &t.0, limits, BTreeMap::from([(nested, 128)]),
+            ),
+            Err(SourceTreeError::UnsafePath(_))
+        ));
+        let missing = SourcePath::new("Ext/ParentConfigurations/Absent.cf").unwrap();
+        let mut expected = approved.clone();
+        expected.insert(missing, 128);
+        assert!(matches!(
+            SourceInventory::scan_with_owned_parent_lengths(&t.0, limits, expected),
+            Err(SourceTreeError::UnsafePath(_))
+        ));
+        t.file("CommonTemplates/Opaque.bin", &[0_u8; 128]);
+        assert!(matches!(
+            SourceInventory::scan_with_owned_parent_lengths(&t.0, limits, approved),
+            Err(SourceTreeError::AssetTooLarge { .. })
+        ));
     }
 
     #[test]

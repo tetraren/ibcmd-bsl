@@ -642,10 +642,20 @@ pub fn partial_base_free_patch(
     source_version: InfobaseConfigSourceVersion,
     raw_files: &[String],
 ) -> Result<(StoragePatch, usize, PartialSelection)> {
-    let (stage, selection) = super::empty_stage::prepare_empty_stage_partial(
+    partial_base_free_patch_for(root, source_version, raw_files, None)
+}
+
+pub(crate) fn partial_base_free_patch_for(
+    root: &Path,
+    source_version: InfobaseConfigSourceVersion,
+    raw_files: &[String],
+    plan: Option<&crate::format_resolver::FormatPlan>,
+) -> Result<(StoragePatch, usize, PartialSelection)> {
+    let (stage, selection) = super::empty_stage::prepare_empty_stage_partial_for(
         root,
         Some(source_version.as_str()),
         raw_files,
+        plan,
     )?;
     let failures = stage.failures().collect::<Vec<_>>();
     if !failures.is_empty() {

@@ -22,7 +22,7 @@
 use std::fs;
 use std::path::Path;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 
 use super::DescriptorContext;
 use super::bodies_value_table::{
@@ -494,6 +494,7 @@ fn account_row(
         owner_name,
         flags: &flags,
         dimension_flags: &dimension_flags,
+        declared_dimension_types: !text(properties, "ExtDimensionTypes").trim().is_empty(),
         context,
     };
     let mut root = Row::new(vec![
@@ -533,6 +534,7 @@ struct AccountChart<'a> {
     owner_name: &'a str,
     flags: &'a [(String, String)],
     dimension_flags: &'a [(String, String)],
+    declared_dimension_types: bool,
     context: &'a DescriptorContext,
 }
 
@@ -577,6 +579,15 @@ impl AccountChart<'_> {
     /// The extra dimension types value table: the characteristic kind, the
     /// turnover flag, one column per extra-dimension accounting flag.
     fn dimension_types(&self, list: Option<&Element>) -> Result<Brace> {
+        if !self.declared_dimension_types {
+            ensure!(
+                list.is_none_or(|list| list.children.is_empty()),
+                "predefined dimensions have no characteristic-plan owner"
+            );
+            // Native УАТ/ERP with no ExtDimensionTypes owner store an
+            // undefined value here, not a ValueTable with zero rows.
+            return Ok(brace_list![Brace::str("U")]);
+        }
         let mut columns = vec![
             Column::new(0, "", ref_pattern(), 0),
             Column::new(1, "", simple_pattern("B"), 1),

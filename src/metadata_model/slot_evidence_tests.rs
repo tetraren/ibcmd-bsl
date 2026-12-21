@@ -407,7 +407,7 @@ fn chart_of_calculation_types_properties_ride_their_stored_slots() {
     check(
         "ChartOfCalculationTypes",
         &[
-            ("UseStandardCommands", "true", "false", 24, "0"),
+            ("EditType", "InDialog", "InList", 24, "0"),
             ("CodeLength", "9", "5", 25, "5"),
             ("CodeType", "String", "Number", 26, "0"),
             (
@@ -427,7 +427,7 @@ fn chart_of_calculation_types_properties_ride_their_stored_slots() {
             ("ActionPeriodUse", "false", "true", 29, "1"),
             ("DescriptionLength", "40", "100", 30, "100"),
             ("DefaultPresentation", "AsDescription", "AsCode", 31, "0"),
-            ("EditType", "InDialog", "InList", 35, "0"),
+            ("UseStandardCommands", "true", "false", 35, "0"),
             ("IncludeHelpInContents", "false", "true", 37, "1"),
             ("ChoiceMode", "BothWays", "QuickChoice", 38, "1"),
             ("QuickChoice", "false", "true", 39, "1"),

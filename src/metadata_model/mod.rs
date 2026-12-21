@@ -257,7 +257,9 @@ pub fn compile_descriptor(
         ibcmd_xml::metadata::validate_older_configuration_v85_defaults(document, &context.version)?;
     }
     let tree = if let Some(canonical) = external_data_source.as_ref() {
-        external_data_source::compile_admitted(&object, canonical)?
+        external_data_source::compile_admitted(&object, canonical, context)?
+    } else if kind == "Table" {
+        external_data_source::compile_table(&object, &doc.root, context)?
     } else {
         compile_object(&object, context)?
     };

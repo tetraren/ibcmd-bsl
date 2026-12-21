@@ -174,7 +174,11 @@ pub(super) struct ClientApplicationInterfaceGroup {
 
 pub(super) enum ClientApplicationInterfaceNode {
     Group(ClientApplicationInterfaceGroup),
-    Panel { id: String, uuid: String },
+    Panel {
+        id: String,
+        uuid: String,
+        height: u32,
+    },
 }
 
 pub(super) fn parse_command_interface_blob(
@@ -691,8 +695,15 @@ pub(super) fn parse_client_application_interface_text(
     text: &str,
 ) -> Option<ClientApplicationInterface> {
     let fields = split_1c_braced_fields(text, 0)?;
-    if fields.first()?.trim() != "1" {
-        return None;
+    match fields.first()?.trim() {
+        "0" => {
+            if scan_1c_braced_value(text, 0)? != text.trim_end().len() {
+                return None;
+            }
+            return parse_legacy_client_application_interface(&fields);
+        }
+        "1" => {}
+        _ => return None,
     }
 
     let mut top = Vec::new();
@@ -754,6 +765,42 @@ pub(super) fn parse_client_application_interface_text(
         left,
         bottom,
         panel_defs,
+    })
+}
+
+// Native 8.3.27.2490 and 8.5.1.1343 both project version 0 with four
+// ordered area records but no panel table. A live row and an independent
+// layout populate the same builtin roster without moving either area.
+fn parse_legacy_client_application_interface(
+    fields: &[&str],
+) -> Option<ClientApplicationInterface> {
+    let ["0", top, bottom, left, reserved] = fields else {
+        return None;
+    };
+    let area = |field: &str, code: &str| {
+        let members = split_1c_braced_fields(field, 0)?;
+        let [version, actual, payload] = members.as_slice() else { return None };
+        if version.trim() != "0" || actual.trim() != code {
+            return None;
+        }
+        let items = split_1c_braced_fields(payload, 0)?;
+        let count = items.get(1)?.trim().parse::<usize>().ok()?;
+        if count.checked_mul(2)?.checked_add(2)? != items.len()
+            || (code == "4" && count != 0)
+        {
+            return None;
+        }
+        parse_client_application_interface_area(payload)
+    };
+    area(reserved, "4")?;
+    Some(ClientApplicationInterface {
+        top: area(top, "1")?,
+        left: area(left, "3")?,
+        bottom: area(bottom, "2")?,
+        panel_defs: CLIENT_APPLICATION_STANDARD_PANEL_DEFS
+            .iter()
+            .map(|&id| ClientApplicationPanelDef { id: id.into(), spr: None })
+            .collect(),
     })
 }
 
@@ -832,7 +879,11 @@ fn parse_client_application_interface_children_with_panel_wrapper(
         } else {
             let id = parse_non_zero_uuid(child_fields.get(1)?.trim())?;
             let uuid = parse_non_zero_uuid(child_fields.get(2)?.trim())?;
-            let panel = ClientApplicationInterfaceNode::Panel { id, uuid };
+            let height = match child_fields.get(4) {
+                Some(value) => value.trim().parse::<u32>().ok()?,
+                None => 0,
+            };
+            let panel = ClientApplicationInterfaceNode::Panel { id, uuid, height };
             if wrap_panels_in_anonymous_group {
                 children.push(ClientApplicationInterfaceNode::Group(
                     ClientApplicationInterfaceGroup {
@@ -861,6 +912,10 @@ pub(super) fn command_interface_command_name(
         && metadata.use_standard_commands
         && let Some(standard) = command_interface_standard_command_for_code(&metadata.kind, code)
     {
+        if metadata.kind == "ExternalDataSourceTable" {
+            // Its indexed name already contains the verified parent/table path.
+            return format!("{}.StandardCommand.{standard}", metadata.name);
+        }
         return format!(
             "{}.{}.StandardCommand.{standard}",
             metadata.kind, metadata.name
@@ -897,6 +952,9 @@ pub(crate) fn command_interface_standard_command_for_code(
     match (code, kind) {
         ("0" | "100", "Constant") => Some("Open"),
         ("0" | "100", "CalculationRegister") => Some("OpenList"),
+        // Both stock builds store EDS Table OpenList as {0,<table UUID>}.
+        // The negative EDS Create control is refused, unlike ExchangePlan.
+        ("0", "ExternalDataSourceTable") => Some("OpenList"),
         ("0" | "100", _) => command_interface_standard_command(kind),
         // `ChartOfAccounts` names its "create" command from the same slot its
         // siblings do; it was simply never listed. ERP УХ 3.2.12.6 spells
@@ -906,7 +964,7 @@ pub(crate) fn command_interface_standard_command_for_code(
         // and both were written as the raw `1:<uuid>` sentinel instead.
         (
             "1",
-            "BusinessProcess" | "Catalog" | "ChartOfAccounts" | "Document" | "InformationRegister",
+            "BusinessProcess" | "Catalog" | "ChartOfAccounts" | "Document" | "ExchangePlan" | "InformationRegister",
         ) => Some("Create"),
         ("1", "ChartOfCharacteristicTypes") => Some("CreateFolder"),
         ("2", "Catalog") => Some("CreateFolder"),
@@ -1154,15 +1212,18 @@ fn push_client_application_interface_node_xml(
         ClientApplicationInterfaceNode::Group(group) => {
             push_client_application_interface_group_xml(xml, group, indent);
         }
-        ClientApplicationInterfaceNode::Panel { id, uuid } => {
+        ClientApplicationInterfaceNode::Panel { id, uuid, height } => {
             let tab = "\t".repeat(indent);
             xml.push_str(&format!(
                 "{tab}<panel id=\"{}\">\r\n\
-{tab}\t<uuid>{}</uuid>\r\n\
-{tab}</panel>\r\n",
+{tab}\t<uuid>{}</uuid>\r\n",
                 escape_xml_text(id),
                 escape_xml_text(uuid)
             ));
+            if *height > 0 {
+                xml.push_str(&format!("{tab}\t<height>{height}</height>\r\n"));
+            }
+            xml.push_str(&format!("{tab}</panel>\r\n"));
         }
     }
 }
@@ -1246,5 +1307,36 @@ mod tests {
                 "accepted non-exact legacy tail {tail:?}"
             );
         }
+    }
+
+    #[test]
+    fn stock_legacy_client_interface_keeps_builtin_defs_and_validates_four_areas() {
+        let native = "{0,{0,1,{0,0}},{0,2,{0,0}},{0,3,{0,0}},{0,4,{0,0}}}";
+        let parsed = parse_client_application_interface_text(native).unwrap();
+        assert_eq!(
+            parsed.panel_defs.iter().map(|def| def.id.as_str()).collect::<Vec<_>>(),
+            CLIENT_APPLICATION_STANDARD_PANEL_DEFS,
+        );
+        assert!(parsed.top.is_empty() && parsed.left.is_empty() && parsed.bottom.is_empty());
+        for malformed in [
+            native.replacen("{0,3,", "{0,2,", 1),
+            native.replacen("{0,4,", "{0,5,", 1),
+            native.replacen("{0,1,", "{0,2,", 1),
+            native.replacen("{0,0}", "{0,0,unexpected}", 1),
+            native.replacen("{0,0}", "{0,18446744073709551615}", 1),
+            format!("{native},0"),
+            format!("{},0}}", native.trim_end_matches('}')),
+        ] {
+            assert!(parse_client_application_interface_text(&malformed).is_none());
+        }
+    }
+
+    #[test]
+    fn client_application_interface_panel_height_round_trips() {
+        let text = "{1,{0,1,{0,1,f1d2a809-46ac-46ab-8b37-b2135ac5b323,{0,f58b0d86-b5f6-464a-b1c0-255d0a0013df,0,{0,2,8b252cb5-d895-4c40-8ccb-581ce795fb80,{0,3d626a13-6b82-4d60-be8f-57f1bd3f8968,8e10648b-f52d-4ec2-b4dd-87de33778d95,2,0},8b252cb5-d895-4c40-8ccb-581ce795fb80,{0,37ced796-d124-4da4-a6a0-55f2e3b26fd7,cbab57f2-a0f3-4f0a-89ea-4cb19570ab75,2,1}}}}},{0,2,{0,0}},{0,3,{0,0}},{0,4,{0,0}},2,{cbab57f2-a0f3-4f0a-89ea-4cb19570ab75,0},0}";
+        let parsed = parse_client_application_interface_text(text).unwrap();
+        let xml = format_client_application_interface_xml(&parsed);
+        assert!(xml.contains("<uuid>8e10648b-f52d-4ec2-b4dd-87de33778d95</uuid>\r\n\t\t\t\t</panel>"));
+        assert!(xml.contains("<uuid>cbab57f2-a0f3-4f0a-89ea-4cb19570ab75</uuid>\r\n\t\t\t\t\t<height>1</height>\r\n\t\t\t\t</panel>"));
     }
 }

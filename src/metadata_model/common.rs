@@ -15,9 +15,7 @@ pub(crate) mod export;
 #[path = "forms_export.rs"]
 pub(crate) mod forms_export;
 
-use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock};
+use std::collections::BTreeMap;
 
 use anyhow::{Context, Result, anyhow, bail};
 
@@ -55,6 +53,7 @@ fn compile_tree(object: &ObjectXml<'_>, context: &DescriptorContext) -> Result<B
         "WebSocketClient" => super::websocket_client::WebSocketClient::from_xml(object)?.to_brace(),
         "WebService" => WebService::from_xml(object, context)?.to_brace(),
         "ExternalDataSource" => super::external_data_source::compile(object, context)?,
+        "Interface" => legacy_interface(object)?,
         "Subsystem" => Subsystem::from_xml(object, context)?.to_brace(),
         "Form" => Form::from_xml(object, context)?.to_brace(),
         "CommonForm" => CommonForm::from_xml(object, context)?.to_brace(),
@@ -65,6 +64,36 @@ fn compile_tree(object: &ObjectXml<'_>, context: &DescriptorContext) -> Result<B
 // ---------------------------------------------------------------------------
 // Shared pieces
 // ---------------------------------------------------------------------------
+
+fn legacy_interface(object: &ObjectXml<'_>) -> Result<Brace> {
+    let properties = object.properties()?;
+    let fields = ["Name", "Synonym", "Comment", "Switchable"];
+    if object.element.children.len() != 1
+        || properties.children.len() != fields.len()
+        || fields
+            .iter()
+            .any(|field| properties.children_named(field).count() != 1)
+    {
+        bail!("legacy Interface has unsupported descriptor properties");
+    }
+    let head = Header::of(object)?;
+    if !super::types::is_uuid(&head.uuid)
+        || head.uuid == super::brace::NIL_UUID
+        || head.name.is_empty()
+    {
+        bail!("legacy Interface has invalid identity");
+    }
+    Ok(brace_list![
+        Brace::num(1),
+        brace_list![
+            Brace::num(7),
+            Brace::flag(!object.prop_bool("Switchable")?),
+            head.to_brace(),
+            Brace::num(1)
+        ],
+        Brace::num(0)
+    ])
+}
 
 /// A stored string breaks its lines with CR LF where the XML text holds a
 /// bare LF (multi-line synonyms, tooltips, explanations): `native_text` over
@@ -273,6 +302,12 @@ fn child_objects<'a>(
 /// layout (the registry's `form_layout()`) and the tree is stored in it
 /// ([`tree_stores_layout_8_5_1`]).
 pub fn stores_layout_8_5_1(context: &DescriptorContext) -> bool {
+    if let Some(plan) = &context.source.cf_format {
+        return plan.shape() == super::root::ConfigurationShape::V76;
+    }
+    if let Some(route) = context.source.effective_build_route() {
+        return route.storage_profile() == crate::format_resolver::StorageProfile::V76;
+    }
     context.platform().form_layout() >= crate::platform::FormLayout::V8_5_1
         && tree_stores_layout_8_5_1(&context.root)
 }
@@ -296,21 +331,7 @@ pub fn stores_layout_8_5_1(context: &DescriptorContext) -> bool {
 /// group, which the forms of the third one do not; a tree with no form at
 /// all and an 8.3 compatibility mode keeps the 8.3.27 layout, as before.
 pub fn tree_stores_layout_8_5_1(root: &std::path::Path) -> bool {
-    static CACHE: OnceLock<Mutex<HashMap<PathBuf, bool>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(known) = cache
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .get(root)
-    {
-        return *known;
-    }
-    let stores = compatibility_at_least_8_5(root) || any_form_needs_layout_8_5_1(root);
-    cache
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .insert(root.to_path_buf(), stores);
-    stores
+    compatibility_at_least_8_5(root) || any_form_needs_layout_8_5_1(root)
 }
 
 /// Whether some managed form of the tree (`.../Ext/Form.xml`) is one only

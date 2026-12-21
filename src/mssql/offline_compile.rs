@@ -553,6 +553,8 @@ pub(crate) fn compile_adopted_form_body_base_free(
         return Ok(None);
     };
     let (own_xml, call_types) = without_adoption(xml)?;
+    let own_command_call_types = extract_command_action_call_types(&own_xml)?;
+    let base_command_call_types = extract_command_action_call_types(&base_xml)?;
     let own = crate::module_blob::compile_native_form_body(
         own_xml.as_bytes(),
         module_text,
@@ -560,12 +562,14 @@ pub(crate) fn compile_adopted_form_body_base_free(
         items_root,
     )?;
     let own = with_call_type_blocks(&own, &call_types);
+    let own = with_command_call_types(&own, &own_command_call_types)?;
     let base = crate::module_blob::compile_native_form_body(
         base_xml.as_bytes(),
         None,
         source,
         items_root,
     )?;
+    let base = with_command_call_types(&base, &base_command_call_types)?;
     let trimmed = own.trim_end();
     let head = trimmed
         .strip_suffix(",0,0}")
@@ -594,6 +598,7 @@ pub(super) fn adopted_form_body(
 ) -> Result<Vec<u8>> {
     let xml = String::from_utf8(form_xml.to_vec()).context("Form.xml is not UTF-8")?;
     let (own, call_types) = without_adoption(&xml)?;
+    let own_command_call_types = extract_command_action_call_types(&own)?;
     let compile = |xml: &str| -> Result<String> {
         let packed = crate::module_blob::pack_native_form_body_blob(
             xml.as_bytes(),
@@ -606,6 +611,7 @@ pub(super) fn adopted_form_body(
     };
     let plain = compile(&own)?;
     let plain = with_call_type_blocks(&plain, &call_types);
+    let plain = with_command_call_types(&plain, &own_command_call_types)?;
     let base_plain = String::from_utf8(crate::module_blob::inflate_raw(base_body)?)
         .context("the base form body is not UTF-8")?;
     let parsed = crate::module_blob::parse_form_body_plain(&base_plain)?;
@@ -667,7 +673,10 @@ fn without_adoption(xml: &str) -> Result<(String, std::collections::BTreeMap<Str
                         bail!("namespaced callType attributes are unsupported");
                     }
                     let call_type = attribute.decode_and_unescape_value(reader.decoder())?;
-                    if !matches!(call_type.as_ref(), "Before" | "After" | "Override") {
+                    if !matches!(
+                        call_type.as_ref(),
+                        "Before" | "After" | "Override" | "ChangeAndValidate"
+                    ) {
                         bail!("unsupported form interceptor callType {call_type:?}");
                     }
                     if !has_base
@@ -840,6 +849,7 @@ fn with_call_type_blocks(
     let code = |call_type: &str| match call_type {
         "After" => 1,
         "Override" => 2,
+        "ChangeAndValidate" => 3,
         _ => 0,
     };
     let mut out = String::with_capacity(plain.len() + 256);
@@ -882,7 +892,10 @@ fn with_call_type_blocks(
             let (first_handler, first_code, extras) = match bindings.first() {
                 Some((handler, call_type))
                     if !handler.is_empty()
-                        && (call_type == "Before" || call_type == "Override") =>
+                        && matches!(
+                            call_type.as_str(),
+                            "Before" | "Override" | "ChangeAndValidate"
+                        ) =>
                 {
                     (handler.as_str(), code(call_type), &bindings[1..])
                 }
@@ -913,6 +926,141 @@ fn with_call_type_blocks(
     }
     out.push_str(&plain[copied..]);
     out
+}
+
+/// Collects command `<Action callType="...">` bindings keyed by `<Command id="...">`
+/// from one form document (`own` or `base`, never shared between them).
+fn extract_command_action_call_types(
+    xml: &str,
+) -> Result<std::collections::BTreeMap<String, String>> {
+    let parsed = ibcmd_xml::XmlReader::from_slice(xml.as_bytes())
+        .context("adopted Form.xml is malformed")?;
+    let mut out = std::collections::BTreeMap::new();
+    let Some(commands) = parsed.root().children().iter().find_map(|child| match child {
+        ibcmd_xml::XmlNode::Element(element) if element.name().local() == "Commands" => {
+            Some(element)
+        }
+        _ => None,
+    }) else {
+        return Ok(out);
+    };
+    for child in commands.children() {
+        let ibcmd_xml::XmlNode::Element(command) = child else {
+            continue;
+        };
+        if command.name().local() != "Command" {
+            continue;
+        }
+        let Some(action) = command.children().iter().find_map(|c| match c {
+            ibcmd_xml::XmlNode::Element(e) if e.name().local() == "Action" => Some(e),
+            _ => None,
+        }) else {
+            continue;
+        };
+        let Some(call_type) = action.attributes().iter().find_map(|attr| match attr.kind() {
+            ibcmd_xml::AttributeKind::Ordinary(key) if key.raw() == "callType" => {
+                Some(attr.value())
+            }
+            _ => None,
+        }) else {
+            continue;
+        };
+        if !matches!(call_type, "Before" | "After" | "Override") {
+            bail!("unsupported command Action callType {call_type:?}");
+        }
+        if call_type == "Before" {
+            continue;
+        }
+        let id = command
+            .attributes()
+            .iter()
+            .find_map(|attr| match attr.kind() {
+                ibcmd_xml::AttributeKind::Ordinary(key) if key.raw() == "id" => Some(attr.value()),
+                _ => None,
+            })
+            .context("adopted <Command> with Action callType has no id")?;
+        if out.insert(id.to_owned(), call_type.to_owned()).is_some() {
+            bail!("duplicate <Command id=\"{id}\"> in adopted form");
+        }
+    }
+    Ok(out)
+}
+
+/// Applies `<Action callType="After|Override">` to compiled `{9,{id,409b9a53-...},...}`
+/// command records inside `plain`, verifying exact arity and unique match per id.
+fn with_command_call_types(
+    plain: &str,
+    command_call_types: &std::collections::BTreeMap<String, String>,
+) -> Result<String> {
+    const FORM_COMMAND_NAMESPACE_UUID: &str = "409b9a53-7f7e-4178-86c1-33176c7c7a7a";
+    if command_call_types.is_empty() {
+        return Ok(plain.to_owned());
+    }
+    let mut matched = std::collections::BTreeSet::new();
+    let mut out = String::with_capacity(plain.len() + 128);
+    let mut copied = 0;
+    let mut at = 0;
+    while let Some(offset) = plain[at..].find("{9,{") {
+        let start = at + offset;
+        at = start + 1;
+        let Some((fields, end)) = crate::external::brace::fields(plain, start) else {
+            continue;
+        };
+        if fields.len() != 19 || fields[0] != "9" || fields[15] != "1" || fields[16] != "0" {
+            continue;
+        }
+        let Some((id_fields, _)) = crate::external::brace::fields(fields[1], 0) else {
+            continue;
+        };
+        if id_fields.len() != 2 || id_fields[1] != FORM_COMMAND_NAMESPACE_UUID {
+            continue;
+        }
+        let command_id = id_fields[0];
+        let Some(call_type) = command_call_types.get(command_id) else {
+            continue;
+        };
+        if !matched.insert(command_id.to_owned()) {
+            bail!("compiled form contains duplicate command record for id {command_id}");
+        }
+        let mut rewritten = Vec::with_capacity(21);
+        match call_type.as_str() {
+            "Override" => {
+                rewritten.extend_from_slice(&fields[..16]);
+                rewritten.push("2");
+                rewritten.extend_from_slice(&fields[17..]);
+            }
+            "After" => {
+                rewritten.extend_from_slice(&fields[..8]);
+                rewritten.push("\"\"");
+                rewritten.extend_from_slice(&fields[9..15]);
+                rewritten.push("2");
+                rewritten.push("0");
+                rewritten.push(fields[8]);
+                rewritten.push("1");
+                rewritten.extend_from_slice(&fields[17..]);
+            }
+            other => bail!("unsupported command Action callType {other:?}"),
+        }
+        out.push_str(&plain[copied..start]);
+        out.push('{');
+        out.push_str(&rewritten.join(","));
+        out.push('}');
+        copied = end;
+        at = end;
+    }
+    if matched.len() != command_call_types.len() {
+        let missing: Vec<&str> = command_call_types
+            .keys()
+            .filter(|id| !matched.contains(id.as_str()))
+            .map(String::as_str)
+            .collect();
+        bail!(
+            "compiled adopted form missed command Action callType bindings for ids: {:?}",
+            missing
+        );
+    }
+    out.push_str(&plain[copied..]);
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -1356,6 +1504,40 @@ mod adopted_base_free_tests {
             own.trailing.get(6).context("base record is missing")?,
         )?;
         assert!(base.layout.contains("БазоваяНадпись"));
+        Ok(())
+    }
+
+    #[test]
+    fn command_action_call_types_rewrite_after_and_override_by_id() -> Result<()> {
+        let xml = concat!(
+            "<Form version=\"2.20\"><Commands>",
+            "<Command name=\"CmdBefore\" id=\"1\"><Action callType=\"Before\">DoBefore</Action></Command>",
+            "<Command name=\"CmdAfter\" id=\"2\"><Action callType=\"After\">DoAfter</Action></Command>",
+            "<Command name=\"CmdOverride\" id=\"3\"><Action callType=\"Override\">DoOverride</Action></Command>",
+            "</Commands></Form>"
+        );
+        let map = super::extract_command_action_call_types(xml)?;
+        assert_eq!(map.len(), 2);
+        assert_eq!(map.get("2").map(String::as_str), Some("After"));
+        assert_eq!(map.get("3").map(String::as_str), Some("Override"));
+
+        let ns = "409b9a53-7f7e-4178-86c1-33176c7c7a7a";
+        let plain = format!(
+            "{{3,\
+             {{9,{{1,{ns}}},\"CmdBefore\",{{1,0}},{{1,0}},{{0}},{{0,0,0}},{{4}},\"DoBefore\",3,0,0,{{0,0}},1,0,1,0,0,2}},\
+             {{9,{{2,{ns}}},\"CmdAfter\",{{1,0}},{{1,0}},{{0}},{{0,0,0}},{{4}},\"DoAfter\",3,0,0,{{0,0}},1,0,1,0,0,1}},\
+             {{9,{{3,{ns}}},\"CmdOverride\",{{1,0}},{{1,0}},{{0}},{{0,0,0}},{{4}},\"DoOverride\",3,0,0,{{0,0}},1,0,1,0,0,0}}\
+             }}"
+        );
+        let rewritten = super::with_command_call_types(&plain, &map)?;
+        assert!(rewritten.contains("\"DoBefore\",3,0,0,{0,0},1,0,1,0,0,2}"), "{rewritten}");
+        assert!(rewritten.contains("\"\",3,0,0,{0,0},1,0,2,0,\"DoAfter\",1,0,1}"), "{rewritten}");
+        assert!(rewritten.contains("\"DoOverride\",3,0,0,{0,0},1,0,1,2,0,0}"), "{rewritten}");
+
+        // Missing command id in compiled body must fail closed.
+        let mut missing_map = map.clone();
+        missing_map.insert("99".to_string(), "After".to_string());
+        assert!(super::with_command_call_types(&plain, &missing_map).is_err());
         Ok(())
     }
 

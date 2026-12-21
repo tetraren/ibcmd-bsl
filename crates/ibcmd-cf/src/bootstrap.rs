@@ -42,6 +42,13 @@ use crate::{
     writer::CfWriteReport,
 };
 
+#[path = "bootstrap_file.rs"]
+mod file_backed;
+pub use file_backed::{
+    BootstrapFileParent, publish_bootstrap_with_file_parents_from_compiled_xml_new,
+    publish_bootstrap_with_file_parents_new,
+};
+
 const TEMPORARY_ATTEMPTS: u32 = 1_024;
 const REQUIRED_SPECIAL_ENTRIES: [&str; 3] = ["root", "version", "versions"];
 
@@ -419,7 +426,28 @@ pub fn publish_bootstrap_patch_new(
     // Crucially, complete patch/payload preflight happens before even looking
     // for a temporary output name.
     let artifact = assemble_bootstrap_artifact(patch, profile, limits)?;
-    let destination = destination.as_ref();
+    publish_bootstrap_artifact_new(&artifact, destination, limits)
+}
+
+/// Publishes an already preflighted artifact once, through the same checked
+/// temporary file and no-overwrite commit as patch publication.
+pub fn publish_bootstrap_artifact_new(
+    artifact: &BootstrapArtifact,
+    destination: impl AsRef<Path>,
+    limits: ResourceLimits,
+) -> Result<AtomicBootstrapReport, BootstrapError> {
+    publish_preflighted_new(
+        destination.as_ref(),
+        |temporary| write_bootstrap_artifact(temporary, artifact),
+        |reopened| validate_bootstrap_artifact(reopened, artifact, limits),
+    )
+}
+
+fn publish_preflighted_new(
+    destination: &Path,
+    write_temporary: impl FnOnce(&mut File) -> Result<CfWriteReport, BootstrapError>,
+    validate_reopened: impl FnOnce(File) -> Result<BootstrapValidationReport, BootstrapError>,
+) -> Result<AtomicBootstrapReport, BootstrapError> {
     destination_absent(destination)?;
     let filename = destination
         .file_name()
@@ -432,7 +460,7 @@ pub fn publish_bootstrap_patch_new(
     let (temporary_path, mut temporary) = create_temporary(parent, filename)?;
     let mut guard = TemporaryGuard::new(temporary_path.clone());
 
-    let write = write_bootstrap_artifact(&mut temporary, &artifact)?;
+    let write = write_temporary(&mut temporary)?;
     temporary
         .flush()
         .map_err(|error| atomic_io("flush temporary output", error))?;
@@ -447,7 +475,7 @@ pub fn publish_bootstrap_patch_new(
 
     let reopened =
         File::open(&temporary_path).map_err(|error| atomic_io("reopen temporary output", error))?;
-    let validation = validate_bootstrap_artifact(reopened, &artifact, limits)?;
+    let validation = validate_reopened(reopened)?;
     if write.bytes_written != published_bytes {
         return Err(BootstrapError::LayoutMismatch {
             field: "reported_output_length",
@@ -559,6 +587,7 @@ pub enum BootstrapError {
     Format15(ibcmd_v8::writer::WriterError),
     Format16(Format16ArchiveWriterError),
     Reopen(crate::archive::ArchiveDecodeError),
+    StreamReopen(ibcmd_v8::reader::ReaderError),
     LayoutMismatch {
         field: &'static str,
     },
@@ -611,6 +640,9 @@ impl fmt::Display for BootstrapError {
             Self::Format15(source) => source.fmt(formatter),
             Self::Format16(source) => source.fmt(formatter),
             Self::Reopen(source) => write!(formatter, "generated CF cannot be reopened: {source}"),
+            Self::StreamReopen(source) => {
+                write!(formatter, "streamed CF cannot be reopened: {source}")
+            }
             Self::LayoutMismatch { field } => {
                 write!(formatter, "generated CF layout changed `{field}`")
             }
@@ -646,6 +678,7 @@ impl Error for BootstrapError {
             Self::Format15(source) => Some(source),
             Self::Format16(source) => Some(source),
             Self::Reopen(source) => Some(source),
+            Self::StreamReopen(source) => Some(source),
             _ => None,
         }
     }

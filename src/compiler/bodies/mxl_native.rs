@@ -10,7 +10,8 @@
 //!  N, (row, format, n, (column, cell) x n) x N,
 //!  <default column set>, <height>, M, <column set> x M, P, (row, set) x P,
 //!  <last drawing id>, D, <drawing> x D,
-//!  V, (<row group>, -1) x V, H, (<column group>, -1) x H, 0, 0,
+//!  V, (<row group>, -1) x V, H, (<column group>, -1) x H,
+//!  Bv, <row break> x Bv, Bh, (<column break>, -1) x Bh,
 //!  <merges>, <row merges>, <column merges>, <named items>, "",
 //!  <print properties>, <print area>, <10 scalars>,
 //!  F, <format> x F, <fonts>, <number formats>, <value types>,
@@ -46,6 +47,11 @@ const DRAWING_LINE_KIND: &str = "b7438842-27cc-42a3-846f-2250cd9c1bc3";
 const REFERENCE_VALUE_TYPE: &str = "3031edd8-c3df-47b2-98ca-47f628d4ec18";
 const STRUCTURE_VALUE_TYPE: &str = "4238019d-7e49-4fc9-91db-b6b951d5cf8e";
 const ARRAY_VALUE_TYPE: &str = "51e7a0d2-530b-11d4-b98a-008048da3034";
+pub(crate) const MXL_MAP_VALUE_TYPE: &str = "3d48feae-a9c6-4c5a-a099-9eb6477630c6";
+pub(crate) const MXL_VALUE_LIST_TYPE: &str = "4772b3b4-f4a3-49c0-a1a5-8cb5961511a3";
+pub(crate) const MXL_VALUE_LIST_ITEM_TYPE: &str = "1e512aab-1b41-4ef6-9375-f0137be9dd91";
+pub(crate) const MAX_TYPED_MXL_VALUE_DEPTH: usize = 128;
+const EMPTY_VALUE_LIST_ITEM_PICTURE: &str = r#"{4,0,{0},"",-1,-1,0,0,""}"#;
 const PALETTE_COLORS_NS: &str = "http://v8.1c.ru/8.1/data/ui/colors/palette";
 const WEB_COLORS_NS: &str = "http://v8.1c.ru/8.1/data/ui/colors/web";
 const WINDOWS_COLORS_NS: &str = "http://v8.1c.ru/8.1/data/ui/colors/windows";
@@ -69,10 +75,354 @@ pub(crate) fn write_native_moxel_body(
         );
     }
     let source_text = std::str::from_utf8(xml).context("SpreadsheetDocument XML is not UTF-8")?;
-    let document = Document::collect(&root, source_text)?;
+    let document = Document::collect(&root, source_text, true)?;
     let mut writer = BodyWriter::new(&document, source);
     let body = writer.write()?;
     Ok(layout(&body).replace('\n', "\r\n"))
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum EmbeddedMoxelKind {
+    PlaceholderHash { role_colors_v4: bool },
+    SingleRuHeader { role_colors_v4: bool },
+}
+
+impl EmbeddedMoxelKind {
+    fn role_colors_v4(self) -> bool {
+        match self {
+            Self::PlaceholderHash { role_colors_v4 } | Self::SingleRuHeader { role_colors_v4 } => {
+                role_colors_v4
+            }
+        }
+    }
+}
+
+/// A measured embedded form envelope shares the native spreadsheet tables
+/// with templates. Only independently compared single-row shapes are enabled
+/// here; the legacy form writer still owns other embedded layouts.
+pub(crate) fn write_embedded_moxel_one_row(xml: &str, role_colors_v4: bool) -> Result<Option<String>> {
+    let root = parse_dom(xml.as_bytes())?;
+    if root.name != "Settings"
+        || root.xsi_type().and_then(|name| name.rsplit(':').next()) != Some("SpreadsheetDocument")
+    {
+        return Ok(None);
+    }
+    let kind = if embedded_moxel_measured_row_shape(&root) {
+        EmbeddedMoxelKind::PlaceholderHash { role_colors_v4 }
+    } else if embedded_moxel_ru_header_row_shape(&root) {
+        EmbeddedMoxelKind::SingleRuHeader { role_colors_v4 }
+    } else {
+        return Ok(None);
+    };
+    let document = Document::collect(&root, xml, false)?;
+    let mut writer = BodyWriter::new(&document, None);
+    let body = writer.write_with_embedded_defaults(Some(kind))?;
+    Ok(Some(layout(&body).replace('\n', "\r\n")))
+}
+
+/// Single-row `ru/ru` embedded spreadsheet header template (1..=3 columns,
+/// cell `f=0`, width-only formats ending in default `width=72`).
+fn embedded_moxel_ru_header_row_shape(root: &Node) -> bool {
+    fn tags(node: &Node, expected: &[&str]) -> bool {
+        node.children
+            .iter()
+            .map(|c| c.name.as_str())
+            .eq(expected.iter().copied())
+    }
+    fn scalar(node: &Node, name: &str, value: &str) -> bool {
+        node.child(name)
+            .is_some_and(|n| n.children.is_empty() && n.text == value)
+    }
+    fn index(node: &Node, name: &str) -> Option<usize> {
+        let leaf = node.child(name)?;
+        if !leaf.children.is_empty() {
+            return None;
+        }
+        leaf.text.parse().ok()
+    }
+    let [lang, columns, item, default_format, height, vg_rows, formats @ ..] =
+        root.children.as_slice()
+    else {
+        return false;
+    };
+    if [lang, columns, item, default_format, height, vg_rows].map(|n| n.name.as_str())
+        != [
+            "languageSettings",
+            "columns",
+            "rowsItem",
+            "defaultFormatIndex",
+            "height",
+            "vgRows",
+        ]
+    {
+        return false;
+    }
+    if !tags(lang, &["currentLanguage", "defaultLanguage", "languageInfo"])
+        || !scalar(lang, "currentLanguage", "ru")
+        || !scalar(lang, "defaultLanguage", "ru")
+    {
+        return false;
+    }
+    let Some(lang_info) = lang.child("languageInfo") else {
+        return false;
+    };
+    if !tags(lang_info, &["id", "code", "description"])
+        || !scalar(lang_info, "id", "ru")
+        || !scalar(lang_info, "code", "Русский")
+        || !scalar(lang_info, "description", "Русский")
+    {
+        return false;
+    }
+    let Some(size @ 1..=3) = index(columns, "size") else {
+        return false;
+    };
+    if !default_format.children.is_empty()
+        || default_format.text.parse::<usize>().ok() != Some(size + 1)
+        || [height, vg_rows]
+            .into_iter()
+            .any(|node| node.text != "1" || !node.children.is_empty())
+    {
+        return false;
+    }
+    let [first_col, column_items @ ..] = columns.children.as_slice() else {
+        return false;
+    };
+    if first_col.name != "size" || column_items.len() != size {
+        return false;
+    }
+    for (expected_idx, entry) in column_items.iter().enumerate() {
+        let Some(column) = entry.child("column") else {
+            return false;
+        };
+        if entry.name != "columnsItem"
+            || !tags(entry, &["index", "column"])
+            || index(entry, "index") != Some(expected_idx)
+            || !tags(column, &["formatIndex"])
+            || index(column, "formatIndex") != Some(expected_idx + 1)
+        {
+            return false;
+        }
+    }
+    if !tags(item, &["index", "row"]) || !scalar(item, "index", "0") {
+        return false;
+    }
+    let Some(row) = item.child("row") else {
+        return false;
+    };
+    if row.children.len() != size || row.children.iter().any(|cell| cell.name != "c") {
+        return false;
+    }
+    if formats.len() != size + 1 {
+        return false;
+    }
+    for (idx, fmt) in formats.iter().enumerate() {
+        if fmt.name != "format" || !tags(fmt, &["width"]) {
+            return false;
+        }
+        let Some(width) = fmt.child("width") else {
+            return false;
+        };
+        if !width.children.is_empty() || width.text.parse::<u32>().is_err() {
+            return false;
+        }
+        if idx == size && width.text != "72" {
+            return false;
+        }
+    }
+    row.children.iter().all(|outer| {
+        let Some(cell) = outer.child("c") else {
+            return false;
+        };
+        let Some(tl) = cell.child("tl") else {
+            return false;
+        };
+        let Some(text) = tl.child("item") else {
+            return false;
+        };
+        tags(outer, &["c"])
+            && tags(cell, &["f", "tl"])
+            && scalar(cell, "f", "0")
+            && tags(tl, &["item"])
+            && tags(text, &["lang", "content"])
+            && scalar(text, "lang", "ru")
+            && text.child("content").is_some_and(|n| {
+                n.children.is_empty() && !n.text.is_empty() && !n.text.contains(['\r', '\n'])
+            })
+    })
+}
+
+fn embedded_moxel_measured_row_shape(root: &Node) -> bool {
+    fn tags(node: &Node, expected: &[&str]) -> bool {
+        node.children.iter().map(|c| c.name.as_str()).eq(expected.iter().copied())
+    }
+    fn scalar(node: &Node, name: &str, value: &str) -> bool {
+        node.child(name).is_some_and(|n| n.children.is_empty() && n.text == value)
+    }
+    fn index(node: &Node, name: &str) -> Option<usize> {
+        let leaf = node.child(name)?;
+        if !leaf.children.is_empty() {
+            return None;
+        }
+        leaf.text.parse().ok()
+    }
+    let [columns, item, default_format, height, vg_rows, tail @ ..] = root.children.as_slice() else {
+        return false;
+    };
+    if [columns, item, default_format, height, vg_rows].map(|node| node.name.as_str())
+        != ["columns", "rowsItem", "defaultFormatIndex", "height", "vgRows"]
+        || !tags(item, &["index", "row"]) || !scalar(item, "index", "0")
+        || [height, vg_rows].into_iter().any(|node| node.text != "1" || !node.children.is_empty())
+        || !default_format.children.is_empty()
+    {
+        return false;
+    }
+    let Some(size @ (2 | 4)) = index(columns, "size") else {
+        return false;
+    };
+    let [first_column_member, column_items @ ..] = columns.children.as_slice() else {
+        return false;
+    };
+    if first_column_member.name != "size" || column_items.len() > size {
+        return false;
+    }
+    let Some(row) = item.child("row") else {
+        return false;
+    };
+    if row.children.len() != size || row.children.iter().any(|cell| cell.name != "c") {
+        return false;
+    }
+    let mut formats = tail;
+    let line = formats.first().filter(|node| node.name == "line");
+    if let Some(line) = line {
+        if line.attribute("width") != Some("1")
+            || line.attribute("gap") != Some("false")
+            || !tags(line, &["style"])
+            || line.child("style").and_then(Node::xsi_type) != Some("v8ui:SpreadsheetDocumentCellLineType")
+            || !scalar(line, "style", "Solid") {
+            return false;
+        }
+        formats = &formats[1..];
+    }
+    let font = formats.first().filter(|node| node.name == "font");
+    if let Some(font) = font {
+        if font.attribute("kind") != Some("Absolute")
+            || !font.children.is_empty()
+            || !["faceName", "height", "bold", "italic", "underline", "strikeout", "scale"]
+                .iter().all(|key| font.attribute(key).is_some()) {
+            return false;
+        }
+        formats = &formats[1..];
+    }
+    let Ok(default_index) = default_format.text.parse::<usize>() else {
+        return false;
+    };
+    if formats.is_empty() || formats.len() > 8 || default_index == 0 || default_index > formats.len()
+        || !tags(&formats[default_index - 1], &["width"]) {
+        return false;
+    }
+    let expected_member_pairs = [
+        ("font", "0"), ("border", "0"), ("horizontalAlignment", "Center"),
+        ("verticalAlignment", "Center"), ("picHorizontalAlignment", "Center"),
+        ("picVerticalAlignment", "Center"), ("backColor", "style:ButtonBackColor"),
+        ("textPlacement", "Wrap"),
+    ];
+    for fmt in formats {
+        if fmt.name != "format" || fmt.child("width").is_none() {
+            return false;
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for leaf in &fmt.children {
+            let member = leaf.name.as_str();
+            if !leaf.children.is_empty() || !seen.insert(member) {
+                return false;
+            }
+            match member {
+                "width" if leaf.text.parse::<u32>().is_ok() => {}
+                "font" if font.is_none() => return false,
+                "border" if line.is_none() => return false,
+                _ if expected_member_pairs.contains(&(member, leaf.text.as_str())) => {}
+                _ => return false,
+            }
+        }
+    }
+    let valid_format = |value: usize| (1..=formats.len()).contains(&value);
+    let mut last = None;
+    for entry in column_items {
+        let (Some(i), Some(column)) = (index(entry, "index"), entry.child("column")) else {
+            return false;
+        };
+        if entry.name != "columnsItem" || !tags(entry, &["index", "column"])
+            || !tags(column, &["formatIndex"]) || i >= size || last.is_some_and(|old| i <= old)
+            || !index(column, "formatIndex").is_some_and(valid_format) {
+            return false;
+        }
+        last = Some(i);
+    }
+    row.children.iter().all(|outer| {
+        let Some(cell) = outer.child("c") else {
+            return false;
+        };
+        let Some(tl) = cell.child("tl") else {
+            return false;
+        };
+        let Some(text) = tl.child("item") else {
+            return false;
+        };
+        tags(outer, &["c"]) && tags(cell, &["f", "tl"]) && index(cell, "f").is_some_and(valid_format)
+            && tags(tl, &["item"]) && tags(text, &["lang", "content"])
+            && scalar(text, "lang", "#")
+            && text.child("content").is_some_and(|n| n.children.is_empty()
+                && !n.text.is_empty() && !n.text.contains(['\r','\n']))
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn embedded_spreadsheet_two_text_cells_uses_measured_native_slots() -> Result<()> {
+    let xml = r##"<Settings xsi:type="mxl:SpreadsheetDocument"><mxl:columns><mxl:size>2</mxl:size></mxl:columns><mxl:rowsItem><mxl:index>0</mxl:index><mxl:row><mxl:c><mxl:c><mxl:f>1</mxl:f><mxl:tl><v8:item><v8:lang>#</v8:lang><v8:content>First</v8:content></v8:item></mxl:tl></mxl:c></mxl:c><mxl:c><mxl:c><mxl:f>2</mxl:f><mxl:tl><v8:item><v8:lang>#</v8:lang><v8:content>Second&amp;Probe </v8:content></v8:item></mxl:tl></mxl:c></mxl:c></mxl:row></mxl:rowsItem><mxl:defaultFormatIndex>1</mxl:defaultFormatIndex><mxl:height>1</mxl:height><mxl:vgRows>1</mxl:vgRows><mxl:format><mxl:width>72</mxl:width></mxl:format><mxl:format><mxl:width>84</mxl:width></mxl:format></Settings>"##;
+    let serialized = write_embedded_moxel_one_row(xml, false)?.unwrap();
+    assert!(serialized.contains("Second&Probe "));
+    assert!(serialized.contains("{128,84}"));
+    let modern = write_embedded_moxel_one_row(xml, true)?.unwrap();
+    assert!(modern.contains("{4,3,"));
+    assert!(modern.contains("Second&Probe "));
+    assert_ne!(modern, serialized);
+    let font = r#"<mxl:font faceName="Courier New" height="11" bold="true" italic="false" underline="false" strikeout="false" kind="Absolute" scale="100"/>"#;
+    let styled = xml
+        .replace("</mxl:vgRows>", &format!("</mxl:vgRows>{font}"))
+        .replace("<mxl:width>84", "<mxl:font>0</mxl:font><mxl:width>72");
+    let old_font = write_embedded_moxel_one_row(&styled, false)?.unwrap();
+    let new_font = write_embedded_moxel_one_row(&styled, true)?.unwrap();
+    assert!(old_font.contains("{7,0,575,110,"));
+    assert!(new_font.contains("{8,0,575,110,"));
+    assert!(old_font.contains(r#""Courier New",1,100}"#));
+    assert!(new_font.contains(r#""Courier New",1,100,0}"#));
+    let unmeasured = xml.replacen("<mxl:size>2</mxl:size>", "<mxl:size>3</mxl:size>", 1);
+    assert!(write_embedded_moxel_one_row(&unmeasured, false)?.is_none());
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn embedded_spreadsheet_four_cells_columns_and_styles_keep_profile_slots() -> Result<()> {
+    fn cell(format: usize, value: &str) -> String {
+        format!("<c><c><f>{format}</f><tl><item><lang>#</lang><content>{value}</content></item></tl></c></c>")
+    }
+    let row = [cell(2,"A"),cell(3,"B"),cell(3,"C"),cell(3,"D")].concat();
+    let mut xml = String::from(r#"<Settings xsi:type="mxl:SpreadsheetDocument"><columns><size>4</size><columnsItem><index>1</index><column><formatIndex>1</formatIndex></column></columnsItem></columns><rowsItem><index>0</index><row>"#);
+    xml.push_str(&row);
+    xml.push_str(r#"</row></rowsItem><defaultFormatIndex>3</defaultFormatIndex><height>1</height><vgRows>1</vgRows><line width="1" gap="false"><style xsi:type="v8ui:SpreadsheetDocumentCellLineType">Solid</style></line><font faceName="Courier New" height="11" bold="true" italic="false" underline="false" strikeout="false" kind="Absolute" scale="100"/><format><width>84</width><textPlacement>Wrap</textPlacement></format><format><font>0</font><border>0</border><width>120</width><horizontalAlignment>Center</horizontalAlignment><backColor>style:ButtonBackColor</backColor><picVerticalAlignment>Center</picVerticalAlignment></format><format><width>72</width></format></Settings>"#);
+    let historic = write_embedded_moxel_one_row(&xml, false)?.unwrap();
+    let modern = write_embedded_moxel_one_row(&xml, true)?.unwrap();
+    assert!(historic.contains("{3,3,"));
+    assert!(modern.contains("{4,3,"));
+    assert!(historic.contains("{7,0,575,110,"));
+    assert!(modern.contains("{8,0,575,110,"));
+    assert!(historic.contains(r##"{"#","A"}"##));
+    assert!(modern.contains(r##"{"#","D"}"##));
+    assert!(write_embedded_moxel_one_row(&xml.replace("<index>1", "<index>4"), true)?.is_none());
+    assert!(write_embedded_moxel_one_row(&xml.replace("style:ButtonBackColor","style:FieldBackColor"), true)?.is_none());
+    Ok(())
 }
 
 /// A target-aware template patch must validate the complete compressed row,
@@ -567,6 +917,8 @@ struct Document<'a> {
     vg_levels: Option<usize>,
     row_groups: Vec<&'a Node>,
     column_groups: Vec<&'a Node>,
+    vertical_breaks: Vec<i64>,
+    horizontal_breaks: Vec<i64>,
     merges: Vec<&'a Node>,
     vertical_unmerges: Vec<&'a Node>,
     horizontal_unmerges: Vec<&'a Node>,
@@ -581,10 +933,12 @@ struct Document<'a> {
     pictures: Vec<&'a Node>,
     drawings: Vec<&'a Node>,
     headers_footers: [Option<&'a Node>; 6],
+    base_sheet: Option<&'a Node>,
+    extension_method: Option<&'a str>,
 }
 
 impl<'a> Document<'a> {
-    fn collect(root: &'a Node, source_text: &'a str) -> Result<Self> {
+    fn collect(root: &'a Node, source_text: &'a str, allow_base_sheet: bool) -> Result<Self> {
         let mut document = Document {
             source_text,
             ..Document::default()
@@ -611,6 +965,22 @@ impl<'a> Document<'a> {
                 "vgLevels" => document.vg_levels = Some(parse_usize(&child.text, "<vgLevels>")?),
                 "vg" => document.row_groups.push(child),
                 "hg" => document.column_groups.push(child),
+                "verticalPageBreak" | "horizontalPageBreak" => {
+                    let tag = child.name.as_str();
+                    child.only_attributes(&[], tag)?;
+                    child.only_children(&["position"], tag)?;
+                    let [position] = child.children.as_slice() else {
+                        bail!("<{tag}> must contain exactly one <position>");
+                    };
+                    position.only_attributes(&[], "position")?;
+                    position.only_children(&[], "position")?;
+                    let offset = required_i64(child, "position", tag)?;
+                    if tag == "verticalPageBreak" {
+                        document.vertical_breaks.push(offset);
+                    } else {
+                        document.horizontal_breaks.push(offset);
+                    }
+                }
                 "merge" => document.merges.push(child),
                 "verticalUnmerge" => document.vertical_unmerges.push(child),
                 "horizontalUnmerge" => document.horizontal_unmerges.push(child),
@@ -627,6 +997,28 @@ impl<'a> Document<'a> {
                 "format" => document.formats.push(child),
                 "picture" => document.pictures.push(child),
                 "drawing" => document.drawings.push(child),
+                "baseSheet" => {
+                    if !allow_base_sheet {
+                        bail!("<baseSheet> is not allowed inside a nested or embedded SpreadsheetDocument");
+                    }
+                    child.only_attributes(&[], "baseSheet")?;
+                    if document.base_sheet.replace(child).is_some() {
+                        bail!("the document spells <baseSheet> twice");
+                    }
+                }
+                "extensionMethod" => {
+                    if !allow_base_sheet {
+                        bail!("<extensionMethod> is not allowed inside a nested or embedded SpreadsheetDocument");
+                    }
+                    child.only_attributes(&[], "extensionMethod")?;
+                    child.only_children(&[], "extensionMethod")?;
+                    if child.text != "Merge" {
+                        bail!("<extensionMethod> {} has no stored code", child.text);
+                    }
+                    if document.extension_method.replace(child.text.as_str()).is_some() {
+                        bail!("the document spells <extensionMethod> twice");
+                    }
+                }
                 other => {
                     if let Some(slot) = HEADER_FOOTER_BLOCK.iter().position(|tag| *tag == other) {
                         document.headers_footers[slot] = Some(child);
@@ -635,6 +1027,9 @@ impl<'a> Document<'a> {
                     }
                 }
             }
+        }
+        if document.base_sheet.is_some() != document.extension_method.is_some() {
+            bail!("<baseSheet> and <extensionMethod> must appear together");
         }
         Ok(document)
     }
@@ -741,6 +1136,13 @@ impl<'a, 'd> BodyWriter<'a, 'd> {
     }
 
     fn write(&mut self) -> Result<String> {
+        self.write_with_embedded_defaults(None)
+    }
+
+    fn write_with_embedded_defaults(
+        &mut self,
+        embedded: Option<EmbeddedMoxelKind>,
+    ) -> Result<String> {
         let document = self.document;
         self.mark_drawing_formats()?;
 
@@ -793,14 +1195,24 @@ impl<'a, 'd> BodyWriter<'a, 'd> {
         let print_area = self.print_area()?;
         let scalars = self.scalars()?;
         let format_table = self.format_table()?;
-        let fonts = self.font_table()?;
+        let fonts = self.font_table(embedded.is_some_and(EmbeddedMoxelKind::role_colors_v4))?;
         let pictures = self.picture_table()?;
         let lines = self.line_table()?;
 
         let mut out = Out::default();
         out.open();
         out.raw("8,1,12,");
-        self.language(&mut out)?;
+        match embedded {
+            Some(EmbeddedMoxelKind::PlaceholderHash { .. }) => {
+                out.record(r##"{"#","",0,1,"#","Язык по умолчанию","Язык по умолчанию",0}"##);
+            }
+            Some(EmbeddedMoxelKind::SingleRuHeader { .. }) => {
+                out.record(r##"{"ru","ru",1,1,"ru","Русский","Русский",1}"##);
+            }
+            None => {
+                self.language(&mut out)?;
+            }
+        }
         out.comma();
         out.record(&default_format);
         out.comma();
@@ -848,7 +1260,21 @@ impl<'a, 'd> BodyWriter<'a, 'd> {
         out.comma();
         self.content_table(&mut out, ContentTable::ControlTypes);
         out.comma();
-        self.palette_table(&mut out);
+        if embedded.is_some_and(EmbeddedMoxelKind::role_colors_v4) {
+            out.raw(&self.palette.entries.len().to_string());
+            for entry in &self.palette.entries {
+                let stored = match entry.as_str() {
+                    "{3,3,{-1}}" => "{4,3,{-1},3}",
+                    "{3,3,{-3}}" => "{4,3,{-3},3}",
+                    "{3,3,{-7}}" => "{4,3,{-7},3}",
+                    _ => bail!("unmeasured embedded palette member {entry}"),
+                };
+                out.comma();
+                out.record(stored);
+            }
+        } else {
+            self.palette_table(&mut out);
+        }
         out.comma();
         out.text.push_str(&pictures);
         out.raw(",0,0,\"\",0,");
@@ -857,7 +1283,16 @@ impl<'a, 'd> BodyWriter<'a, 'd> {
         self.override_table(&mut out);
         out.comma();
         self.content_table(&mut out, ContentTable::Masks);
-        out.raw(",0,0,1,0,0,0");
+        if let Some(base_node) = document.base_sheet {
+            let base_doc = Document::collect(base_node, document.source_text, false)?;
+            let mut base_writer = BodyWriter::new(&base_doc, self.source);
+            let base_body = base_writer.write()?;
+            out.raw(",0,1,");
+            out.raw(&base_body);
+            out.raw(",1,0,0,0");
+        } else {
+            out.raw(",0,0,1,0,0,0");
+        }
         out.close();
         Ok(out.text)
     }
@@ -1600,7 +2035,21 @@ impl<'a, 'd> BodyWriter<'a, 'd> {
             out.record(record);
             out.raw(",-1");
         }
-        out.raw(",0,0");
+        // The two zero fields of a document without page breaks are
+        // the break counts themselves, not an extra grouping sentinel.
+        out.comma();
+        out.raw(&document.vertical_breaks.len().to_string());
+        for position in &document.vertical_breaks {
+            out.comma();
+            out.raw(&position.to_string());
+        }
+        out.comma();
+        out.raw(&document.horizontal_breaks.len().to_string());
+        for position in &document.horizontal_breaks {
+            out.comma();
+            out.raw(&position.to_string());
+            out.raw(",-1");
+        }
         Ok(out.text)
     }
 
@@ -1744,6 +2193,13 @@ impl<'a, 'd> BodyWriter<'a, 'd> {
             let what = format!("<printSettings><{}>", member.name);
             let (key, stored) = match member.name.as_str() {
                 "paper" => (0, number(value, &what)?),
+                // .2490 stores named page size and legacy numeric paper
+                // under the same key, distinguished by their value tags.
+                "pageSize" => {
+                    member.only_attributes(&[], &what)?;
+                    member.only_children(&[], &what)?;
+                    (0, format!("{{\"S\",{}}}", quote(value)))
+                }
                 "pageOrientation" => (
                     1,
                     match value {
@@ -1768,6 +2224,15 @@ impl<'a, 'd> BodyWriter<'a, 'd> {
                 "paperSource" => (15, number(value, &what)?),
                 "pageWidth" => (16, decimal(value, &what)?),
                 "pageHeight" => (17, decimal(value, &what)?),
+                "printAccuracy" => {
+                    member.only_attributes(&[], &what)?;
+                    member.only_children(&[], &what)?;
+                    (18, match value {
+                        "Auto" => "{\"N\",0}".to_string(),
+                        "Accurate" => "{\"N\",1}".to_string(),
+                        other => bail!("{what} {other} has no stored code"),
+                    })
+                }
                 "duplexType" => (
                     19,
                     match value {
@@ -1986,6 +2451,7 @@ impl<'a, 'd> BodyWriter<'a, 'd> {
                     put(25, self.control_types.intern(entry).to_string());
                 }
                 "hyperLink" => put(26, u8::from(parse_bool(text, &what)?).to_string()),
+                "quickDrag" => put(27, u8::from(parse_bool(text, &what)?).to_string()),
                 "autoMarkIncomplete" => put(28, u8::from(parse_bool(text, &what)?).to_string()),
                 "markIncomplete" => {
                     if parse_bool(text, &what)? {
@@ -2390,14 +2856,24 @@ impl<'a, 'd> BodyWriter<'a, 'd> {
 
     // -- fonts -------------------------------------------------------------
 
-    fn font_table(&mut self) -> Result<String> {
+    fn font_table(&mut self, embedded_v8: bool) -> Result<String> {
         let mut out = Out::default();
         out.raw(&self.fonts.order.len().to_string());
         for position in 0..self.fonts.order.len() {
             let node = self.document.fonts[self.fonts.order[position]];
             out.comma();
             let record = self.font_record(node)?;
-            out.record(&record);
+            if embedded_v8 {
+                // The measured V76 embedded Absolute record uses first
+                // member 8 and one additional trailing zero. Standalone
+                // template fonts keep their own revision and do not use it.
+                let members = record.strip_prefix("{7,0,575,")
+                    .and_then(|record| record.strip_suffix('}'))
+                    .ok_or_else(|| anyhow!("unmeasured V76 embedded font layout"))?;
+                out.record(&format!("{{8,0,575,{members},0}}"));
+            } else {
+                out.record(&record);
+            }
         }
         Ok(out.text)
     }
@@ -2467,10 +2943,26 @@ impl<'a, 'd> BodyWriter<'a, 'd> {
                 ))
             }
             "AutoFont" => {
-                if !node.attributes.iter().all(|(key, _)| key == "kind") {
-                    bail!("an AutoFont <font> spells members");
+                if !node
+                    .attributes
+                    .iter()
+                    .all(|(key, _)| matches!(key.as_str(), "kind" | "height" | "bold"))
+                {
+                    bail!("an AutoFont <font> spells unsupported members");
                 }
-                Ok("{7,3,0,1,100}".to_string())
+                // Independent .2490 replay isolates 0, 2, 4 and 6; an explicit
+                // bold=false carries weight 400, not the absent-weight mask.
+                let mut mask = 0;
+                let mut members = String::new();
+                if let Some(height) = height {
+                    mask |= 2;
+                    members.push_str(&format!(",{height}"));
+                }
+                if let Some(weight) = weight {
+                    mask |= 4;
+                    members.push_str(&format!(",{weight}"));
+                }
+                Ok(format!("{{7,3,{mask}{members},1,100}}"))
             }
             "StyleItem" | "WindowsFont" => {
                 let reference = node
@@ -2479,6 +2971,7 @@ impl<'a, 'd> BodyWriter<'a, 'd> {
                 let (code, reference) = if kind == "WindowsFont" {
                     let index = match reference {
                         "sys:DefaultGUIFont" => "0",
+                        "sys:OEMFixedFont" => "1",
                         "sys:ANSIFixedFont" => "2",
                         other => bail!("system font {other} has no stored code"),
                     };
@@ -2558,9 +3051,7 @@ impl<'a, 'd> BodyWriter<'a, 'd> {
             let node = self.document.lines[self.lines.order[position]];
             node.only_attributes(&["width", "gap"], "line")?;
             node.only_children(&["style"], "line")?;
-            if node.attribute("gap").is_some_and(|gap| gap != "false") {
-                bail!("a <line> with a gap has no writer");
-            }
+            let gap = parse_bool(node.attribute("gap").unwrap_or("false"), "line gap")?;
             let width = parse_usize(node.attribute("width").unwrap_or("0"), "line width")?;
             let style = node
                 .child("style")
@@ -2584,13 +3075,19 @@ impl<'a, 'd> BodyWriter<'a, 'd> {
                     match style.text.as_str() {
                         "None" => 0,
                         "Solid" => 1,
+                        "Dashed" => 2,
                         "Dotted" => 3,
+                        "DashDotted" => 4,
                         other => bail!("drawing line style {other} has no stored code"),
                     },
                 ),
                 other => bail!("a line style of type {other:?} has no writer"),
             };
-            record.push_str(&format!(",1,{{4,0,{{0}},{code},{width},0,{kind},0}},0"));
+            if gap && kind != CELL_LINE_KIND {
+                bail!("only a spreadsheet cell line has a measured gap");
+            }
+            let gap = u8::from(gap);
+            record.push_str(&format!(",1,{{4,0,{{0}},{code},{width},0,{kind},{gap}}},0"));
         }
         record.push('}');
         let mut out = Out::default();
@@ -2667,6 +3164,19 @@ impl<'a, 'd> BodyWriter<'a, 'd> {
             "InputFieldCalculator" => return Ok("{-6}".to_string()),
             "Information" => return Ok("{0,4b54770b-d069-4c0e-9b17-5cc2a01134d9}".to_string()),
             "SaveFile" => return Ok("{0,818ab7d0-4654-4542-bd5e-fd9d1352b5a1}".to_string()),
+            "AppearanceCheckIcon" => {
+                // .2490 and .1343 both use this system UUID in the MXL
+                // picture record. Only this measured alias is added here.
+                // The shared XML prefix cannot identify a same-named common
+                // picture, so do not guess precedence for a collision.
+                if let Some(source) = self.source
+                    && source.common_picture_descriptor_exists(name)?
+                {
+                    bail!("ambiguous MXL picture ref {reference}: same-named CommonPicture");
+                }
+                let uuid = crate::metadata_model::standard_pictures::APPEARANCE_CHECK_ICON_UUID;
+                return Ok(format!("{{0,{uuid}}}"));
+            }
             _ => {}
         }
         let source = self
@@ -2900,6 +3410,14 @@ fn base64_payload(text: &str) -> String {
 }
 
 fn typed_value(node: &Node) -> Result<String> {
+    typed_value_at_depth(node, 0)
+}
+
+fn typed_value_at_depth(node: &Node, depth: usize) -> Result<String> {
+    if depth >= MAX_TYPED_MXL_VALUE_DEPTH {
+        bail!("an MXL typed value nests more than {MAX_TYPED_MXL_VALUE_DEPTH} levels");
+    }
+    let nested_depth = depth + 1;
     if node.is_nil() {
         if !node.children.is_empty() || !node.text.is_empty() {
             bail!("a nil value carries content");
@@ -2952,7 +3470,7 @@ fn typed_value(node: &Node) -> Result<String> {
                 record.push_str(&format!(
                     ",{{{{\"S\",{}}},{}}}",
                     quote(name),
-                    typed_value(value)?
+                    typed_value_at_depth(value, nested_depth)?
                 ));
             }
             record.push_str("}}");
@@ -2965,13 +3483,95 @@ fn typed_value(node: &Node) -> Result<String> {
                     bail!("an Array value carries <{}>", value.name);
                 }
                 record.push(',');
-                record.push_str(&typed_value(value)?);
+                record.push_str(&typed_value_at_depth(value, nested_depth)?);
             }
             record.push_str("}}");
             Ok(record)
         }
+        "v8:Map" => {
+            node.only_attributes(&["type"], "MXL Map")?;
+            let mut record = format!("{{{}", node.children.len());
+            // Native .2490/.1343 store Map pair order reversed from XML.
+            // Independent two/three-pair controls retain input XML order, even
+            // when the same keys are permuted, and reverse it in the CF tuple.
+            for pair in node.children.iter().rev() {
+                let [key, value] = pair.children.as_slice() else {
+                    bail!("an MXL Map pair must have exactly a Key and Value");
+                };
+                if pair.name != "pair" || key.name != "Key" || value.name != "Value" {
+                    bail!("an MXL Map carries something other than a Key/Value pair");
+                }
+                pair.only_attributes(&[], "MXL Map pair")?;
+                key.only_attributes(&["type", "nil"], "MXL Map Key")?;
+                value.only_attributes(&["type", "nil"], "MXL Map Value")?;
+                let key = typed_value_at_depth(key, nested_depth)?;
+                let value = typed_value_at_depth(value, nested_depth)?;
+                record.push_str(&format!(",{{{key},{value}}}"));
+            }
+            record.push('}');
+            Ok(format!("{{\"#\",{MXL_MAP_VALUE_TYPE},{record}}}"))
+        }
+        "v8:ValueListType" => write_moxel_value_list(node, nested_depth),
         other => bail!("a value of type {other} has no writer"),
     }
+}
+
+fn write_moxel_value_list(node: &Node, nested_depth: usize) -> Result<String> {
+    node.only_attributes(&["type"], "MXL ValueList")?;
+    let [value_type, last_id, items @ ..] = node.children.as_slice() else {
+        bail!("an MXL ValueList must carry valueType and lastId");
+    };
+    if value_type.name != "valueType"
+        || !value_type.children.is_empty()
+        || !value_type.text.is_empty()
+        || last_id.name != "lastId"
+        || last_id.xsi_type() != Some("xs:decimal")
+    {
+        bail!("an MXL ValueList has an unmeasured type restriction or lastId");
+    }
+    value_type.only_attributes(&[], "MXL ValueList valueType")?;
+    last_id.only_attributes(&["type"], "MXL ValueList lastId")?;
+    if !last_id.children.is_empty() {
+        bail!("an MXL ValueList lastId is not plain decimal content");
+    }
+    let last_id = last_id.text.trim().parse::<i64>()?;
+    let mut list = format!("{{{}", items.len());
+    for item in items {
+        if item.name != "item" {
+            bail!("an MXL ValueList has a non-item member");
+        }
+        item.only_attributes(&[], "MXL ValueList item")?;
+        let (value, presentation, id) = match item.children.as_slice() {
+            [value, presentation, id] if presentation.name == "presentation" => {
+                presentation.only_attributes(&[], "MXL ValueList presentation")?;
+                if !presentation.children.is_empty() {
+                    bail!("a ValueList item presentation is not plain text");
+                }
+                (value, presentation.text.as_str(), id)
+            }
+            [value, id] => (value, "", id),
+            _ => bail!("an MXL ValueList item has unmeasured members"),
+        };
+        if value.name != "value" || id.name != "id" || id.xsi_type() != Some("xs:decimal") {
+            bail!("an MXL ValueList item lacks a typed value or decimal id");
+        }
+        id.only_attributes(&["type"], "MXL ValueList id")?;
+        value.only_attributes(&["type", "nil"], "MXL ValueList value")?;
+        if !id.children.is_empty() {
+            bail!("an MXL ValueList id is not plain decimal content");
+        }
+        let id = id.text.trim().parse::<i64>()?;
+        let value = typed_value_at_depth(value, nested_depth)?;
+        let item = format!(
+            "{{{},0,{value},{EMPTY_VALUE_LIST_ITEM_PICTURE},{id},0,\"\"}}",
+            quote(presentation)
+        );
+        list.push_str(&format!(",{{{MXL_VALUE_LIST_ITEM_TYPE},{item}}}"));
+    }
+    list.push('}');
+    Ok(format!(
+        "{{\"#\",{MXL_VALUE_LIST_TYPE},{{6,{MXL_VALUE_LIST_ITEM_TYPE},0,0,{list},{{\"Pattern\"}},0,{last_id}}}}}"
+    ))
 }
 
 fn number(value: &str, what: &str) -> Result<String> {
@@ -3095,6 +3695,7 @@ fn web_color_code(name: &str) -> Option<u32> {
         "LightSkyBlue" => 75,
         "LightSlateGray" => 77,
         "LightYellow" => 79,
+        "LimeGreen" => 81, // Native УАТ repair-shop planning template.
         "Maroon" => 84,
         "MediumBlue" => 86,
         "MediumGray" => 87,
@@ -3107,6 +3708,7 @@ fn web_color_code(name: &str) -> Option<u32> {
         "RosyBrown" => 120,
         "RoyalBlue" => 121,
         "SaddleBrown" => 122,
+        "SandyBrown" => 124, // Native БИТ.Строительство template palette, colour space 2.
         "Silver" => 128,
         "SkyBlue" => 129,
         "SlateBlue" => 130,
@@ -3118,6 +3720,7 @@ fn web_color_code(name: &str) -> Option<u32> {
         "White" => 143,
         "WhiteSmoke" => 144,
         "Yellow" => 145,
+        "YellowGreen" => 146,
         _ => return None,
     })
 }
@@ -3147,6 +3750,37 @@ mod tests {
                 .join(name),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn moxel_picture_reference_keeps_system_and_common_rows_distinct() {
+        let xml = patch_fixture("spreadsheet.xml");
+        let bytes = xml.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&xml);
+        let root = parse_dom(bytes).unwrap();
+        let doc = Document::collect(&root, std::str::from_utf8(bytes).unwrap(), true).unwrap();
+
+        let root = std::env::temp_dir().join(format!("ibcmd-mxl-refs-{}", uuid::Uuid::new_v4()));
+        let pics = root.join("CommonPictures");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&pics).unwrap();
+        let standard = pics.join("AppearanceCheckIcon.xml");
+        let ordinary = pics.join("UnambiguousPicture.xml");
+        let plain = r#"<MetaDataObject><CommonPicture uuid="fba4d196-f561-4c8a-8b55-f1b01723c64e">
+            <Properties><Name>UnambiguousPicture</Name></Properties></CommonPicture></MetaDataObject>"#;
+        std::fs::write(&ordinary, plain).unwrap();
+        let source = MetadataSourceContext::new(root.clone());
+        let writer = BodyWriter::new(&doc, Some(&source));
+        let system = writer.picture_reference("v8ui:AppearanceCheckIcon");
+        let common = writer.picture_reference("v8ui:UnambiguousPicture");
+        std::fs::write(&standard, plain).unwrap();
+        let collision = writer.picture_reference("v8ui:AppearanceCheckIcon");
+        std::fs::remove_file(standard).unwrap();
+        std::fs::remove_file(ordinary).unwrap();
+        std::fs::remove_dir(pics).unwrap();
+        std::fs::remove_dir(root).unwrap();
+        assert_eq!(system.unwrap(), "{0,85998f14-805b-4e2b-ba19-9d79b0464042}");
+        assert_eq!(common.unwrap(), "{0,fba4d196-f561-4c8a-8b55-f1b01723c64e}");
+        assert!(collision.unwrap_err().to_string().contains("ambiguous MXL picture ref"));
     }
 
     #[test]
@@ -3491,5 +4125,84 @@ mod tests {
         let exported = read_back(&body);
         assert!(exported.contains("<backColor>style:ReportHeaderBackColor</backColor>"));
         assert!(exported.contains("<backColor>#F4ECC5</backColor>"));
+    }
+
+    #[test]
+    fn base_sheet_merge_roundtrips_and_validates_strict_trailer() {
+        let xml = concat!(
+            "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n",
+            "<document xmlns=\"http://v8.1c.ru/8.2/data/spreadsheet\" ",
+            "xmlns:style=\"http://v8.1c.ru/8.1/data/ui/style\" ",
+            "xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" ",
+            "xmlns:v8ui=\"http://v8.1c.ru/8.1/data/ui\" ",
+            "xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" ",
+            "xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">\r\n",
+            "\t<columns><size>1</size></columns>\r\n",
+            "\t<rowsItem><index>0</index><row><c><c><f>1</f></c></c></row></rowsItem>\r\n",
+            "\t<defaultFormatIndex>1</defaultFormatIndex>\r\n",
+            "\t<height>1</height>\r\n",
+            "\t<vgRows>1</vgRows>\r\n",
+            "\t<format><width>72</width></format>\r\n",
+            "\t<baseSheet>\r\n",
+            "\t\t<columns><size>1</size></columns>\r\n",
+            "\t\t<rowsItem><index>0</index><row><c><c><f>1</f></c></c></row></rowsItem>\r\n",
+            "\t\t<defaultFormatIndex>1</defaultFormatIndex>\r\n",
+            "\t\t<height>1</height>\r\n",
+            "\t\t<vgRows>1</vgRows>\r\n",
+            "\t\t<format><width>80</width></format>\r\n",
+            "\t</baseSheet>\r\n",
+            "\t<extensionMethod>Merge</extensionMethod>\r\n",
+            "</document>"
+        );
+        let body = write_native_moxel_body(xml.as_bytes(), None).unwrap();
+        let compact = body.replace("\r\n", "");
+        assert!(compact.contains(",0,1,{8,1,12,"), "{compact}");
+        assert!(compact.ends_with(",1,0,0,0}"), "{compact}");
+        let packed = crate::module_blob::pack_moxel_spreadsheet_blob_from_xml(xml.as_bytes()).unwrap();
+        assert!(crate::compiler::bodies::mxl::decode_strict(&packed.blob).is_ok());
+        let exported = read_back(&body);
+        assert!(exported.contains("\t<baseSheet>\r\n"), "{exported}");
+        assert!(exported.contains("\t</baseSheet>\r\n\t<extensionMethod>Merge</extensionMethod>\r\n</document>"), "{exported}");
+
+        // Unpaired <baseSheet> without <extensionMethod> must fail closed.
+        let unpaired = xml.replace("\t<extensionMethod>Merge</extensionMethod>\r\n", "");
+        assert!(write_native_moxel_body(unpaired.as_bytes(), None).is_err());
+
+        // Unknown extensionMethod must fail closed.
+        let bad_method = xml.replace(">Merge<", ">Replace<");
+        assert!(write_native_moxel_body(bad_method.as_bytes(), None).is_err());
+    }
+
+    #[test]
+    fn embedded_spreadsheet_single_ru_header_row_writes_ru_language_and_rejects_mismatch() -> Result<()> {
+        let xml = concat!(
+            "<Settings xsi:type=\"mxl:SpreadsheetDocument\">",
+            "<mxl:languageSettings><mxl:currentLanguage>ru</mxl:currentLanguage>",
+            "<mxl:defaultLanguage>ru</mxl:defaultLanguage>",
+            "<mxl:languageInfo><mxl:id>ru</mxl:id><mxl:code>Русский</mxl:code><mxl:description>Русский</mxl:description></mxl:languageInfo>",
+            "</mxl:languageSettings>",
+            "<mxl:columns><mxl:size>2</mxl:size>",
+            "<mxl:columnsItem><mxl:index>0</mxl:index><mxl:column><mxl:formatIndex>1</mxl:formatIndex></mxl:column></mxl:columnsItem>",
+            "<mxl:columnsItem><mxl:index>1</mxl:index><mxl:column><mxl:formatIndex>2</mxl:formatIndex></mxl:column></mxl:columnsItem>",
+            "</mxl:columns>",
+            "<mxl:rowsItem><mxl:index>0</mxl:index><mxl:row>",
+            "<mxl:c><mxl:c><mxl:f>0</mxl:f><mxl:tl><v8:item><v8:lang>ru</v8:lang><v8:content>Код</v8:content></v8:item></mxl:tl></mxl:c></mxl:c>",
+            "<mxl:c><mxl:c><mxl:f>0</mxl:f><mxl:tl><v8:item><v8:lang>ru</v8:lang><v8:content>Количество</v8:content></v8:item></mxl:tl></mxl:c></mxl:c>",
+            "</mxl:row></mxl:rowsItem>",
+            "<mxl:defaultFormatIndex>3</mxl:defaultFormatIndex><mxl:height>1</mxl:height><mxl:vgRows>1</mxl:vgRows>",
+            "<mxl:format><mxl:width>192</mxl:width></mxl:format>",
+            "<mxl:format><mxl:width>113</mxl:width></mxl:format>",
+            "<mxl:format><mxl:width>72</mxl:width></mxl:format>",
+            "</Settings>"
+        );
+        let serialized = write_embedded_moxel_one_row(xml, false)?.unwrap();
+        assert!(serialized.contains(r##"{"ru","ru",1,1,"ru","Русский","Русский",1}"##), "{serialized}");
+        assert!(serialized.contains("{128,72}"), "{serialized}");
+        assert!(serialized.contains("Код"), "{serialized}");
+
+        // Wrong default width (not 72) must return None rather than guessing.
+        let bad_default = xml.replace("<mxl:width>72</mxl:width>", "<mxl:width>80</mxl:width>");
+        assert!(write_embedded_moxel_one_row(&bad_default, false)?.is_none());
+        Ok(())
     }
 }

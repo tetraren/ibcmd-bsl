@@ -7,7 +7,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     error::Error,
     fmt,
-    io::{self, Read, Seek, SeekFrom},
+    io::{self, Read, Seek, SeekFrom, Write},
 };
 
 use ibcmd_core::limits::{ResourceLimitError, ResourceLimits};
@@ -132,6 +132,59 @@ impl<R: Read + Seek> StreamingReader<R> {
                 read_chain_payload(&mut self.source, chain, self.limits.max_encoded_bytes())
             })
             .transpose()
+    }
+
+    /// Copies the declared payload to a sink in bounded chunks without
+    /// allocating a contiguous payload or cloning the extent index.
+    /// Returns None for absent data and Some(0) for present, empty data.
+    pub fn copy_entry_data<W: Write>(
+        &mut self,
+        index: usize,
+        target: &mut W,
+    ) -> Result<Option<u64>, ReaderError> {
+        let entry = self
+            .index
+            .entries
+            .get(index)
+            .ok_or(ReaderError::EntryIndexOutOfRange {
+                index,
+                count: self.index.entries.len(),
+            })?;
+        let Some(chain) = &entry.data else {
+            return Ok(None);
+        };
+        let maximum = self.limits.max_encoded_bytes();
+        if chain.data_size > maximum {
+            return Err(ResourceLimitError::EncodedBytesExceeded {
+                maximum,
+                actual: chain.data_size,
+            }
+            .into());
+        }
+
+        let mut buffer = [0_u8; 8192];
+        for page in &chain.pages {
+            let mut copied = 0_u64;
+            while copied < page.data_length {
+                let chunk = (page.data_length - copied).min(buffer.len() as u64) as usize;
+                let position = page.payload_offset.checked_add(copied).ok_or(
+                    ReaderError::RangeOverflow {
+                        address: page.payload_offset,
+                        length: copied,
+                    },
+                )?;
+                read_exact_at(&mut self.source, position, &mut buffer[..chunk])?;
+                target
+                    .write_all(&buffer[..chunk])
+                    .map_err(|error| ReaderError::Io {
+                        operation: "write indexed payload",
+                        position,
+                        kind: error.kind(),
+                    })?;
+                copied += chunk as u64;
+            }
+        }
+        Ok(Some(chain.data_size))
     }
 
     pub fn read_named_data(&mut self, name: &str) -> Result<Option<Vec<u8>>, ReaderError> {

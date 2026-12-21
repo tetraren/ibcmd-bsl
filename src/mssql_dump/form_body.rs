@@ -449,6 +449,12 @@ fn extract_form_body_xml_from_body_detailed_single(
         std::iter::once(body.layout.as_str()).chain(body.trailing.iter().map(String::as_str)),
     );
     let started = Instant::now();
+    if let Some(item_id) = unsupported_period_field_item(&body.layout) {
+        return Some(DetailedFormBodyExtraction::Rejected {
+            diagnostics: Vec::new(),
+            error: FormSchemaWriteError::UnsupportedPeriodField { item_id },
+        });
+    }
     let numbered_layout = with_unidentified_form_items_numbered(&body.layout);
     let form_fields =
         split_1c_braced_fields(numbered_layout.as_deref().unwrap_or(&body.layout), 0)?;
@@ -499,19 +505,41 @@ fn extract_form_body_xml_from_body_detailed_single(
         .iter()
         .find(|attribute| attribute.main_attribute && attribute.settings.is_some())
         .map(|attribute| attribute.id.clone());
+    let main_document_object_ref = attributes
+        .iter()
+        .find(|attribute| attribute.main_attribute)
+        .and_then(|attribute| {
+            attribute.value_types.iter().find_map(|vt| match vt {
+                ConstantValueType::Reference { reference } => reference
+                    .strip_prefix("cfg:")
+                    .unwrap_or(reference)
+                    .strip_prefix("DocumentObject.")
+                    .map(|name| format!("Document.{name}")),
+                _ => None,
+            })
+        });
     let window_opening_mode = properties.window_opening_mode;
+    let form_customizable = properties.customizable;
     properties.command_set_excluded_commands.retain(|command| {
         form_extension_owns_standard_command(command, &main_attribute_extension)
             && form_window_owns_standard_command(
                 command,
                 &main_attribute_extension,
                 window_opening_mode,
+                form_customizable,
             )
             && form_list_owner_declares_standard_command(
                 command,
                 main_list_table,
                 context.metadata_field_declarations,
             )
+            && !(matches!(*command, "Post" | "UndoPosting")
+                && main_document_object_ref.as_deref().is_some_and(|doc_ref| {
+                    context
+                        .metadata_field_declarations
+                        .and_then(|decl| decl.document_posting_allowed(doc_ref))
+                        == Some(false)
+                }))
             && form_list_without_main_table_declares_standard_command(command, main_list_settings)
     });
 
@@ -569,6 +597,13 @@ fn extract_form_body_xml_from_body_detailed_single(
     properties.use_for_folders_and_items = properties
         .use_for_folders_and_items
         .or_else(|| form_default_use_for_folders_and_items(&form_fields, &attributes));
+    finalize_adopted_root_50_properties(
+        &form_fields,
+        &attributes,
+        context.form_owner_reference,
+        adoption,
+        &mut properties,
+    );
     let child_item_indexes_cpu_ms = elapsed_ms(started);
 
     let started = Instant::now();
@@ -686,6 +721,8 @@ fn extract_form_body_xml_from_body_detailed_single(
         &attributes,
         context.metadata_field_declarations,
     );
+    child_item_indexes.owner_scoped_bindings.catalog_column_parent_types =
+        form_catalog_column_parent_types(&attributes, context.metadata_field_declarations);
     apply_form_attribute_save_field_bindings(
         &mut attributes,
         &attribute_save_field_bindings,
@@ -702,12 +739,30 @@ fn extract_form_body_xml_from_body_detailed_single(
         &child_item_indexes,
         context.trace_sink,
     );
+    resolve_form_tooltip_associations(&mut child_items);
     // The root command set is the second reader of the very fact the table's
     // own set already reads: a dynamic list whose row set the form declares
-    // unchangeable has no commands that change it, so the platform names none
-    // of them -- at the root exactly as inside the table.
+    // unchangeable -- or that has no table displaying it when the form carries
+    // tables -- has no commands that change it, so the platform names none
+    // of them at the root either.
     if let Some(main_list_attribute_id) = main_list_attribute_id.as_deref()
-        && form_main_list_row_set_is_unchangeable(
+        && (form_main_list_row_set_is_unchangeable(
+            &child_items,
+            main_list_attribute_id,
+            &child_item_indexes.bound_attribute_id_by_table_id,
+        ) || (form_has_any_table(&child_items)
+            && !form_has_table_bound_to_attribute(
+                &child_items,
+                main_list_attribute_id,
+                &child_item_indexes.bound_attribute_id_by_table_id,
+            )))
+    {
+        properties
+            .command_set_excluded_commands
+            .retain(|command| !FORM_TABLE_ROW_SET_EXCLUDED_COMMANDS.contains(command));
+    }
+    if let Some(main_list_attribute_id) = main_list_attribute_id.as_deref()
+        && form_main_list_is_single_row_only(
             &child_items,
             main_list_attribute_id,
             &child_item_indexes.bound_attribute_id_by_table_id,
@@ -715,7 +770,7 @@ fn extract_form_body_xml_from_body_detailed_single(
     {
         properties
             .command_set_excluded_commands
-            .retain(|command| !FORM_TABLE_ROW_SET_EXCLUDED_COMMANDS.contains(command));
+            .retain(|command| *command != "ShowMultipleSelection");
     }
     // The table's own command set is the second reader of the other fact the
     // root set already reads: a list names a standard command only when the
@@ -772,14 +827,31 @@ fn extract_form_body_xml_from_body_detailed_single(
             &child_item_indexes.bound_attribute_id_by_table_id,
             &mut ownership,
         );
-        withhold_form_button_commands_the_table_lacks(&mut child_items, &ownership);
+        withhold_form_button_commands_the_table_lacks(
+            &mut child_items,
+            &ownership,
+            context.metadata_field_declarations,
+        );
         if let Some(command_bar) = auto_command_bar.as_mut() {
-            withhold_form_button_commands_the_table_lacks(&mut command_bar.child_items, &ownership);
+            withhold_form_button_commands_the_table_lacks(
+                &mut command_bar.child_items,
+                &ownership,
+                context.metadata_field_declarations,
+            );
         }
         let excluded = &properties.command_set_excluded_commands;
-        withhold_form_button_commands_the_form_excludes(&mut child_items, excluded);
+        let form_customizable = properties.customizable;
+        withhold_form_button_commands_the_form_excludes(
+            &mut child_items,
+            excluded,
+            form_customizable,
+        );
         if let Some(command_bar) = auto_command_bar.as_mut() {
-            withhold_form_button_commands_the_form_excludes(&mut command_bar.child_items, excluded);
+            withhold_form_button_commands_the_form_excludes(
+                &mut command_bar.child_items,
+                excluded,
+                form_customizable,
+            );
         }
     }
     if let Some(timings) = timings.as_deref_mut() {
@@ -1402,6 +1474,9 @@ pub(super) struct FormBodyEvent {
     /// `Override`), `None` where the writer spells no `callType`
     /// (`form_extension::FormAdoption::mark`).
     pub(super) call_type: Option<&'static str>,
+    /// Local interceptor call type decoded directly from this event's own
+    /// stored block, applied only when the form is adopted.
+    pub(super) local_call_type: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -1463,6 +1538,21 @@ pub(super) struct FormAttributeMetadataOwner {
     /// reaches one of their tables can name a column by its declared id
     /// instead of falling back to the item's own name.
     additional_columns: Vec<FormAttributeAdditionalColumns>,
+}
+
+#[cfg(test)]
+impl FormAttributeMetadataOwner {
+    pub(super) fn for_single_type_test(name: &str, type_ref: &str) -> Self {
+        Self {
+            name: name.to_string(),
+            type_references: vec![type_ref.to_string()],
+            exact_single_type_reference: Some(type_ref.to_string()),
+            has_dynamic_list_settings: false,
+            main_table: None,
+            manual_query: false,
+            additional_columns: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -1535,6 +1625,9 @@ pub(super) struct FormDynamicListSettings {
     pub(super) dynamic_data_read_explicit: bool,
     pub(super) query_text: Option<String>,
     pub(super) main_table: Option<String>,
+    /// Native XML spelling for an unresolved typed category-1 table. It must
+    /// not be passed to named metadata lookup or default-field logic.
+    pub(super) opaque_main_table_xml: Option<String>,
     pub(super) explicit_fields: Vec<FormDynamicListField>,
     pub(super) fields: Vec<FormDynamicListField>,
     pub(super) server_state_xml: Option<String>,
@@ -1555,6 +1648,9 @@ pub(super) struct FormDynamicListSettings {
     /// The `KeyFields` value list, in storage order.
     pub(super) key_fields: Vec<String>,
     pub(super) list_settings: FormListSettings,
+    /// Unmapped SELECT projection columns inferred strictly for button
+    /// `{2,{table,item-uuid},{id}}` fallback; never serialized as `<Field>`.
+    pub(super) inferred_projection_columns: BTreeMap<String, String>,
 }
 
 /// Physical classification of a raw Form DynamicList `ServerState`
@@ -1731,6 +1827,9 @@ pub(super) struct FormCommand {
     /// The call type of the handler on an adopted form, `None` where the
     /// writer spells no `callType` (`form_extension::FormAdoption::mark`).
     pub(super) call_type: Option<&'static str>,
+    /// Stored command-action interceptor code (`0=Before`, `1=After`,
+    /// `2=Override`), applied only when the form is adopted.
+    pub(super) raw_call_type_code: Option<u8>,
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -1909,6 +2008,8 @@ pub(super) struct FormChildItem {
     pub(super) table_choice_mode: Option<bool>,
     pub(super) table_multiple_choice: Option<bool>,
     pub(super) table_selection_mode: Option<&'static str>,
+    /// DCS exposes a separate Choose command without ordinary ChoiceMode.
+    pub(super) table_dcs_choose_excluded: bool,
     pub(super) table_header: Option<bool>,
     pub(super) table_footer: Option<bool>,
     pub(super) table_horizontal_scroll_bar: Option<FormTableHorizontalScrollBar>,
@@ -1965,6 +2066,7 @@ pub(super) struct FormChildItem {
     pub(super) warning_on_edit_representation: Option<FormWarningOnEditRepresentation>,
     pub(super) warning_on_edit: Vec<(String, String)>,
     pub(super) edit_mode: Option<&'static str>,
+    pub(super) keep_when_main_server_unavailable: bool,
     pub(super) fixing_in_table: Option<FormFixingInTable>,
     pub(super) horizontal_align: Option<FormChildItemAlignment>,
     pub(super) vertical_align: Option<FormFieldVerticalAlign>,
@@ -1986,7 +2088,7 @@ pub(super) struct FormChildItem {
     pub(super) title_back_color: Option<String>,
     pub(super) hidden_state_title_back_color: Option<String>,
     pub(super) border_color: Option<String>,
-    pub(super) button_parameter: Option<String>,
+    pub(super) button_parameter: Option<FormButtonParameter>,
     pub(super) button_check: Option<bool>,
     pub(super) control_border: Option<FormControlBorder>,
     pub(super) title_text_color: Option<String>,
@@ -2067,6 +2169,8 @@ pub(super) struct FormChildItem {
     pub(super) table_footer_height: Option<String>,
     pub(super) table_output: Option<&'static str>,
     pub(super) document_field_output: Option<&'static str>,
+    pub(super) column_group_header_data_path: Option<String>,
+    pub(super) column_group_header_format: Vec<(String, String)>,
     /// A graphical scheme field's own `<Edit>` flag, read off its option
     /// tuple rather than derived from `<ReadOnly>`.
     pub(super) graphical_scheme_edit: Option<bool>,
@@ -2079,6 +2183,7 @@ pub(super) struct FormChildItem {
     pub(super) incomplete_choice_mode: Option<&'static str>,
     pub(super) choice_button_representation: Option<&'static str>,
     pub(super) choice_button_picture_ref: Option<String>,
+    pub(super) choice_button_picture_file_name: Option<String>,
     pub(super) choice_button_picture_load_transparent: bool,
     pub(super) choice_button_picture_transparent_pixel: Option<(i64, i64)>,
     pub(super) drop_list_width: Option<String>,
@@ -2255,6 +2360,9 @@ pub(super) enum FormSchemaWriteError {
         rule_id: String,
         expected: &'static str,
     },
+    UnsupportedPeriodField {
+        item_id: String,
+    },
     OpaqueChoiceList {
         layout: FormChoiceListRawLayout,
         slot: usize,
@@ -2298,6 +2406,7 @@ impl FormSchemaWriteError {
             Self::CanonicalDcs(_) => "source.form.rejected.canonical-dcs",
             Self::DcsSettingsChildren(_) => "source.form.rejected.dcs-settings-children",
             Self::UnexpectedPolicy { .. } => "source.form.rejected.unexpected-policy",
+            Self::UnsupportedPeriodField { .. } => "source.form.rejected.period-field-layout",
             Self::OpaqueChoiceList { .. } => "source.form.rejected.opaque-choice-list",
             Self::OpaqueChoiceParameters { .. } => "source.form.rejected.opaque-choice-parameters",
             Self::OpaqueChoiceParameterLinks { .. } => {
@@ -2328,6 +2437,7 @@ impl FormSchemaWriteError {
             | Self::OpaqueDcsFilter { reason }
             | Self::OpaqueDcsConditionalAppearance { reason }
             | Self::OpaqueDcsFormAttributesConditionalAppearance { reason } => reason,
+            Self::UnsupportedPeriodField { .. } => "unsupported PeriodField layout",
             _ => "rejected",
         }
     }
@@ -2950,6 +3060,88 @@ pub(super) fn extract_form_root_group(fields: &[&str]) -> Option<&'static str> {
             FormRootGroupSchema::from_legacy_raw_layout(root_discriminator, fields)?.group()
         }
         _ => None,
+    }
+}
+
+fn form_root_raw_excluded_command_uuids<'a>(fields: &[&'a str]) -> Option<Vec<&'a str>> {
+    let property_count = fields.get(18)?.trim().parse::<usize>().ok()?;
+    let command_slot = property_count.checked_mul(2)?.checked_add(20)?;
+    parse_form_table_counted_uuid_list(fields.get(command_slot)?)
+}
+
+/// Finalizes adopted root-50 properties in an extension when the adopted form
+/// (own or `<BaseForm>`) has no `MainAttribute` on its own body.
+///
+/// Scoped strictly to active CFE exports, adopted forms (`adoption.is_some()`),
+/// and original `root 50` bodies (never 8.5.1 down-converted `root 59`).
+fn finalize_adopted_root_50_properties(
+    form_fields: &[&str],
+    attributes: &[FormAttribute],
+    form_owner_reference: Option<&str>,
+    adoption: Option<&super::form_extension::FormAdoption>,
+    properties: &mut FormBodyProperties,
+) {
+    if crate::mssql_dump::extension::active().is_none() {
+        return;
+    }
+    let Some(adoption) = adoption else {
+        return;
+    };
+    if adoption.raw_root_revision != Some(50)
+        || form_fields.first().map(|field| field.trim()) != Some("50")
+    {
+        return;
+    }
+
+    let has_main_attribute = attributes.iter().any(|attribute| attribute.main_attribute);
+    if !has_main_attribute || properties.report_form_type == Some("Settings") {
+        if form_root_property_bag_entry(form_fields, "27") == Some(None) {
+            properties.report_result_view_mode = None;
+        }
+        if form_root_property_bag_entry(form_fields, "29") == Some(None) {
+            properties.view_mode_application_on_set_report_result = None;
+        }
+    }
+
+    if has_main_attribute {
+        return;
+    }
+
+    const WRITE_AND_CLOSE_UUID: &str = "32df4349-2607-4c2b-a4b9-bca4a1a28bd7";
+    const REPORT_SETTINGS_UUID: &str = "0fb774df-ec1c-4e23-9ed1-e089974f74bf";
+
+    let raw_exclusions = form_root_raw_excluded_command_uuids(form_fields);
+    if properties.use_for_folders_and_items == Some("Items")
+        && raw_exclusions
+            .as_deref()
+            .is_some_and(|uuids| uuids.iter().any(|uuid| *uuid == WRITE_AND_CLOSE_UUID))
+    {
+        properties.use_for_folders_and_items = None;
+    }
+
+    if raw_exclusions
+        .as_deref()
+        .is_some_and(|uuids| uuids.iter().any(|uuid| *uuid == REPORT_SETTINGS_UUID))
+    {
+        properties.report_form_type = None;
+        properties.auto_show_state = None;
+        properties.report_result_view_mode = None;
+        properties.view_mode_application_on_set_report_result = None;
+        properties.report_result = None;
+        properties.details_data = None;
+        properties.variant_appearance = None;
+        properties
+            .command_set_excluded_commands
+            .retain(|command| *command != "ChangeSettingsStructure");
+    }
+
+    if form_owner_reference
+        .is_some_and(|owner| owner.split_once('.').map(|(kind, _)| kind) == Some("Task"))
+        && attributes.is_empty()
+    {
+        properties
+            .command_set_excluded_commands
+            .retain(|command| !matches!(*command, "Activate" | "Execute" | "ExecuteAndClose"));
     }
 }
 
@@ -3705,6 +3897,65 @@ pub(super) fn form_standard_excluded_command_name(
     form_standard_command_suffix(uuid)
 }
 
+/// A root with an absent command-bar slot still has an empty, unnamed
+/// AutoCommandBar in native XML. Check the counted root bag and the following
+/// child list first: a table's nested bar is not a substitute for this slot.
+fn absent_root_command_bar(fields: &[&str]) -> Option<FormAutoCommandBar> {
+    if !matches!(fields.first()?.trim(), "50" | "59") {
+        return None;
+    }
+    let schema = FormRootPropertyBagSchema::from_raw_layout(
+        fields.get(FormRootPropertyBagSchema::COUNT_SLOT).copied(),
+        fields.len(),
+    )?;
+    for index in 0..schema.entry_count() {
+        fields.get(schema.key_slot(index))?.trim().parse::<usize>().ok()?;
+    }
+    let tail = fields.get(schema.key_slot(schema.entry_count())..)?;
+    let [events, options, present, count, children @ ..] = tail else {
+        return None;
+    };
+    if events.trim() != "{0,1,0}" || options.trim() != "{0}" || present.trim() != "0" {
+        return None;
+    }
+    let end = count.trim().parse::<usize>().ok()?.checked_mul(2)?;
+    for item in children.get(..end)?.chunks_exact(2) {
+        uuid::Uuid::parse_str(item[0].trim()).ok()?;
+        let body = item[1].trim();
+        if !body.starts_with('{') || !body.ends_with('}') {
+            return None;
+        }
+    }
+    Some(FormAutoCommandBar {
+        id: "-1".to_string(),
+        name: String::new(),
+        display_importance: None,
+        horizontal_align: None,
+        autofill: None,
+        child_items: Vec::new(),
+    })
+}
+
+#[test]
+fn absent_root_bar_is_a_counted_slot_not_a_recursive_fallback() {
+    for version in ["50", "59"] {
+        let mut fields = vec!["0"; 19];
+        fields[0] = version;
+        fields[18] = "1";
+        fields.extend(["7", "{2}", "{0,1,0}", "{0}", "0", "1",
+            "77ffcc0c-13e1-4f37-80ef-4efb4177185d", "{37,{0}}"]);
+        let bar = absent_root_command_bar(&fields).unwrap();
+        assert_eq!(bar.id, "-1");
+        assert!(bar.name.is_empty() && bar.child_items.is_empty() && bar.autofill.is_none());
+        for (index, bad) in [(0, "48"), (18, "0"), (19, "?"), (23, "1"),
+                             (24, "2"), (25, "invalid"), (26, "1")] {
+            let mut broken = fields.clone();
+            broken[index] = bad;
+            assert!(absent_root_command_bar(&broken).is_none());
+        }
+    }
+}
+
 pub(super) fn extract_form_auto_command_bar(
     fields: &[&str],
     commands: &[FormCommand],
@@ -3718,6 +3969,9 @@ pub(super) fn extract_form_auto_command_bar(
     type_link_data_path_by_table_column: &BTreeMap<(String, String), String>,
     metadata_command_facts: &FormOwnerScopedBindingIndexes,
 ) -> Option<FormAutoCommandBar> {
+    if let Some(empty) = absent_root_command_bar(fields) {
+        return Some(empty);
+    }
     find_form_auto_command_bar(
         fields,
         commands,
@@ -3943,6 +4197,7 @@ pub(super) enum FormMainAttributeExtension {
     Declared {
         family: Option<String>,
         main_list_table_family: Option<String>,
+        manual_list_without_main_table: bool,
     },
 }
 
@@ -3960,6 +4215,10 @@ pub(super) fn form_main_attribute_extension(
         .expect("the main attribute was checked above");
     FormMainAttributeExtension::Declared {
         family: form_root_write_extension(attributes),
+        manual_list_without_main_table: main
+            .settings
+            .as_ref()
+            .is_some_and(|settings| settings.manual_query && settings.main_table.is_none()),
         main_list_table_family: main
             .settings
             .as_ref()
@@ -4007,6 +4266,16 @@ fn form_root_event_extension_owns(identifier: &str, write_extension: Option<&str
     let Some(name) = form_event_name_from_identifier(identifier) else {
         return true;
     };
+    // The physical UUIDs for report settings/variant events are only owned by
+    // forms whose main attribute is a ReportObject; non-report forms retain the
+    // raw UUID literal.
+    if matches!(
+        name,
+        "OnLoadVariantAtServer" | "OnLoadUserSettingsAtServer" | "OnSaveUserSettingsAtServer"
+    ) && write_extension != Some("ReportObject")
+    {
+        return false;
+    }
     if !matches!(
         name,
         "AfterWrite"
@@ -4080,6 +4349,7 @@ pub(super) fn collect_form_body_events(
                         name,
                         handler: binding.handler,
                         call_type: None,
+                        local_call_type: super::form_extension::call_type_name(binding.code),
                     });
                 }
             }
@@ -4145,6 +4415,7 @@ pub(super) fn parse_form_body_event_pair(
         name: event,
         handler: handler.to_string(),
         call_type: None,
+        local_call_type: None,
     })
 }
 
@@ -4170,6 +4441,17 @@ pub(super) fn parse_form_root_event_identifier(
         .map(|(value, _)| value)
         .unwrap_or_else(|| field.to_string());
     let identifier = identifier.trim();
+    if let Some((name, _, classes)) = crate::form_schema::FORM_SCOPED_ROOT_EVENTS
+        .iter()
+        .find(|(_, uuid, _)| *uuid == identifier)
+    {
+        let class_owns_event = write_extension.is_some_and(|class| classes.contains(&class));
+        return Some(if class_owns_event {
+            (*name).to_owned()
+        } else {
+            identifier.to_owned()
+        });
+    }
     // The gate decides whether the *name* may be spelled, and the platform's
     // other spelling is the identifier itself. An identifier that is not a
     // uuid has no other spelling and no observation of the platform dropping
@@ -4180,6 +4462,31 @@ pub(super) fn parse_form_root_event_identifier(
         }
     }
     is_uuid_text(identifier).then(|| identifier.to_string())
+}
+
+#[cfg(test)]
+#[test]
+fn measured_event_identity_does_not_name_a_foreign_root_event() {
+    let bp = "36205ca4-af87-4708-b594-00ffb647b887";
+    let choice = "0bf5cb1e-85d7-4344-8e8e-e8e131006339";
+    for class in ["DocumentObject", "CatalogObject", "BusinessProcessObject", "TaskObject"] {
+        assert_eq!(
+            parse_form_root_event_identifier(choice, Some(class)).as_deref(),
+            Some("ValueChoice")
+        );
+    }
+    assert_eq!(
+        parse_form_root_event_identifier(choice, None).as_deref(),
+        Some(choice)
+    );
+    assert_eq!(
+        parse_form_root_event_identifier(bp, Some("BusinessProcessObject")).as_deref(),
+        Some("BeforeStart")
+    );
+    assert_eq!(
+        parse_form_root_event_identifier(bp, Some("DocumentObject")).as_deref(),
+        Some(bp)
+    );
 }
 
 pub(super) fn form_event_name_from_identifier(identifier: &str) -> Option<&'static str> {
@@ -4228,6 +4535,7 @@ pub(super) fn form_event_name_from_identifier(identifier: &str) -> Option<&'stat
         "URLProcessing" => Some("URLProcessing"),
         "Opening" => Some("Opening"),
         "OnReopen" => Some("OnReopen"),
+        "OnClientApplicationResume" => Some("OnClientApplicationResume"),
         "OnActivate" => Some("OnActivate"),
         "OnMainServerAvailabilityChange" => Some("OnMainServerAvailabilityChange"),
         "047d4d09-961c-4bdc-8519-eef10674c35b" => Some("AfterWrite"),
@@ -4282,6 +4590,7 @@ pub(super) fn form_event_name_from_identifier(identifier: &str) -> Option<&'stat
         "1d632984-de3c-4b4b-ad9f-d69682a10182" => Some("ChoiceProcessing"),
         "3699f6a3-9a2a-4c82-a775-6ff4824a08ca" => Some("NotificationProcessing"),
         "9f2e5ddb-3492-4f5d-8f0d-416b8d1d5c5b" => Some("OnCreateAtServer"),
+        "8edde14c-57d9-480d-8119-8eb26ed7dde2" => Some("OnClientApplicationResume"),
         "79cea13e-f6fb-4483-905d-713326405771" => Some("OnLoadDataFromSettingsAtServer"),
         "e73d6384-49d2-4885-a752-a674d6ff7742" => Some("FillCheckProcessingAtServer"),
         "1952a54f-35ad-4928-902f-df212ab38ca3" => Some("OnSaveDataInSettingsAtServer"),
@@ -4349,12 +4658,16 @@ pub(super) fn extract_form_item_assets(bytes: &[u8]) -> Vec<FormItemAsset> {
         return Vec::new();
     };
     let text = text.trim_start_matches('\u{feff}');
-    if !split_1c_braced_fields(text, 0)
-        .and_then(|fields| fields.first().map(|value| value.trim() == "4"))
-        .unwrap_or(false)
+    let upgraded = match split_1c_braced_fields(text, 0)
+        .and_then(|fields| fields.first().map(|value| value.trim()))
     {
-        return Vec::new();
-    }
+        Some("4") => None,
+        Some("3") => crate::module_blob::form_revision_ladder::upgrade_historical_form_body(text)
+            .ok()
+            .flatten(),
+        _ => return Vec::new(),
+    };
+    let text = upgraded.as_deref().unwrap_or(text);
 
     extract_form_item_assets_from_text(text)
 }
@@ -4451,6 +4764,32 @@ pub(super) fn form_item_picture_owner_at(
     None
 }
 
+fn form_field_schema_options<'a>(
+    wrapper: &str,
+    tag: &str,
+    fields: &[&'a str],
+    input_field_top_level_offset: usize,
+    direct_discriminator: Option<&str>,
+) -> Option<(FormFieldSchema, Vec<&'a str>)> {
+    let options_text = fields
+        .get(FormFieldSchema::OPTIONS_BASE_SLOT + input_field_top_level_offset)?
+        .trim();
+    if scan_1c_braced_value(options_text, 0) != Some(options_text.len()) {
+        return None;
+    }
+    let options = split_1c_braced_fields(options_text, 0)?;
+    let options = normalize_form_property_bag_revision(&options).unwrap_or(options);
+    let schema = FormFieldSchema::from_raw_layout(
+        wrapper,
+        fields.len(),
+        tag,
+        input_field_top_level_offset,
+        direct_discriminator,
+        &options,
+    )?;
+    Some((schema, options))
+}
+
 pub(super) fn form_item_picture_property_at(
     text: &str,
     marker_start: usize,
@@ -4458,7 +4797,32 @@ pub(super) fn form_item_picture_property_at(
     fields: &[&str],
 ) -> Option<&'static str> {
     let tag = form_child_item_tag(wrapper, fields)?;
+    // A field's HeaderPicture has the same physical owner and slot whether
+    // it is a named picture or an inline payload written beside Form.xml.
+    if wrapper == "37" {
+        let offset = form_input_field_top_level_offset(fields);
+        if let Some((raw, _, schema)) = form_field_header_picture_parts(wrapper, tag, fields, offset)
+            && schema.kind() == FormPictureValueKind::Embedded
+            && form_item_picture_value_matches_marker(text, marker_start, raw)
+        {
+            return Some("HeaderPicture");
+        }
+    }
     match (wrapper, tag) {
+        ("22", "Popup") => {
+            let options = fields
+                .get(FormPopupSchema::OPTIONS_SLOT)
+                .and_then(|field| split_1c_braced_fields(field.trim(), 0))?;
+            FormPopupSchema::from_raw_layout(
+                wrapper,
+                fields.len(),
+                tag,
+                fields.get(5).map(|field| field.trim()),
+                &options,
+            )?;
+            form_item_picture_value_matches_marker(text, marker_start, popup_picture_member(&options)?)
+                .then_some("Picture")
+        }
         ("12", "PictureDecoration") => {
             let options = fields
                 .get(18)
@@ -4498,6 +4862,19 @@ pub(super) fn form_item_picture_property_at(
                 options.get(schema.picture_option_slot())?,
             )
             .then_some("Picture")
+        }
+        ("37", "InputField") => {
+            let offset = form_input_field_layout_is_extended(fields)
+                .then(|| form_input_field_top_level_offset(fields))
+                .unwrap_or(0);
+            let discriminator = fields.get(5 + offset).map(|field| field.trim());
+            let (schema, options) =
+                form_field_schema_options(wrapper, tag, fields, offset, discriminator)?;
+            let raw = schema.input_field_option(&options, InputFieldSlot::ChoiceButtonPicture)?;
+            let value = split_1c_braced_fields(raw.trim(), 0)?;
+            (schema.choice_button_picture(&value)?.kind() == FormPictureValueKind::Embedded
+                && form_item_picture_value_matches_marker(text, marker_start, raw))
+            .then_some("ChoiceButtonPicture")
         }
         ("37", "PictureField") => {
             let input_offset = form_input_field_top_level_offset(fields);
@@ -4882,11 +5259,14 @@ fn parse_form_attribute_with_dcs_type_index(
     let settings = fields.get(14).and_then(|field| {
         parse_form_dynamic_list_settings_with_dcs_type_index(field, object_refs, dcs_type_index)
     });
-    let settings = settings.map(normalize_form_dynamic_list_settings);
+    let mut settings = settings.map(normalize_form_dynamic_list_settings);
     let spreadsheet_document_settings = fields.get(14).and_then(|field| {
         parse_form_spreadsheet_document_settings(field, &value_types, object_refs)
     });
-    let design_time_settings = fields.get(14).and_then(|field| {
+    // The settings value is the first slot after the column records.
+    // Native 8.3.27 UAT stores the GanttChart settings for its two-column
+    // form attribute at slot 16 (with columns occupying slots 14 and 15).
+    let design_time_settings = fields.get(14 + column_count).and_then(|field| {
         parse_form_chart_settings_xml(field, &value_types, object_refs, 3)
             .or_else(|| parse_form_gantt_chart_settings_xml(field, &value_types, object_refs, 3))
             .or_else(|| parse_form_flowchart_settings_xml(field, &value_types, object_refs, 3))
@@ -4967,6 +5347,9 @@ fn parse_form_attribute_with_dcs_type_index(
         .as_ref()
         .map(FormDynamicListFieldFacts::field_item_twins)
         .unwrap_or_default();
+    if let (Some(settings), Some(facts)) = (settings.as_mut(), list_facts.as_ref()) {
+        settings.inferred_projection_columns = facts.inferred_projection_columns.clone();
+    }
     Some(FormAttribute {
         id: id.to_string(),
         name,
@@ -5252,7 +5635,7 @@ pub(super) fn form_object_standard_property_name(
         // The record-set filter is a standard platform member. The complete
         // corpus has the same marker both directly on an accounting-register
         // record set and after a document's RegisterRecords member.
-        ("AccountingRegisterRecordSet", -60001) => Some("Filter"),
+        ("AccountingRegisterRecordSet" | "InformationRegisterRecordSet", -60001) => Some("Filter"),
         _ => None,
     }
 }
@@ -5380,15 +5763,37 @@ pub(super) fn apply_form_attribute_save_field_bindings(
         if let Some(bindings) = save_field_bindings.get(&attribute.name) {
             for binding in bindings {
                 let data_path = if binding.members.is_empty() {
-                    data_path_by_binding_key
-                        .get(&binding.key)
-                        .cloned()
-                        .or_else(|| {
+                    // Resolve against this attribute's own metadata owner and
+                    // standard-attribute table first, before falling back to
+                    // the form-wide binding-key map: two sibling attributes of
+                    // the same metadata type (e.g. two
+                    // `InformationRegisterRecordManager` attributes) share the
+                    // same field UUIDs and `-2` (`Period`) markers, so a
+                    // form-wide lookup would otherwise attribute saved fields
+                    // to the wrong owner.
+                    binding
+                        .metadata_uuid
+                        .as_deref()
+                        .and_then(|uuid| {
                             resolve_form_attribute_save_metadata_path(
                                 &metadata_owner,
-                                binding.metadata_uuid.as_deref()?,
+                                uuid,
                                 object_refs,
                             )
+                        })
+                        .or_else(|| {
+                            let reference = metadata_owner.exact_single_type_reference.as_deref()?;
+                            let member =
+                                form_standard_attribute_name_for_type_reference(reference, &binding.key)?;
+                            Some(format!("{}.{member}", attribute.name))
+                        })
+                        .or_else(|| {
+                            let candidate = data_path_by_binding_key.get(&binding.key)?;
+                            let belongs_to_attribute = candidate == &attribute.name
+                                || candidate
+                                    .strip_prefix(&attribute.name)
+                                    .is_some_and(|rest| rest.starts_with('.'));
+                            belongs_to_attribute.then(|| candidate.clone())
                         })
                 } else {
                     // A walk that spells members past the one it binds names a
@@ -5396,11 +5801,17 @@ pub(super) fn apply_form_attribute_save_field_bindings(
                     // table an item's bound slot is walked with. The binding
                     // key covers only the first component, so it answers a
                     // shorter path than the entry states and is not asked.
-                    let base = resolve_form_attribute_save_metadata_path(
-                        &metadata_owner,
-                        binding.metadata_uuid.as_deref().unwrap_or_default(),
-                        object_refs,
-                    );
+                    let base = binding.metadata_uuid.as_deref().and_then(|uuid| {
+                        if uuid.eq_ignore_ascii_case(FORM_OBJECT_SETTINGS_COMPOSER_MEMBER_UUID) {
+                            Some(format!("{}.SettingsComposer", attribute.name))
+                        } else {
+                            resolve_form_attribute_save_metadata_path(
+                                &metadata_owner,
+                                uuid,
+                                object_refs,
+                            )
+                        }
+                    });
                     base.zip(form_settings_composer_member_walk(&binding.members))
                         .map(|(base, tail)| format!("{base}{tail}"))
                 };
@@ -5495,7 +5906,7 @@ pub(super) fn apply_form_attribute_additional_columns(
     else {
         return;
     };
-    let mut section_keys: BTreeMap<String, Vec<Option<String>>> = BTreeMap::new();
+    let mut section_keys: BTreeMap<String, Vec<AdditionalColumnsOrderKey>> = BTreeMap::new();
     for field in fields.iter().skip(start_index + 1).take(group_count) {
         let Some(group) = parse_form_attribute_additional_columns_group(
             field,
@@ -5510,10 +5921,17 @@ pub(super) fn apply_form_attribute_additional_columns(
             .iter_mut()
             .find(|attribute| attribute.id == group.attribute_id)
         {
+            if form_additional_columns_target_is_non_collection_column(attribute, &group.table) {
+                continue;
+            }
             section_keys
                 .entry(group.attribute_id.clone())
                 .or_default()
-                .push(group.tabular_section_uuid.clone());
+                .push(AdditionalColumnsOrderKey {
+                    section: group.tabular_section_uuid,
+                    numeric_path: group.value_table_path,
+                    collection_path: group.collection_path,
+                });
             attribute
                 .additional_columns
                 .push(FormAttributeAdditionalColumns {
@@ -5523,6 +5941,46 @@ pub(super) fn apply_form_attribute_additional_columns(
         }
     }
     order_form_attribute_additional_columns(attributes, &section_keys);
+}
+
+/// Whether `table_path` addresses a declared column on `attribute` (or on an
+/// already-attached `AdditionalColumns` group of `attribute`) whose type is
+/// non-empty and cannot hold a nested table/tree (`v8:ValueTable` / `v8:ValueTree`).
+/// When a column's type was changed away from a table (e.g. to `v8:ValueListType`
+/// or `xs:string`), the binary still carries the stale `AdditionalColumns` entry
+/// while the platform omits it on XML export.
+fn form_additional_columns_target_is_non_collection_column(
+    attribute: &FormAttribute,
+    table_path: &str,
+) -> bool {
+    let Some((parent_path, column_name)) = table_path.rsplit_once('.') else {
+        return false;
+    };
+    let column = if parent_path == attribute.name {
+        attribute
+            .columns
+            .iter()
+            .find(|col| col.name == column_name)
+    } else {
+        attribute
+            .additional_columns
+            .iter()
+            .find(|group| group.table == parent_path)
+            .and_then(|group| group.columns.iter().find(|col| col.name == column_name))
+    };
+    let Some(column) = column else {
+        return false;
+    };
+    if column.value_types.is_empty() {
+        return false;
+    }
+    !column.value_types.iter().any(|vt| {
+        matches!(
+            vt,
+            ConstantValueType::Reference { reference }
+                if matches!(reference.as_str(), "v8:ValueTable" | "v8:ValueTree")
+        )
+    })
 }
 
 /// Re-resolves direct `UseAlways` entries whose members carry a collection
@@ -5615,7 +6073,7 @@ pub(super) fn apply_form_attribute_scoped_use_always_bindings(
             }) {
                 continue;
             }
-            let Some(old_suffix) = components
+            let old_suffix = components
                 .iter()
                 .map(|component| {
                     form_attribute_use_always_segment_name(
@@ -5627,10 +6085,7 @@ pub(super) fn apply_form_attribute_scoped_use_always_bindings(
                     )
                 })
                 .collect::<Option<Vec<_>>>()
-                .map(|parts| parts.join("."))
-            else {
-                continue;
-            };
+                .map(|parts| parts.join("."));
             let Some((resolved, _)) = walk_form_bound_chain_members(
                 &components,
                 &attribute.id,
@@ -5643,11 +6098,12 @@ pub(super) fn apply_form_attribute_scoped_use_always_bindings(
             ) else {
                 continue;
             };
-            let provisional = format!("{}.{}", attribute.name, old_suffix);
-            if provisional == resolved {
-                continue;
+            if let Some(old_suffix) = old_suffix {
+                let provisional = format!("{}.{}", attribute.name, old_suffix);
+                if provisional != resolved {
+                    attribute.use_always.retain(|path| path != &provisional);
+                }
             }
-            attribute.use_always.retain(|path| path != &provisional);
             if !attribute.use_always.contains(&resolved) {
                 attribute.use_always.push(resolved);
             }
@@ -5677,24 +6133,67 @@ pub(super) fn apply_form_attribute_scoped_use_always_bindings(
 /// platform writes the last two first. Groups bound to anything but a tabular
 /// section of the attribute's own object carry no such key and are left in
 /// record order, so an attribute that mixes the two is not reordered at all.
+///
+/// Inside such a section, a pure ValueTable path is ordered depth-first by
+/// numeric column IDs. The native ERP/UAT timecard form stores [], [1], [2],
+/// [1,4], but its XML writes [], [1], [1,4], [2]. The recompiled native
+/// control keeps the exact same XML with the input groups in that order.
+/// Keep stored sibling order if any nested path in that section is unknown.
+struct AdditionalColumnsOrderKey {
+    section: Option<String>,
+    numeric_path: Option<Vec<usize>>,
+    /// The full numeric column path of a group bound into a declared
+    /// `ValueTable`/`ValueTree` attribute (root column id first).
+    collection_path: Option<Vec<usize>>,
+}
+
 fn order_form_attribute_additional_columns(
     attributes: &mut [FormAttribute],
-    section_keys: &BTreeMap<String, Vec<Option<String>>>,
+    section_keys: &BTreeMap<String, Vec<AdditionalColumnsOrderKey>>,
 ) {
     for attribute in attributes.iter_mut() {
         let Some(keys) = section_keys.get(&attribute.id) else {
             continue;
         };
-        if keys.len() != attribute.additional_columns.len() || keys.iter().any(|key| key.is_none())
-        {
+        if keys.len() != attribute.additional_columns.len() {
             continue;
         }
+        // Groups bound into a declared value collection are written in
+        // lexicographic order of their numeric column paths (parent before
+        // descendants), but only when every group of the attribute has one.
+        if keys
+            .iter()
+            .all(|key| key.section.is_none() && key.collection_path.is_some())
+        {
+            let mut ordered = keys
+                .iter()
+                .zip(std::mem::take(&mut attribute.additional_columns))
+                .collect::<Vec<_>>();
+            ordered.sort_by(|(left, _), (right, _)| left.collection_path.cmp(&right.collection_path));
+            attribute.additional_columns = ordered.into_iter().map(|(_, group)| group).collect();
+            continue;
+        }
+        if keys.iter().any(|key| key.section.is_none()) {
+            continue;
+        }
+        let unknown_path_sections = keys
+            .iter()
+            .filter(|key| key.numeric_path.is_none())
+            .map(|key| key.section.as_deref())
+            .collect::<BTreeSet<_>>();
         let mut ordered = keys
             .iter()
-            .map(|key| key.clone().unwrap_or_default())
             .zip(std::mem::take(&mut attribute.additional_columns))
             .collect::<Vec<_>>();
-        ordered.sort_by(|left, right| left.0.cmp(&right.0));
+        ordered.sort_by(|(left, _), (right, _)| {
+            left.section.cmp(&right.section).then_with(|| {
+                if unknown_path_sections.contains(&left.section.as_deref()) {
+                    std::cmp::Ordering::Equal
+                } else {
+                    left.numeric_path.cmp(&right.numeric_path)
+                }
+            })
+        });
         attribute.additional_columns = ordered.into_iter().map(|(_, group)| group).collect();
     }
 }
@@ -5708,6 +6207,11 @@ pub(super) struct ParsedFormAttributeAdditionalColumnsGroup {
     /// It is the key the platform orders the groups by; see
     /// `order_form_attribute_additional_columns`.
     pub(super) tabular_section_uuid: Option<String>,
+    /// Nested ValueTable column IDs, only if every segment has a proved type.
+    value_table_path: Option<Vec<usize>>,
+    /// Root declared column id followed by `value_table_path`, for a group
+    /// bound into a declared `ValueTable`/`ValueTree` attribute.
+    collection_path: Option<Vec<usize>>,
 }
 
 pub(super) fn parse_form_attribute_additional_columns_group(
@@ -5738,10 +6242,19 @@ pub(super) fn parse_form_attribute_additional_columns_group(
         .map(|field| parse_form_attribute_column(field, type_index, object_refs))
         .collect::<Option<Vec<_>>>()?;
     let mut tabular_section_uuid = None;
+    let mut declared_root_column = None;
     let (table, nested_binding_start, nested_value_type) = match schema.binding_kind() {
         FormAttributeAdditionalColumnsBindingKind::Attribute => (attribute.name.clone(), 2, None),
         FormAttributeAdditionalColumnsBindingKind::Numeric => {
             let column_id = binding.first()?.trim();
+            if matches!(
+                attribute.value_types.as_slice(),
+                [ConstantValueType::Reference { reference }]
+                    if matches!(reference.as_str(), "v8:ValueTable" | "v8:ValueTree")
+            ) && attribute.columns.iter().any(|column| column.id == column_id)
+            {
+                declared_root_column = column_id.parse::<usize>().ok();
+            }
             let column_name = attribute
                 .columns
                 .iter()
@@ -5809,6 +6322,8 @@ pub(super) fn parse_form_attribute_additional_columns_group(
                             table: format!("{}.{collection}", attribute.name),
                             columns,
                             tabular_section_uuid: None,
+                            value_table_path: None,
+                            collection_path: None,
                         });
                     }
                     return None;
@@ -5849,27 +6364,44 @@ pub(super) fn parse_form_attribute_additional_columns_group(
                 object_refs.get(uuid).is_some_and(|reference| {
                     matches!(
                         reference.split('.').collect::<Vec<_>>().as_slice(),
-                        [_, _, "TabularSection", section] if !section.is_empty()
+                        [_, _, "TabularSection" | "Attribute", section] if !section.is_empty()
                     )
                 })
             });
             (table, 3, None)
         }
     };
+    let nested_bindings = target.get(nested_binding_start..)?;
     let table = resolve_form_attribute_nested_additional_columns_table_path(
         attribute,
         table,
-        target.get(nested_binding_start..)?,
+        nested_bindings,
         nested_value_type.as_deref(),
     )?;
-    // A nested group inherits the key of its top-level tabular section. Stable
-    // sorting keeps groups within that section in their stored order while
-    // placing the complete section run against its siblings by UUID.
+    let value_table_path = nested_bindings
+        .iter()
+        .map(|binding| {
+            let fields = split_1c_braced_fields(binding.trim(), 0)?;
+            let [id, kind] = fields.as_slice() else {
+                return None;
+            };
+            (kind.trim().eq_ignore_ascii_case(FORM_VALUE_TABLE_COLUMN_BINDING_UUID))
+                .then(|| id.trim().parse::<usize>().ok())
+                .flatten()
+        })
+        .collect::<Option<Vec<_>>>();
+    let collection_path = declared_root_column.and_then(|root| {
+        let mut path = vec![root];
+        path.extend(value_table_path.as_ref()?.iter().copied());
+        Some(path)
+    });
     Some(ParsedFormAttributeAdditionalColumnsGroup {
         attribute_id,
         table,
         columns,
         tabular_section_uuid,
+        value_table_path,
+        collection_path,
     })
 }
 
@@ -6140,6 +6672,7 @@ fn parse_form_dynamic_list_settings_with_dcs_type_index(
     let mut dynamic_data_read_explicit = false;
     let mut query_text = None;
     let mut main_table = None;
+    let mut main_table_storage = None;
     let mut main_table_category = None;
     let mut explicit_fields = Vec::new();
     let mut fields = Vec::new();
@@ -6156,7 +6689,10 @@ fn parse_form_dynamic_list_settings_with_dcs_type_index(
             .unwrap_or_default();
         match key.as_str() {
             "QueryText" => query_text = parse_form_setting_string(window[1]),
-            "MainTable" => main_table = parse_form_main_table_ref(window[1], object_refs),
+            "MainTable" => {
+                main_table = parse_form_main_table_ref(window[1], object_refs);
+                main_table_storage = Some(window[1]);
+            }
             "MainTableCategory" => main_table_category = parse_form_setting_number(window[1]),
             "Field" => {
                 let parsed_fields = parse_form_dynamic_list_fields(window[1]);
@@ -6237,6 +6773,13 @@ fn parse_form_dynamic_list_settings_with_dcs_type_index(
             _ => {}
         }
     }
+    let opaque_main_table_xml = if main_table.is_none() {
+        main_table_storage.and_then(|field| {
+            opaque_form_main_table_xml(field, main_table_category.as_deref())
+        })
+    } else {
+        None
+    };
     let main_table_base = main_table.clone();
     main_table = normalize_form_main_table_category(main_table, main_table_category.as_deref());
     main_table = reconcile_form_main_table_with_query_source(
@@ -6253,6 +6796,7 @@ fn parse_form_dynamic_list_settings_with_dcs_type_index(
     );
     if query_text.is_none()
         && main_table.is_none()
+        && opaque_main_table_xml.is_none()
         && fields.is_empty()
         && !manual_query
         && !dynamic_data_read
@@ -6278,11 +6822,13 @@ fn parse_form_dynamic_list_settings_with_dcs_type_index(
         dynamic_data_read_explicit,
         query_text,
         main_table,
+        opaque_main_table_xml,
         explicit_fields,
         fields,
         server_state_xml,
         server_state_envelope,
         list_settings,
+        inferred_projection_columns: BTreeMap::new(),
     })
 }
 
@@ -6442,7 +6988,7 @@ pub(super) fn parse_form_attribute_use_always(
 /// What a dynamic list's settings bag says about the list's fields, read once
 /// per attribute: every reader of the attribute asks the same questions of
 /// the same text.
-struct FormDynamicListFieldFacts<'s> {
+pub(super) struct FormDynamicListFieldFacts<'s> {
     settings_fields: Vec<&'s str>,
     /// The field map: item id -> the name it remembers.
     field_names: BTreeMap<String, String>,
@@ -6454,11 +7000,21 @@ struct FormDynamicListFieldFacts<'s> {
     /// Lower-case spellings of the universe, each with its spellings in
     /// universe order: names are matched case-insensitively.
     universe_by_lowercase: HashMap<String, Vec<String>>,
+    /// Lower-case Russian standard attribute -> canonical English name for
+    /// automatic `MainTable` standard attributes not explicitly selected by a
+    /// manual query.
+    auto_std_english_by_ru: BTreeMap<String, String>,
+    /// Single orphan `<UseAlways>` required id above `max(field_names)` bound
+    /// to the sole unmapped direct `TabularSection` of an automatic `MainTable`.
+    inferred_use_always_names: BTreeMap<String, String>,
+    /// Unmapped manual-query SELECT projection columns inferred strictly for
+    /// button `{2,{table,item-uuid},{id}}` fallback.
+    inferred_projection_columns: BTreeMap<String, String>,
 }
 
 impl<'s> FormDynamicListFieldFacts<'s> {
     /// `None` when the bag is not a braced list.
-    fn read(
+    pub(super) fn read(
         settings_field: &'s str,
         settings: Option<&FormDynamicListSettings>,
         object_refs: &BTreeMap<String, String>,
@@ -6494,6 +7050,59 @@ impl<'s> FormDynamicListFieldFacts<'s> {
                 .or_default()
                 .push(name.clone());
         }
+        let mut auto_std_english_by_ru = BTreeMap::<String, String>::new();
+        if let Some(settings) = settings
+            && settings.manual_query
+            && !declarations.is_some_and(MetadataFieldDeclarationIndex::english_script)
+            && let Some(main_table) = settings.main_table.as_deref()
+            && let Some(query_text) = settings.query_text.as_deref()
+            && let Some(kind) = main_table.split('.').next()
+            && let Some(pairs) = form_dynamic_list_std_attribute_pairs(kind)
+            && let Some(selection) = parse_form_dynamic_list_query_selection(query_text)
+            && selection.stars.is_empty()
+        {
+            let server_state_data_paths = settings
+                .server_state_xml
+                .as_deref()
+                .map(form_dynamic_list_dataset_field_data_paths)
+                .unwrap_or_default();
+            for (ru, en) in pairs {
+                if universe_by_lowercase.contains_key(&en.to_lowercase())
+                    && !selection
+                        .aliases
+                        .iter()
+                        .any(|alias| form_data_path_name_eq_ignore_case(alias, ru))
+                    && !server_state_data_paths
+                        .iter()
+                        .any(|path| form_data_path_name_eq_ignore_case(path, ru))
+                    && form_dynamic_list_query_references_main_table_field_outside_projection(
+                        query_text, main_table, ru,
+                    )
+                {
+                    auto_std_english_by_ru.insert(ru.to_lowercase(), (*en).to_string());
+                }
+            }
+        }
+        let inferred_use_always_names = infer_orphan_auto_dynamic_list_tabular_section(
+            &settings_fields,
+            settings,
+            &field_names_with_settings,
+            &secondary_names,
+            &universe_by_lowercase,
+            object_refs,
+            object_ref_index,
+        );
+        let inferred_projection_columns = settings
+            .map(|settings| {
+                infer_missing_dynamic_list_projection_ids(
+                    settings,
+                    &field_names_with_settings,
+                    &secondary_names,
+                    &universe_by_lowercase,
+                    declarations,
+                )
+            })
+            .unwrap_or_default();
         Some(Self {
             settings_fields,
             field_names,
@@ -6502,6 +7111,9 @@ impl<'s> FormDynamicListFieldFacts<'s> {
             shadowed_item_ids,
             universe,
             universe_by_lowercase,
+            auto_std_english_by_ru,
+            inferred_use_always_names,
+            inferred_projection_columns,
         })
     }
 
@@ -6520,7 +7132,7 @@ impl<'s> FormDynamicListFieldFacts<'s> {
     }
 
     /// The list's `<UseAlways>` entries, in required order, without repeats.
-    fn use_always(
+    pub(super) fn use_always(
         &self,
         attribute_name: &str,
         settings: Option<&FormDynamicListSettings>,
@@ -6533,7 +7145,7 @@ impl<'s> FormDynamicListFieldFacts<'s> {
         let mut parsed = Vec::new();
         let mut seen = BTreeSet::<String>::new();
         for item_id in required_item_ids {
-            let Some(field_name) = form_dynamic_list_use_always_field_name(
+            let Some(mut field_name) = form_dynamic_list_use_always_field_name(
                 attribute_name,
                 &item_id,
                 &self.field_names_with_settings,
@@ -6542,9 +7154,20 @@ impl<'s> FormDynamicListFieldFacts<'s> {
                 settings.is_some_and(|settings| settings.manual_query),
                 self.universe.is_some(),
                 |item_id, field_name, secondary| self.resolves(item_id, field_name, secondary),
-            ) else {
+            )
+            .or_else(|| {
+                self.inferred_use_always_names
+                    .get(&item_id)
+                    .map(|name| format!("{attribute_name}.{name}"))
+            }) else {
                 continue;
             };
+            if !self.secondary_names.contains_key(&item_id)
+                && let Some(raw_field) = field_name.strip_prefix(&format!("{attribute_name}."))
+                && let Some(english) = self.auto_std_english_by_ru.get(&raw_field.to_lowercase())
+            {
+                field_name = format!("{attribute_name}.{english}");
+            }
             if seen.insert(field_name.clone()) {
                 parsed.push(field_name);
             }
@@ -6618,6 +7241,187 @@ impl<'s> FormDynamicListFieldFacts<'s> {
         }
         twins
     }
+
+    #[cfg(test)]
+    pub(super) fn inferred_projection_columns(&self) -> &BTreeMap<String, String> {
+        &self.inferred_projection_columns
+    }
+}
+
+/// Infers the single orphan positive `ReqMapFieldId` above `max(field_map)` for
+/// an automatic (`ManualQuery=false`, `AutoFillAvailableFields=true`) list with
+/// a confirmed `MainTable` when the table declares exactly one unmapped direct
+/// `TabularSection` present in the resolvable-field universe.
+fn infer_orphan_auto_dynamic_list_tabular_section(
+    settings_fields: &[&str],
+    settings: Option<&FormDynamicListSettings>,
+    field_names_with_settings: &BTreeMap<String, String>,
+    secondary_names: &BTreeMap<String, String>,
+    universe_by_lowercase: &HashMap<String, Vec<String>>,
+    object_refs: &BTreeMap<String, String>,
+    object_ref_index: Option<&FormObjectRefIndex<'_>>,
+) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    let Some(settings) = settings else {
+        return out;
+    };
+    if settings.manual_query || settings.auto_fill_available_fields != Some(true) {
+        return out;
+    }
+    let Some(main_table) = settings.main_table.as_deref() else {
+        return out;
+    };
+    if !form_object_refs_contain(object_refs, object_ref_index, main_table) {
+        return out;
+    }
+    let Some(max_mapped_id) = field_names_with_settings
+        .keys()
+        .filter_map(|id| id.parse::<u64>().ok())
+        .filter(|id| *id > 0 && *id < 10_000_000)
+        .max()
+    else {
+        return out;
+    };
+    let orphan_ids: Vec<String> = parse_form_dynamic_list_required_item_ids(settings_fields)
+        .into_iter()
+        .filter(|id| {
+            !field_names_with_settings.contains_key(id)
+                && id
+                    .parse::<u64>()
+                    .ok()
+                    .is_some_and(|num| num > max_mapped_id && num < 10_000_000)
+        })
+        .collect();
+    let [orphan_id] = orphan_ids.as_slice() else {
+        return out;
+    };
+    let mapped_lower: BTreeSet<String> = field_names_with_settings
+        .values()
+        .chain(secondary_names.values())
+        .map(|name| name.to_lowercase())
+        .collect();
+    let unmapped_sections: Vec<String> = form_dynamic_list_main_table_children(
+        main_table,
+        object_refs,
+        &["TabularSection"],
+        object_ref_index,
+    )
+    .into_iter()
+    .filter(|section| {
+        let lower = section.to_lowercase();
+        !mapped_lower.contains(&lower) && universe_by_lowercase.contains_key(&lower)
+    })
+    .collect();
+    if let [section] = unmapped_sections.as_slice() {
+        out.insert(orphan_id.clone(), section.clone());
+    }
+    out
+}
+
+/// Infers missing manual-query SELECT projection ids (`max(mapped) + 1 + ordinal`)
+/// strictly for button `{2,{table,item-uuid},{id}}` fallback when every uncovered
+/// top-level projection column is an unambiguous standard attribute of `MainTable`.
+fn infer_missing_dynamic_list_projection_ids(
+    settings: &FormDynamicListSettings,
+    field_names_with_settings: &BTreeMap<String, String>,
+    secondary_names: &BTreeMap<String, String>,
+    universe_by_lowercase: &HashMap<String, Vec<String>>,
+    declarations: Option<&MetadataFieldDeclarationIndex>,
+) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    if !settings.manual_query || settings.auto_fill_available_fields != Some(true) {
+        return out;
+    }
+    let Some(main_table) = settings.main_table.as_deref() else {
+        return out;
+    };
+    let Some(kind) = main_table.split('.').next() else {
+        return out;
+    };
+    let Some(std_pairs) = form_dynamic_list_std_attribute_pairs(kind) else {
+        return out;
+    };
+    let Some(query_text) = settings.query_text.as_deref() else {
+        return out;
+    };
+    let Some(selection) = parse_form_dynamic_list_query_selection(query_text) else {
+        return out;
+    };
+    if !selection.stars.is_empty()
+        || selection.has_unknown_projection_item
+        || selection.ordered_projection.is_empty()
+    {
+        return out;
+    }
+    let Some(max_mapped_id) = field_names_with_settings
+        .keys()
+        .filter_map(|id| id.parse::<u64>().ok())
+        .filter(|id| *id > 0 && *id < 10_000_000)
+        .max()
+    else {
+        return out;
+    };
+    let english_script = declarations.is_some_and(MetadataFieldDeclarationIndex::english_script);
+    let covered_lower: BTreeSet<String> = field_names_with_settings
+        .values()
+        .chain(secondary_names.values())
+        .map(|name| name.to_lowercase())
+        .collect();
+    let mut seen_outputs = BTreeSet::new();
+    let mut uncovered = Vec::new();
+    for item in &selection.ordered_projection {
+        let out_lower = item.output_name.to_lowercase();
+        if !seen_outputs.insert(out_lower.clone()) {
+            return BTreeMap::new();
+        }
+        let std_match = std_pairs.iter().find(|(ru, en)| {
+            form_data_path_name_eq_ignore_case(&item.output_name, ru)
+                || form_data_path_name_eq_ignore_case(&item.output_name, en)
+        });
+        let is_covered = covered_lower.contains(&out_lower)
+            || (!item.explicit_as
+                && item.source_field.is_some()
+                && std_match.is_some_and(|(ru, en)| {
+                    covered_lower.contains(&ru.to_lowercase())
+                        || covered_lower.contains(&en.to_lowercase())
+                }));
+        if is_covered {
+            continue;
+        }
+        let Some((ru, en)) = std_match else {
+            return BTreeMap::new();
+        };
+        let resolved = if item.explicit_as {
+            item.output_name.clone()
+        } else if item.source_field.is_some() {
+            if !english_script && form_data_path_name_eq_ignore_case(&item.output_name, ru) {
+                (*en).to_string()
+            } else {
+                item.output_name.clone()
+            }
+        } else {
+            return BTreeMap::new();
+        };
+        if !universe_by_lowercase.contains_key(&resolved.to_lowercase())
+            && !universe_by_lowercase.contains_key(&out_lower)
+        {
+            return BTreeMap::new();
+        }
+        uncovered.push(resolved);
+    }
+    for (ordinal, name) in uncovered.into_iter().enumerate() {
+        let Some(id) = max_mapped_id
+            .checked_add(1)
+            .and_then(|base| base.checked_add(ordinal as u64))
+        else {
+            return BTreeMap::new();
+        };
+        if id >= 10_000_000 || field_names_with_settings.contains_key(&id.to_string()) {
+            return BTreeMap::new();
+        }
+        out.insert(id.to_string(), name);
+    }
+    out
 }
 
 pub(super) fn parse_form_dynamic_list_field_name_by_item_id(
@@ -6753,6 +7557,8 @@ pub(super) fn parse_form_attribute_direct_use_always(
             form_settings_composer_use_always_path(&parts)
         } else if let Some(path) = form_object_settings_composer_use_always_path(&parts) {
             Some(path)
+        } else if let Some(path) = form_tabular_section_use_always_standard_member(&parts, object_refs) {
+            Some(path)
         } else {
             parts
                 .iter()
@@ -6779,6 +7585,32 @@ pub(super) fn parse_form_attribute_direct_use_always(
     parsed
 }
 
+/// The second marker belongs to the section reached by the first reference,
+/// not to the form attribute's root object. Native UAT and regenerated CFs
+/// agree on `{2,{0,<ДатыДействия uuid>},{-2}}`; the platform writes
+/// `ДатыДействия.LineNumber`, not the enclosing Document's `Number`.
+fn form_tabular_section_use_always_standard_member(
+    parts: &[Vec<&str>],
+    object_refs: &BTreeMap<String, String>,
+) -> Option<String> {
+    let [section, member] = parts else {
+        return None;
+    };
+    let [prefix, id] = section.as_slice() else {
+        return None;
+    };
+    if prefix.trim() != "0" {
+        return None;
+    }
+    let [marker] = member.as_slice() else {
+        return None;
+    };
+    let reference = object_refs.get(&parse_non_zero_uuid(id.trim())?)?;
+    let field = form_tabular_section_standard_attribute_name(reference, marker.trim())?;
+    let (_, leaf) = reference.rsplit_once('.')?;
+    Some(format!("{leaf}.{field}"))
+}
+
 /// The `<UseAlways>` of a `cfg:ConstantsSet` attribute, read as a delta against
 /// what each constant declares rather than as the set itself.
 ///
@@ -6802,14 +7634,24 @@ fn form_constants_set_use_always<'a>(
     let mut recorded = BTreeSet::<String>::new();
     for entry in entries {
         let entry_fields = split_1c_braced_fields(entry.trim(), 0)?;
-        if entry_fields.len() != 2 || entry_fields.first()?.trim() != "1" {
-            return None;
-        }
+        let count = entry_fields.first()?.trim();
         let component = split_1c_braced_fields(entry_fields.get(1)?.trim(), 0)?;
         if component.len() != 2 || component.first()?.trim() != "0" {
             return None;
         }
-        recorded.insert(parse_uuid_field(component.get(1)?.trim())?);
+        let uuid = parse_uuid_field(component.get(1)?.trim())?;
+        if count == "1" && entry_fields.len() == 2 {
+            recorded.insert(uuid);
+        } else if count == "2"
+            && entry_fields.len() == 3
+            && entry_fields.get(2)?.trim() == "{-2}"
+        {
+            // Two-component subpath ending in `{-2}` does not toggle the whole
+            // constant and does not invalidate the declared always-used baseline.
+            continue;
+        } else {
+            return None;
+        }
     }
     let mut effective = recorded.clone();
     let mut declared_any = false;
@@ -6848,32 +7690,19 @@ fn form_constants_set_use_always<'a>(
 /// second one against the composer's own top-level table, so every one of
 /// those six entries was dropped and the block never written.
 ///
-/// A head other than `Settings` is a member of the composer itself and is read
-/// off the composer's own value-type table. That table and the chain table
-/// agree on every id -- both now say `1` is `UserSettings` and `2` is
-/// `FixedSettings`, as the seed `seeds/ada-composer2` reads them off the
-/// platform one at a time. A path that steps past a member the table gives no
-/// collection for refuses -- the entry is dropped, exactly as before.
+/// A native УАТ composer includes nested UseAlways paths from both
+/// `UserSettings` and `FixedSettings`, not just regular `Settings`. Start
+/// from the same head table as a DataPath and keep following typed members.
 fn form_settings_composer_use_always_path(components: &[Vec<&str>]) -> Option<String> {
-    let head = components.first()?.first()?.trim();
-    let mut owner = match head {
-        "0" => FormSettingsComposerType::Settings,
-        _ => {
-            return (components.len() == 1)
-                .then(|| {
-                    form_value_type_property_name(
-                        DATA_PROCESSOR_SETTINGS_COMPOSER_TYPE_UUID,
-                        &[head.parse::<i64>().ok()?],
-                    )
-                    .map(str::to_string)
-                })
-                .flatten();
-        }
+    let [head] = components.first()?.as_slice() else {
+        return None;
     };
-    let mut names = vec![
-        form_value_type_property_name(DATA_PROCESSOR_SETTINGS_COMPOSER_TYPE_UUID, &[0])?
-            .to_string(),
-    ];
+    let (name, Some(mut owner)) =
+        form_settings_composer_member(FormSettingsComposerType::SettingsComposer, head.trim())?
+    else {
+        return None;
+    };
+    let mut names = vec![name.to_string()];
     for component in &components[1..] {
         if component.len() != 1 {
             return None;
@@ -6890,6 +7719,29 @@ fn form_settings_composer_use_always_path(components: &[Vec<&str>]) -> Option<St
         }
     }
     Some(names.join("."))
+}
+
+#[cfg(test)]
+#[test]
+fn use_always_follows_every_settings_composer_branch() {
+    assert_eq!(
+        form_settings_composer_use_always_path(&[vec!["1"], vec!["10009"]]).as_deref(),
+        Some("UserSettings.Selection")
+    );
+    assert_eq!(
+        form_settings_composer_use_always_path(&[vec!["2"], vec!["4"]]).as_deref(),
+        Some("FixedSettings.ConditionalAppearance")
+    );
+    for (code, name) in [
+        ("10008", "UserSettings.Order"),
+        ("10010", "UserSettings.ConditionalAppearance"),
+        ("10011", "UserSettings.Structure"),
+    ] {
+        assert_eq!(
+            form_settings_composer_use_always_path(&[vec!["1"], vec![code]]).as_deref(),
+            Some(name)
+        );
+    }
 }
 
 /// One entry of a use-always list whose attribute is the object that *owns* a
@@ -7317,6 +8169,14 @@ fn form_metadata_owner_declares_direct_member(
     member: &str,
     declarations: Option<&MetadataFieldDeclarationIndex>,
 ) -> Option<bool> {
+    // Presentation is a query-language property of any reference value,
+    // not a child declared by the metadata owner.
+    if matches!(
+        member.to_uppercase().as_str(),
+        "ПРЕДСТАВЛЕНИЕ" | "PRESENTATION"
+    ) {
+        return Some(true);
+    }
     let kind = owner.split_once('.')?.0;
     if let Some(pairs) = form_dynamic_list_std_attribute_pairs(kind)
         && pairs.iter().any(|(localized, english)| {
@@ -7414,6 +8274,8 @@ pub(super) fn form_dynamic_list_use_always_universe(
         let query_text = settings.query_text.as_deref()?;
         if form_dynamic_list_query_names_undeclared_metadata(query_text, declarations)
             || form_dynamic_list_query_dereferences_undeclared_member(query_text, declarations)
+            || form_dynamic_list_query_uses_undeclared_field(query_text, declarations)
+            || form_dynamic_list_query_groups_by_ungroupable_field(query_text, declarations)
         {
             universe = BTreeSet::new();
         } else {
@@ -7435,12 +8297,21 @@ pub(super) fn form_dynamic_list_use_always_universe(
             }
             if form_dynamic_list_query_source_is_undeclared(&selection, declarations)
                 || form_dynamic_list_query_selects_undeclared_field(&selection, declarations)
+                || settings.main_table.as_deref().is_some_and(|main_table| {
+                    form_dynamic_list_query_omits_main_table(&selection, main_table)
+                })
             {
                 universe = BTreeSet::new();
             } else if !parse_form_dynamic_list_auto_fill_available_fields(settings_fields) {
                 universe = selection.extension.clone().unwrap_or_default();
             } else {
                 universe = selection.aliases.clone();
+                if !declarations.is_some_and(MetadataFieldDeclarationIndex::english_script) {
+                    universe.extend(form_dynamic_list_unaliased_std_english_names(
+                        &selection,
+                        declarations,
+                    ));
+                }
                 for star in &selection.stars {
                     universe.extend(form_dynamic_list_star_source_fields(
                         star.as_deref(),
@@ -7464,10 +8335,16 @@ pub(super) fn form_dynamic_list_use_always_universe(
     } else {
         let main_table = settings.main_table.as_deref()?;
         let (kind, rest) = main_table.split_once('.')?;
-        if rest.contains('.') {
-            // A virtual-table main table on an auto list is unobserved.
-            return None;
-        }
+        let base_table = match rest.split_once('.') {
+            None => main_table.to_string(),
+            Some((name, "SliceLast" | "SliceFirst")) if kind == "InformationRegister" => {
+                format!("{kind}.{name}")
+            }
+            Some(_) => {
+                // Other virtual-table main tables on an auto list are unobserved.
+                return None;
+            }
+        };
         if kind == "DocumentJournal" {
             // A journal's columns are addressable fields of the list, and the
             // object-reference index carries no `Column` child at all -- 0 of
@@ -7478,14 +8355,14 @@ pub(super) fn form_dynamic_list_use_always_universe(
             return None;
         }
         let pairs = form_dynamic_list_std_attribute_pairs(kind)?;
-        if !form_object_refs_contain(object_refs, object_ref_index, main_table) {
+        if !form_object_refs_contain(object_refs, object_ref_index, &base_table) {
             return None;
         }
         universe = BTreeSet::new();
         let english_script =
             declarations.is_some_and(MetadataFieldDeclarationIndex::english_script);
         for (ru, en) in
-            form_dynamic_list_declared_std_attribute_pairs(pairs, main_table, declarations)
+            form_dynamic_list_declared_std_attribute_pairs(pairs, &base_table, declarations)
         {
             if !english_script {
                 universe.insert((*ru).to_string());
@@ -7493,7 +8370,7 @@ pub(super) fn form_dynamic_list_use_always_universe(
             universe.insert((*en).to_string());
         }
         universe.extend(form_dynamic_list_main_table_children(
-            main_table,
+            &base_table,
             object_refs,
             FORM_DYNAMIC_LIST_MAIN_TABLE_CHILD_KINDS,
             object_ref_index,
@@ -7503,7 +8380,7 @@ pub(super) fn form_dynamic_list_use_always_universe(
         // common attributes this reader cannot decode admits all of their
         // names, as it did before it could read the content at all.
         let carried = |name: &&str| {
-            form_dynamic_list_table_carries_common_attribute(declarations, main_table, name)
+            form_dynamic_list_table_carries_common_attribute(declarations, &base_table, name)
         };
         match FormObjectRefIndex::of(object_ref_index, object_refs) {
             Some(index) => universe.extend(
@@ -7536,6 +8413,43 @@ pub(super) fn form_dynamic_list_use_always_universe(
         universe.extend(form_dynamic_list_calculated_field_data_paths(
             server_state_xml,
         ));
+        let renames = form_dynamic_list_dataset_field_renames(server_state_xml);
+        let pre_rename_universe = universe.clone();
+        let mut consumed_sources = Vec::<String>::new();
+        for (data_path, source_field) in renames {
+            let mut matched = false;
+            universe.retain(|existing| {
+                if form_data_path_name_eq_ignore_case(existing, &source_field) {
+                    matched = true;
+                    false
+                } else {
+                    true
+                }
+            });
+            if matched {
+                consumed_sources.push(source_field);
+                universe.insert(data_path);
+                continue;
+            }
+            // When a manual query projects an alias whose name collides with a
+            // field already provided by the main table (e.g. `Контрагент`), DCS
+            // auto-suffixes the duplicate column (`Контрагент1`). Our set
+            // deduplicated the two identical names before renames, so if an
+            // earlier rename consumed `<Base>`, a numbered sibling `<Base><N>`
+            // resolves to that duplicate column and introduces its `dataPath`.
+            let trimmed_base = source_field.trim_end_matches(|c: char| c.is_ascii_digit());
+            if !trimmed_base.is_empty()
+                && trimmed_base.len() < source_field.len()
+                && pre_rename_universe
+                    .iter()
+                    .any(|existing| form_data_path_name_eq_ignore_case(existing, trimmed_base))
+                && consumed_sources
+                    .iter()
+                    .any(|consumed| form_data_path_name_eq_ignore_case(consumed, trimmed_base))
+            {
+                universe.insert(data_path);
+            }
+        }
     }
     if let (Some(main_table), Some(declarations)) = (settings.main_table.as_deref(), declarations) {
         universe.retain(|field| !declarations.field_uses_password_mode(main_table, field));
@@ -7547,6 +8461,388 @@ pub(super) fn form_dynamic_list_use_always_universe(
 /// field that table declares. Only paths and aliases parsed from the final
 /// select participate; temporary tables, subqueries and shadowed aliases are
 /// therefore outside this test rather than guessed from a text-wide map.
+fn form_query_table_field_is_undeclared(
+    table: &str,
+    field: &str,
+    declarations: &MetadataFieldDeclarationIndex,
+) -> bool {
+    if table.matches('.').count() != 1 {
+        return false;
+    }
+    let Some((kind, _)) = table.split_once('.') else {
+        return false;
+    };
+    if !matches!(kind, "Catalog" | "Document" | "InformationRegister") {
+        return false;
+    }
+    if matches!(
+        field.to_uppercase().as_str(),
+        "ПРЕДСТАВЛЕНИЕ" | "PRESENTATION"
+    ) {
+        return false;
+    }
+    if kind == "InformationRegister"
+        && matches!(
+            field.to_uppercase().as_str(),
+            "МОМЕНТВРЕМЕНИ" | "POINTINTIME"
+        )
+    {
+        return false;
+    }
+    if let Some(pairs) = form_dynamic_list_std_attribute_pairs(kind)
+        && let Some((_, english)) = pairs.iter().find(|(russian, english)| {
+            form_data_path_name_eq_ignore_case(russian, field)
+                || form_data_path_name_eq_ignore_case(english, field)
+        })
+    {
+        return declarations
+            .table(table)
+            .is_some_and(|declared| !declared.declares(english));
+    }
+    if declarations
+        .common_attribute(field)
+        .is_some_and(|content| content.covers(table))
+    {
+        return false;
+    }
+    declarations.declares_data_field(table, field) == Some(false)
+}
+
+/// Whether any `<alias>.<field>` reference across any batch of `query_text`
+/// (including `ON` and `WHERE` clauses, not only the final `SELECT` list)
+/// addresses a field that the bound metadata table does not declare.
+fn form_dynamic_list_query_uses_undeclared_field(
+    query_text: &str,
+    declarations: Option<&MetadataFieldDeclarationIndex>,
+) -> bool {
+    let Some(declarations) = declarations else {
+        return false;
+    };
+    let tokens = tokenize_1c_query(query_text);
+    for batch in split_1c_query_batches(&tokens) {
+        let mut sources: BTreeMap<String, Option<String>> = BTreeMap::new();
+        for (index, token) in batch.iter().enumerate() {
+            if !is_1c_query_keyword(token, Q_AS) {
+                continue;
+            }
+            let Some(alias) = batch.get(index + 1) else {
+                continue;
+            };
+            if !is_1c_query_ident(alias) {
+                continue;
+            }
+            let alias_key = alias.to_lowercase();
+            let table = (|| {
+                let (Some(name), Some(dot), Some(kind)) = (
+                    index.checked_sub(1).and_then(|at| batch.get(at)),
+                    index.checked_sub(2).and_then(|at| batch.get(at)),
+                    index.checked_sub(3).and_then(|at| batch.get(at)),
+                ) else {
+                    return None;
+                };
+                if dot != "." || !is_1c_query_ident(name) || !is_1c_query_ident(kind) {
+                    return None;
+                }
+                if index
+                    .checked_sub(4)
+                    .and_then(|at| batch.get(at))
+                    .map(String::as_str)
+                    == Some(".")
+                {
+                    return None;
+                }
+                let kind_upper = kind.to_uppercase();
+                let kind = Q_RU_SOURCE_KINDS
+                    .iter()
+                    .find_map(|(ru, en)| (*ru == kind_upper).then_some(*en))?;
+                Some(format!("{kind}.{name}"))
+            })();
+            match sources.entry(alias_key) {
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    slot.insert(table);
+                }
+                std::collections::btree_map::Entry::Occupied(mut slot) => {
+                    if *slot.get() != table {
+                        slot.insert(None);
+                    }
+                }
+            }
+        }
+        if sources.is_empty() {
+            continue;
+        }
+        for (index, window) in batch.windows(3).enumerate() {
+            if window[1] != "." || !is_1c_query_ident(&window[0]) || !is_1c_query_ident(&window[2])
+            {
+                continue;
+            }
+            if index
+                .checked_sub(1)
+                .and_then(|at| batch.get(at))
+                .is_some_and(|prev| {
+                    prev == "."
+                        || is_1c_query_keyword(prev, Q_FROM)
+                        || is_1c_query_keyword(prev, Q_JOIN)
+                })
+            {
+                continue;
+            }
+            // A metadata table name like `Документ.Foo` inside `ТИП(...)`,
+            // `ЗНАЧЕНИЕ(...)`, or a `FROM`/`JOIN` clause is not a field access
+            // even if a query source was aliased to the kind keyword (`КАК Документ`).
+            let head_upper = window[0].to_uppercase();
+            if Q_RU_SOURCE_KINDS.iter().any(|(ru, _)| *ru == head_upper)
+                && (index
+                    .checked_sub(1)
+                    .and_then(|at| batch.get(at))
+                    .map(String::as_str)
+                    == Some("(")
+                    || batch.get(index + 3).is_some_and(|next| {
+                        next == "." || is_1c_query_keyword(next, Q_AS)
+                    }))
+            {
+                continue;
+            }
+            if batch.get(index + 3).map(String::as_str) == Some("(") {
+                continue;
+            }
+            let Some(Some(table)) = sources.get(&window[0].to_lowercase()) else {
+                continue;
+            };
+            if form_query_table_field_is_undeclared(table, &window[2], declarations) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Whether any batch of `query_text` groups (`СГРУППИРОВАТЬ ПО` / `GROUP BY`)
+/// directly by an unlimited-length string (`String(0)`) or `ValueStorage`
+/// field without wrapping it in `ВЫРАЗИТЬ(...)` / `CAST(...)`.
+///
+/// The 1C query compiler rejects grouping by unlimited-length fields, so the
+/// dynamic list resolves no fields at all and marks every path with `~`.
+fn form_dynamic_list_query_groups_by_ungroupable_field(
+    query_text: &str,
+    declarations: Option<&MetadataFieldDeclarationIndex>,
+) -> bool {
+    let Some(declarations) = declarations else {
+        return false;
+    };
+    let tokens = tokenize_1c_query(query_text);
+    for batch in split_1c_query_batches(&tokens) {
+        let mut sources: BTreeMap<String, Option<String>> = BTreeMap::new();
+        for (index, token) in batch.iter().enumerate() {
+            if !is_1c_query_keyword(token, Q_AS) {
+                continue;
+            }
+            let Some(alias) = batch.get(index + 1) else {
+                continue;
+            };
+            if !is_1c_query_ident(alias) {
+                continue;
+            }
+            let alias_key = alias.to_lowercase();
+            let table = (|| {
+                let (Some(name), Some(dot), Some(kind)) = (
+                    index.checked_sub(1).and_then(|at| batch.get(at)),
+                    index.checked_sub(2).and_then(|at| batch.get(at)),
+                    index.checked_sub(3).and_then(|at| batch.get(at)),
+                ) else {
+                    return None;
+                };
+                if dot != "." || !is_1c_query_ident(name) || !is_1c_query_ident(kind) {
+                    return None;
+                }
+                if index
+                    .checked_sub(4)
+                    .and_then(|at| batch.get(at))
+                    .map(String::as_str)
+                    == Some(".")
+                {
+                    return None;
+                }
+                let kind_upper = kind.to_uppercase();
+                let kind = Q_RU_SOURCE_KINDS
+                    .iter()
+                    .find_map(|(ru, en)| (*ru == kind_upper).then_some(*en))?;
+                Some(format!("{kind}.{name}"))
+            })();
+            match sources.entry(alias_key) {
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    slot.insert(table);
+                }
+                std::collections::btree_map::Entry::Occupied(mut slot) => {
+                    if *slot.get() != table {
+                        slot.insert(None);
+                    }
+                }
+            }
+        }
+        if sources.is_empty() {
+            continue;
+        }
+        let mut i = 0usize;
+        while i + 1 < batch.len() {
+            let cur = batch[i].to_uppercase();
+            let next = batch[i + 1].to_uppercase();
+            let is_group_by = (cur == "СГРУППИРОВАТЬ" && next == "ПО")
+                || (cur == "GROUP" && next == "BY");
+            if !is_group_by {
+                i += 1;
+                continue;
+            }
+            i += 2;
+            let mut paren_depth = 0usize;
+            let mut cast_depth: Option<usize> = None;
+            while i < batch.len() {
+                let tok = batch[i].as_str();
+                if tok == "(" {
+                    paren_depth += 1;
+                    i += 1;
+                    continue;
+                }
+                if tok == ")" {
+                    if paren_depth > 0 {
+                        paren_depth -= 1;
+                    }
+                    if cast_depth.is_some_and(|depth| paren_depth < depth) {
+                        cast_depth = None;
+                    }
+                    i += 1;
+                    continue;
+                }
+                let upper = tok.to_uppercase();
+                if paren_depth == 0
+                    && matches!(
+                        upper.as_str(),
+                        "ИМЕЮЩИЕ"
+                            | "HAVING"
+                            | "УПОРЯДОЧИТЬ"
+                            | "ORDER"
+                            | "АВТОУПОРЯДОЧИВАНИЕ"
+                            | "AUTOORDER"
+                            | "ИТОГИ"
+                            | "TOTALS"
+                            | "ОБЪЕДИНИТЬ"
+                            | "UNION"
+                            | "ДЛЯ"
+                            | "FOR"
+                            | "ИНДЕКСИРОВАТЬ"
+                            | "INDEX"
+                            | "ПОМЕСТИТЬ"
+                            | "INTO"
+                    )
+                {
+                    break;
+                }
+                if matches!(upper.as_str(), "ВЫРАЗИТЬ" | "CAST")
+                    && batch.get(i + 1).map(String::as_str) == Some("(")
+                {
+                    if cast_depth.is_none() {
+                        cast_depth = Some(paren_depth + 1);
+                    }
+                    i += 1;
+                    continue;
+                }
+                if cast_depth.is_none()
+                    && i + 2 < batch.len()
+                    && batch[i + 1] == "."
+                    && is_1c_query_ident(&batch[i])
+                    && is_1c_query_ident(&batch[i + 2])
+                    && batch.get(i + 3).map(String::as_str) != Some(".")
+                {
+                    if let Some(Some(table)) = sources.get(&batch[i].to_lowercase())
+                        && declarations.field_is_ungroupable(table, &batch[i + 2])
+                    {
+                        return true;
+                    }
+                    i += 3;
+                    continue;
+                }
+                i += 1;
+            }
+        }
+    }
+    false
+}
+
+/// Whether a manual query whose list declares `<MainTable>` fails to read from
+/// that main table in its final `FROM` clause when every source in `FROM` is a
+/// concrete metadata table (no subqueries or temporary tables).
+fn form_dynamic_list_query_omits_main_table(
+    selection: &FormDynamicListQuerySelection,
+    main_table: &str,
+) -> bool {
+    if selection.sources.is_empty()
+        || !selection
+            .sources
+            .iter()
+            .all(|(reference, _)| reference.is_some())
+    {
+        return false;
+    }
+    let base_of = |reference: &str| -> String {
+        let mut parts = reference.split('.');
+        match (parts.next(), parts.next()) {
+            (Some(kind), Some(name)) => format!("{kind}.{name}").to_lowercase(),
+            _ => reference.to_lowercase(),
+        }
+    };
+    let expected = base_of(main_table);
+    !selection.sources.iter().any(|(reference, _)| {
+        reference
+            .as_deref()
+            .is_some_and(|src| base_of(src) == expected)
+    })
+}
+
+/// English spellings for standard attributes directly selected without an
+/// explicit `AS`/`КАК` alias (e.g. `ЗаправкиТехники.Дата` retains both `Дата`
+/// and `Date`, whereas `Ссылка КАК Ссылка` is an explicit alias and drops `Ref`).
+fn form_dynamic_list_unaliased_std_english_names(
+    selection: &FormDynamicListQuerySelection,
+    declarations: Option<&MetadataFieldDeclarationIndex>,
+) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    for (src_alias, field) in &selection.unaliased_paths {
+        let Some(table) = selection
+            .sources
+            .iter()
+            .find_map(|(reference, source_alias)| {
+                source_alias
+                    .as_deref()
+                    .is_some_and(|candidate| {
+                        form_data_path_name_eq_ignore_case(candidate, src_alias)
+                    })
+                    .then(|| reference.as_deref())
+                    .flatten()
+            })
+        else {
+            continue;
+        };
+        let mut parts = table.split('.');
+        let (Some(kind), Some(name)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        let base_table = format!("{kind}.{name}");
+        let Some(pairs) = form_dynamic_list_std_attribute_pairs(kind) else {
+            continue;
+        };
+        if let Some((_, english)) = pairs
+            .iter()
+            .find(|(ru, _)| form_data_path_name_eq_ignore_case(ru, field))
+            && declarations
+                .and_then(|d| d.table(&base_table))
+                .is_none_or(|declared| declared.declares(english))
+        {
+            names.insert((*english).to_string());
+        }
+    }
+    names
+}
+
 fn form_dynamic_list_query_selects_undeclared_field(
     selection: &FormDynamicListQuerySelection,
     declarations: Option<&MetadataFieldDeclarationIndex>,
@@ -7568,74 +8864,7 @@ fn form_dynamic_list_query_selects_undeclared_field(
         else {
             return false;
         };
-        if table.matches('.').count() != 1 {
-            return false;
-        }
-        let Some((kind, _)) = table.split_once('.') else {
-            return false;
-        };
-        // This declaration index is complete enough to reject arbitrary data
-        // fields only for catalogues and information registers. Other query
-        // sources expose fields which are not metadata children in the owner
-        // graph (journal columns and the platform's calculated record fields,
-        // among others); treating the index's silence as a denial collapsed
-        // valid list universes. Refuse the verdict for those families until
-        // their complete field model is available.
-        //
-        // Documents joined the set on ERP УХ 3.3.3.3
-        // `Documents/ПрограммаЗакупок/Forms/ФормаЧерновиков`, whose query
-        // selects `ДокументСтрокаПланаЗакупок.РегистрационныйНомер` from
-        // `Документ.СтрокаПланаЗакупок`, which declares no such field and no
-        // common attribute of that name covers it. The query therefore does
-        // not compile, the platform's available-field universe is empty, and
-        // it marks all fourteen of that list's data paths -- the only list of
-        // that tree's 776 document-sourced manual queries whose paths are
-        // marked to a one.
-        //
-        // Admitting them first marked nineteen lists the platform writes
-        // plain, every one of them through the same missing fact: the
-        // document row of `form_dynamic_list_std_attribute_pairs` did not
-        // list `ВерсияДанных`, which those lists select and the platform
-        // resolves. With that row complete the verdict agrees with the
-        // platform on all 776.
-        if !matches!(kind, "Catalog" | "Document" | "InformationRegister") {
-            return false;
-        }
-        // Presentation is a query-language field of a reference-valued row,
-        // not a child declared by the metadata owner.
-        if matches!(
-            field.to_uppercase().as_str(),
-            "ПРЕДСТАВЛЕНИЕ" | "PRESENTATION"
-        ) {
-            return false;
-        }
-        // A register row exposes its moment-in-time value through the query
-        // language although no metadata child declares it.
-        if kind == "InformationRegister"
-            && matches!(
-                field.to_uppercase().as_str(),
-                "МОМЕНТВРЕМЕНИ" | "POINTINTIME"
-            )
-        {
-            return false;
-        }
-        if let Some(pairs) = form_dynamic_list_std_attribute_pairs(kind)
-            && let Some((_, english)) = pairs.iter().find(|(russian, english)| {
-                form_data_path_name_eq_ignore_case(russian, field)
-                    || form_data_path_name_eq_ignore_case(english, field)
-            })
-        {
-            return declarations
-                .table(table)
-                .is_some_and(|declared| !declared.declares(english));
-        }
-        if declarations
-            .common_attribute(field)
-            .is_some_and(|content| content.covers(table))
-        {
-            return false;
-        }
-        declarations.declares_data_field(table, field) == Some(false)
+        form_query_table_field_is_undeclared(table, field, declarations)
     })
 }
 
@@ -7812,6 +9041,36 @@ fn form_dynamic_list_query_names_undeclared_metadata(
             return true;
         }
     }
+    // Any FROM / JOIN metadata table across any batch or subquery (not only the
+    // final SELECT) that the configuration does not declare prevents the query
+    // from compiling.
+    for index in 0..tokens.len() {
+        if !is_1c_query_keyword(&tokens[index], Q_FROM)
+            && !is_1c_query_keyword(&tokens[index], Q_JOIN)
+        {
+            continue;
+        }
+        let (Some(kind_tok), Some(dot), Some(name_tok)) = (
+            tokens.get(index + 1),
+            tokens.get(index + 2),
+            tokens.get(index + 3),
+        ) else {
+            continue;
+        };
+        if dot != "." || !is_1c_query_ident(kind_tok) || !is_1c_query_ident(name_tok) {
+            continue;
+        }
+        let kind_upper = kind_tok.to_uppercase();
+        let Some(kind) = Q_RU_SOURCE_KINDS
+            .iter()
+            .find_map(|(ru, en)| (*ru == kind_upper).then_some(*en))
+        else {
+            continue;
+        };
+        if declarations.declares_table(&format!("{kind}.{name_tok}")) == Some(false) {
+            return true;
+        }
+    }
     false
 }
 
@@ -7862,6 +9121,122 @@ fn form_query_source_tables_by_alias(tokens: &[String]) -> BTreeMap<String, Stri
         sources.insert(alias.to_lowercase(), format!("{kind}.{name}"));
     }
     sources
+}
+
+/// Whether the final query batch of a manual dynamic-list query references
+/// `<main_table_alias>.<field_ru>` in its own outer scope outside the `SELECT`
+/// projection (for example, in `WHERE NOT <alias>.ЭтоГруппа`).
+///
+/// The platform keeps an unselected automatic `MainTable` standard attribute's
+/// remembered Russian name in `<UseAlways>` when the query never touches it
+/// (e.g. `Catalogs/Гостиницы/Forms/ФормаСписка`), and promotes it to canonical
+/// English when the final batch references it through the `MainTable` alias
+/// outside the projection (e.g. `DataProcessors/бит_ЗаполнениеВнешнейБазыДанных`).
+fn form_dynamic_list_query_references_main_table_field_outside_projection(
+    query_text: &str,
+    main_table: &str,
+    field_ru: &str,
+) -> bool {
+    let tokens = tokenize_1c_query(query_text);
+    let batches = split_1c_query_batches(&tokens);
+    let Some(batch) = batches
+        .iter()
+        .rev()
+        .find(|batch| !is_1c_query_temp_batch(batch))
+    else {
+        return false;
+    };
+    let base_table = match main_table.splitn(3, '.').collect::<Vec<_>>().as_slice() {
+        [kind, name, _virtual_table] => format!("{kind}.{name}"),
+        _ => main_table.to_string(),
+    };
+    let mut outer_tokens = Vec::with_capacity(batch.len());
+    let mut outer_mask = Vec::with_capacity(batch.len());
+    let mut depth = 0usize;
+    let mut subquery_depths = Vec::<usize>::new();
+    for (index, token) in batch.iter().enumerate() {
+        if token == "(" {
+            depth += 1;
+            if batch
+                .get(index + 1)
+                .is_some_and(|next| is_1c_query_keyword(next, Q_SELECT))
+            {
+                subquery_depths.push(depth);
+            }
+        }
+        let in_outer = subquery_depths.is_empty();
+        outer_mask.push(in_outer);
+        if in_outer {
+            outer_tokens.push(token.clone());
+        }
+        if token == ")" {
+            if subquery_depths.last() == Some(&depth) {
+                subquery_depths.pop();
+            }
+            depth = depth.saturating_sub(1);
+        }
+    }
+    let main_table_aliases: BTreeSet<String> = form_query_source_tables_by_alias(&outer_tokens)
+        .into_iter()
+        .filter_map(|(alias, table)| {
+            (form_data_path_name_eq_ignore_case(&table, main_table)
+                || form_data_path_name_eq_ignore_case(&table, &base_table))
+            .then_some(alias)
+        })
+        .collect();
+    if main_table_aliases.is_empty() {
+        return false;
+    }
+    let mut in_projection = false;
+    let mut paren_depth = 0usize;
+    for index in 0..batch.len() {
+        let token = &batch[index];
+        if !outer_mask[index] {
+            continue;
+        }
+        if token == "(" {
+            paren_depth += 1;
+            continue;
+        }
+        if token == ")" {
+            paren_depth = paren_depth.saturating_sub(1);
+            continue;
+        }
+        if paren_depth == 0 {
+            if is_1c_query_keyword(token, Q_SELECT) {
+                in_projection = true;
+                continue;
+            }
+            if is_1c_query_keyword(token, Q_FROM) {
+                in_projection = false;
+                continue;
+            }
+        }
+        if in_projection || !is_1c_query_ident(token) {
+            continue;
+        }
+        let prev_is_dot = index
+            .checked_sub(1)
+            .and_then(|prev| batch.get(prev))
+            .map(String::as_str)
+            == Some(".");
+        if prev_is_dot {
+            continue;
+        }
+        if !main_table_aliases.contains(&token.to_lowercase()) {
+            continue;
+        }
+        let (Some(dot), Some(member)) = (batch.get(index + 1), batch.get(index + 2)) else {
+            continue;
+        };
+        if dot == "."
+            && is_1c_query_ident(member)
+            && form_data_path_name_eq_ignore_case(member, field_ru)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Whether the query dereferences a member through a field whose one declared
@@ -8001,6 +9376,66 @@ fn form_dynamic_list_calculated_field_data_paths(server_state_xml: &str) -> Vec<
         names.push(path_body[..end].to_string());
     }
     names
+}
+
+/// All top-level `<dcssch:dataPath>` names explicitly declared by
+/// `<Field xsi:type="dcssch:DataSetFieldField">` entries in `ServerState`.
+fn form_dynamic_list_dataset_field_data_paths(server_state_xml: &str) -> Vec<String> {
+    const MARKER: &str = r#"<Field xsi:type="dcssch:DataSetFieldField">"#;
+    let mut paths = Vec::new();
+    let mut rest = server_state_xml;
+    while let Some(start) = rest.find(MARKER) {
+        rest = &rest[start + MARKER.len()..];
+        let Some(end_field) = rest.find("</Field>") else {
+            break;
+        };
+        let block = &rest[..end_field];
+        rest = &rest[end_field + "</Field>".len()..];
+        if let Some(data_path) = block
+            .split_once("<dcssch:dataPath>")
+            .and_then(|(_, tail)| tail.split_once("</dcssch:dataPath>"))
+            .map(|(v, _)| v.trim())
+            && !data_path.is_empty()
+            && !data_path.contains('.')
+        {
+            paths.push(data_path.to_string());
+        }
+    }
+    paths
+}
+
+/// `(dataPath, field)` renames declared by `<Field xsi:type="dcssch:DataSetFieldField">`
+/// entries of a normalized `ServerState` fragment where `dataPath != field`.
+fn form_dynamic_list_dataset_field_renames(server_state_xml: &str) -> Vec<(String, String)> {
+    const MARKER: &str = r#"<Field xsi:type="dcssch:DataSetFieldField">"#;
+    let mut renames = Vec::new();
+    let mut rest = server_state_xml;
+    while let Some(start) = rest.find(MARKER) {
+        rest = &rest[start + MARKER.len()..];
+        let Some(end_field) = rest.find("</Field>") else {
+            break;
+        };
+        let block = &rest[..end_field];
+        rest = &rest[end_field + "</Field>".len()..];
+        let data_path = block
+            .split_once("<dcssch:dataPath>")
+            .and_then(|(_, tail)| tail.split_once("</dcssch:dataPath>"))
+            .map(|(v, _)| v.trim());
+        let field = block
+            .split_once("<dcssch:field>")
+            .and_then(|(_, tail)| tail.split_once("</dcssch:field>"))
+            .map(|(v, _)| v.trim());
+        if let (Some(data_path), Some(field)) = (data_path, field)
+            && !data_path.is_empty()
+            && !field.is_empty()
+            && !data_path.contains('.')
+            && !field.contains('.')
+            && !form_data_path_name_eq_ignore_case(data_path, field)
+        {
+            renames.push((data_path.to_string(), field.to_string()));
+        }
+    }
+    renames
 }
 
 /// Child kinds whose names are addressable as fields of a dynamic list's main
@@ -8339,7 +9774,23 @@ fn form_dynamic_list_main_table_auto_fields(
         {
             continue;
         }
-        fields.insert(name);
+        fields.insert(name.clone());
+        // An automatic main-table standard attribute that the query did not
+        // override with an explicit `AS`/`КАК` alias retains its English name
+        // alongside the Russian one (e.g. `Recorder` on a register list whose
+        // query omits `Регистратор`). Explicit `Ссылка КАК Ссылка` suppresses
+        // the English twin so `~Список.Ref` stays marked.
+        if !english_script
+            && !selection
+                .explicit_as_aliases
+                .iter()
+                .any(|explicit| form_data_path_name_eq_ignore_case(explicit, &name))
+            && let Some((_, en)) = pairs
+                .iter()
+                .find(|(ru, _)| form_data_path_name_eq_ignore_case(ru, &name))
+        {
+            fields.insert((*en).to_string());
+        }
     }
     Some(fields)
 }
@@ -8411,9 +9862,124 @@ mod reference_alias_tests {
             assert!(fields.contains(description));
         }
     }
+
+    #[test]
+    fn dynamic_list_query_validation_handles_presentation_join_fields_batch_tables_and_aliases() {
+        let declarations = MetadataFieldDeclarationIndex::default()
+            .with_declared_table("Catalog.Users")
+            .with_data_fields("Catalog.Users", &["Name"])
+            .with_declared_table("InformationRegister.Statuses")
+            .with_data_fields("InformationRegister.Statuses", &["Объект", "Статус"])
+            .with_declared_table("Document.Orders")
+            .with_data_fields("Document.Orders", &["Организация"]);
+
+        // 1. Presentation / Представление on a reference owner is built-in.
+        assert_eq!(
+            form_metadata_owner_declares_direct_member(
+                "Catalog.Users",
+                "Представление",
+                Some(&declarations)
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            form_metadata_owner_declares_direct_member(
+                "Catalog.Users",
+                "Presentation",
+                Some(&declarations)
+            ),
+            Some(true)
+        );
+
+        // 2. Undeclared table in an earlier temp-table batch invalidates the query.
+        let batch_query = "ВЫБРАТЬ Т.Ссылка ПОМЕСТИТЬ ВТ ИЗ РегистрСведений.НетТакой КАК Т ; \
+                           ВЫБРАТЬ Д.Ссылка ИЗ Документ.Orders КАК Д";
+        assert!(form_dynamic_list_query_names_undeclared_metadata(
+            batch_query,
+            Some(&declarations)
+        ));
+
+        // 3. Undeclared field in JOIN ON invalidates the query.
+        let bad_join = "ВЫБРАТЬ Д.Ссылка ИЗ Документ.Orders КАК Д \
+                        ЛЕВОЕ СОЕДИНЕНИЕ РегистрСведений.Statuses КАК С \
+                        ПО Д.Ссылка = С.Объект И С.ВидСтатуса = 1";
+        assert!(form_dynamic_list_query_uses_undeclared_field(
+            bad_join,
+            Some(&declarations)
+        ));
+
+        // 3b. GROUP BY unlimited-length string invalidates unless wrapped in ВЫРАЗИТЬ/CAST.
+        let declarations_with_memo = declarations
+            .clone()
+            .with_ungroupable_field("Document.Orders", "Комментарий");
+        let bad_group_by = "ВЫБРАТЬ Д.Ссылка, Д.Комментарий ИЗ Документ.Orders КАК Д \
+                            СГРУППИРОВАТЬ ПО Д.Ссылка, Д.Комментарий";
+        assert!(form_dynamic_list_query_groups_by_ungroupable_field(
+            bad_group_by,
+            Some(&declarations_with_memo)
+        ));
+        let cast_group_by = "ВЫБРАТЬ Д.Ссылка, ВЫРАЗИТЬ(Д.Комментарий КАК СТРОКА(200)) \
+                             ИЗ Документ.Orders КАК Д \
+                             СГРУППИРОВАТЬ ПО Д.Ссылка, ВЫРАЗИТЬ(Д.Комментарий КАК СТРОКА(200))";
+        assert!(!form_dynamic_list_query_groups_by_ungroupable_field(
+            cast_group_by,
+            Some(&declarations_with_memo)
+        ));
+
+        // 4. MainTable omitted from concrete FROM sources invalidates the query.
+        let wrong_from = "ВЫБРАТЬ С.Объект ИЗ РегистрСведений.Statuses КАК С";
+        let sel_wrong = parse_form_dynamic_list_query_selection(wrong_from).unwrap();
+        assert!(form_dynamic_list_query_omits_main_table(
+            &sel_wrong,
+            "Document.Orders"
+        ));
+
+        // 5. Unaliased standard attribute retains English name; explicit КАК drops it.
+        let unaliased = "ВЫБРАТЬ Д.Ссылка, Д.Дата ИЗ Документ.Orders КАК Д";
+        let sel_unaliased = parse_form_dynamic_list_query_selection(unaliased).unwrap();
+        let eng = form_dynamic_list_unaliased_std_english_names(&sel_unaliased, Some(&declarations));
+        assert!(eng.contains("Ref"));
+        assert!(eng.contains("Date"));
+
+        let aliased = "ВЫБРАТЬ Д.Ссылка КАК Ссылка ИЗ Документ.Orders КАК Д";
+        let sel_aliased = parse_form_dynamic_list_query_selection(aliased).unwrap();
+        let eng_aliased =
+            form_dynamic_list_unaliased_std_english_names(&sel_aliased, Some(&declarations));
+        assert!(!eng_aliased.contains("Ref"));
+        let auto_aliased = form_dynamic_list_main_table_auto_fields(
+            "Document.Orders",
+            &sel_aliased,
+            &BTreeMap::new(),
+            Some(&declarations),
+            None,
+        )
+        .unwrap();
+        assert!(!auto_aliased.contains("Ref"));
+        assert!(auto_aliased.contains("Date"));
+
+        // 6. DataSetFieldField rename replaces source field with dataPath.
+        let server_state = r#"<Field xsi:type="dcssch:DataSetFieldField">
+            <dcssch:dataPath>БанковскийСчет</dcssch:dataPath>
+            <dcssch:field>БанковскийСчетОрганизация</dcssch:field>
+        </Field>"#;
+        assert_eq!(
+            form_dynamic_list_dataset_field_renames(server_state),
+            vec![(
+                "БанковскийСчет".to_string(),
+                "БанковскийСчетОрганизация".to_string()
+            )]
+        );
+    }
 }
 
 /// What the final `SELECT` of a dynamic-list query names, read with the query
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub(super) struct FormDynamicListQueryProjectionItem {
+    pub(super) output_name: String,
+    pub(super) explicit_as: bool,
+    pub(super) source_field: Option<String>,
+}
+
 /// language's own naming rules rather than a text scan.
 #[derive(Debug, Default, Clone, Eq, PartialEq)]
 pub(super) struct FormDynamicListQuerySelection {
@@ -8434,6 +10000,15 @@ pub(super) struct FormDynamicListQuerySelection {
     /// `(source alias, field) -> result column name` for every plain
     /// two-segment selection path.
     pub(super) paths: BTreeMap<(String, String), String>,
+    /// `(source alias, field)` for plain selection items written without an
+    /// explicit `AS`/`КАК` alias.
+    pub(super) unaliased_paths: Vec<(String, String)>,
+    /// Result column names introduced by an explicit `AS`/`КАК` alias.
+    pub(super) explicit_as_aliases: BTreeSet<String>,
+    /// Top-level projection items in SELECT order.
+    pub(super) ordered_projection: Vec<FormDynamicListQueryProjectionItem>,
+    /// True if any top-level projection item could not be named cleanly.
+    pub(super) has_unknown_projection_item: bool,
 }
 
 fn is_1c_query_ident(token: &str) -> bool {
@@ -8985,6 +10560,13 @@ pub(super) fn parse_form_dynamic_list_query_selection(
                     && is_1c_query_ident(&item[2]) =>
             {
                 selection.aliases.insert(item[2].clone());
+                selection
+                    .ordered_projection
+                    .push(FormDynamicListQueryProjectionItem {
+                        output_name: item[2].clone(),
+                        explicit_as: false,
+                        source_field: None,
+                    });
             }
             Some(alias) if alias == "*" => {
                 let qualifier = (item.len() == 3 && item[1] == "." && is_1c_query_ident(&item[0]))
@@ -8993,23 +10575,43 @@ pub(super) fn parse_form_dynamic_list_query_selection(
             }
             Some(alias) => {
                 selection.aliases.insert(alias.clone());
-                let expression =
-                    if item.len() >= 2 && is_1c_query_keyword(&item[item.len() - 2], Q_AS) {
-                        &item[..item.len() - 2]
-                    } else {
-                        &item[..]
-                    };
+                let has_explicit_as =
+                    item.len() >= 2 && is_1c_query_keyword(&item[item.len() - 2], Q_AS);
+                if has_explicit_as {
+                    selection.explicit_as_aliases.insert(alias.clone());
+                }
+                let expression = if has_explicit_as {
+                    &item[..item.len() - 2]
+                } else {
+                    &item[..]
+                };
+                let mut source_field = None;
                 if expression.len() == 3
                     && expression[1] == "."
                     && is_1c_query_ident(&expression[0])
                     && is_1c_query_ident(&expression[2])
                 {
+                    if !has_explicit_as {
+                        selection
+                            .unaliased_paths
+                            .push((expression[0].clone(), expression[2].clone()));
+                    }
+                    source_field = Some(expression[2].clone());
                     selection
                         .paths
-                        .insert((expression[0].clone(), expression[2].clone()), alias);
+                        .insert((expression[0].clone(), expression[2].clone()), alias.clone());
                 }
+                selection
+                    .ordered_projection
+                    .push(FormDynamicListQueryProjectionItem {
+                        output_name: alias,
+                        explicit_as: has_explicit_as,
+                        source_field,
+                    });
             }
-            None => {}
+            None => {
+                selection.has_unknown_projection_item = true;
+            }
         }
     }
     // FROM sources of this select.
@@ -9040,10 +10642,32 @@ pub(super) fn parse_form_dynamic_list_query_selection(
         let mut parts = Vec::new();
         let mut current = Vec::new();
         let mut depth = 0i64;
-        for token in &clause {
+        // A query-extension brace group at FROM level that opens with a join
+        // keyword (`{ВНУТРЕННЕЕ СОЕДИНЕНИЕ ... ПО ...}`) is an ordinary join of
+        // the enclosing selection: its braces are transparent to the source
+        // split. Every other brace group stays opaque.
+        let mut brace_is_join_group: Vec<bool> = Vec::new();
+        for (token_index, token) in clause.iter().enumerate() {
             match token.as_str() {
-                "(" | "{" => depth += 1,
-                ")" | "}" => depth -= 1,
+                "{" => {
+                    let join_group = depth == 0
+                        && clause
+                            .get(token_index + 1)
+                            .is_some_and(|next| is_1c_query_keyword(next, Q_JOIN));
+                    brace_is_join_group.push(join_group);
+                    if join_group {
+                        continue;
+                    }
+                    depth += 1;
+                }
+                "}" => {
+                    if brace_is_join_group.pop() == Some(true) {
+                        continue;
+                    }
+                    depth -= 1;
+                }
+                "(" => depth += 1,
+                ")" => depth -= 1,
                 _ => {}
             }
             if depth == 0 && (is_1c_query_keyword(token, Q_JOIN) || token == ",") {
@@ -9192,6 +10816,7 @@ pub(super) fn parse_form_dynamic_list_key_type(field: &str) -> Option<&'static s
     match parse_form_setting_number(field)?.as_str() {
         "1" => Some("FieldValue"),
         "2" => Some("RowKey"),
+        "3" => Some("RowNumber"),
         _ => None,
     }
 }
@@ -9965,48 +11590,71 @@ fn rewrite_dcs_core_item_open_tag(tag: &str) -> String {
     format!("<dcscor:item{attrs}>")
 }
 
-/// Prefix the `parameter` and `value` children, resolving any locally declared
-/// namespace alias on `value` back to the document prefix.
+/// Prefix every element inside `<item xmlns="...core">` that inherits the
+/// default `dcscor` namespace (such as `parameter`, `value`, `field`,
+/// `linkItem`), stopping whenever a nested element declares its own default
+/// `xmlns="..."`, and resolving any locally declared namespace alias on
+/// `value` back to the document prefix.
 fn rewrite_dcs_core_item_body(body: &str) -> String {
-    let mut out = body
-        .replace("<parameter>", "<dcscor:parameter>")
-        .replace("</parameter>", "</dcscor:parameter>")
-        .replace("<parameter/>", "<dcscor:parameter/>")
-        .replace("</value>", "</dcscor:value>");
-    out = rewrite_dcs_core_value_tags(&out);
-    out
-}
-
-fn rewrite_dcs_core_value_tags(body: &str) -> String {
-    let mut out = String::with_capacity(body.len());
+    let mut out = String::with_capacity(body.len() + 32);
     let mut cursor = 0usize;
-    while let Some(relative) = body[cursor..].find("<value") {
-        let start = cursor + relative;
-        let after = start + "<value".len();
-        // `<valueSomething>` is a different element; only a delimiter may follow.
-        if !body[after..]
-            .chars()
-            .next()
-            .is_some_and(|c| c == '>' || c == '/' || c.is_whitespace())
-        {
-            out.push_str(&body[cursor..after]);
-            cursor = after;
+    let mut foreign_default_depth = 0usize;
+    while let Some(rel) = body[cursor..].find('<') {
+        let start = cursor + rel;
+        out.push_str(&body[cursor..start]);
+        let Some(end_rel) = body[start..].find('>') else {
+            out.push_str(&body[start..]);
+            return out;
+        };
+        let end = start + end_rel + 1;
+        let tag = &body[start..end];
+        if tag.starts_with("<!") || tag.starts_with("<?") {
+            out.push_str(tag);
+            cursor = end;
             continue;
         }
-        let Some(end) = body[start..].find('>').map(|i| start + i + 1) else {
-            break;
-        };
-        out.push_str(&body[cursor..start]);
-        let attrs = body[after..end - 1].to_string();
-        let self_closing = attrs.ends_with('/');
-        let attrs = attrs.trim_end_matches('/');
-        out.push_str("<dcscor:value");
-        out.push_str(&rewrite_local_namespace_alias(attrs));
-        out.push_str(if self_closing { "/>" } else { ">" });
+        if let Some(close_name) = tag.strip_prefix("</").and_then(|s| s.strip_suffix('>')) {
+            let trimmed = close_name.trim();
+            if foreign_default_depth > 0 {
+                foreign_default_depth -= 1;
+                out.push_str(tag);
+            } else if !trimmed.is_empty() && !trimmed.contains(':') {
+                out.push_str("</dcscor:");
+                out.push_str(trimmed);
+                out.push('>');
+            } else {
+                out.push_str(tag);
+            }
+            cursor = end;
+            continue;
+        }
+        let inner = &tag[1..tag.len() - 1];
+        let self_closing = inner.ends_with('/');
+        let inner = inner.trim_end_matches('/');
+        let name_end = inner
+            .find(|c: char| c.is_ascii_whitespace())
+            .unwrap_or(inner.len());
+        let name = &inner[..name_end];
+        let attrs = &inner[name_end..];
+        let declares_foreign_default = attrs.contains(" xmlns=");
+        if foreign_default_depth > 0 || declares_foreign_default {
+            if !self_closing {
+                foreign_default_depth += 1;
+            }
+            out.push_str(tag);
+        } else if !name.is_empty() && !name.contains(':') {
+            out.push_str("<dcscor:");
+            out.push_str(name);
+            if name == "value" {
+                out.push_str(&rewrite_local_namespace_alias(attrs));
+            } else {
+                out.push_str(attrs);
+            }
+            out.push_str(if self_closing { "/>" } else { ">" });
+        } else {
+            out.push_str(tag);
+        }
         cursor = end;
-    }
-    if cursor == 0 {
-        return body.to_string();
     }
     out.push_str(&body[cursor..]);
     out
@@ -10224,6 +11872,85 @@ pub(super) fn parse_form_main_table_ref(
     })
 }
 
+/// V63/V68 on 8.3.27.2490 and 8.5.1.1343: an unresolved metadata reference
+/// stored in this typed pair with category 1 survives as `1:<UUID>` in
+/// native XML. Keep its lexical representation separate from the named table.
+fn opaque_form_main_table_xml(field: &str, category: Option<&str>) -> Option<String> {
+    if category != Some("1") {
+        return None;
+    }
+    let fields = split_1c_braced_fields(field.trim(), 0)?;
+    if fields.len() != 3
+        || fields[0].trim() != "\"#\""
+        || !fields[1]
+            .trim()
+            .eq_ignore_ascii_case(FORM_METADATA_OBJECT_REFERENCE_TYPE_UUID)
+    {
+        return None;
+    }
+    let raw = fields[2].trim();
+    let uuid = uuid::Uuid::parse_str(raw).ok()?;
+    if uuid.is_nil() || !uuid.hyphenated().to_string().eq_ignore_ascii_case(raw) {
+        return None;
+    }
+    Some(format!("1:{uuid}"))
+}
+
+#[cfg(test)]
+#[test]
+fn raw_category_one_form_main_table_is_rendered_only_for_measured_typed_slot() {
+    let matching = r##"{"#",fc01b5df-97fe-449b-83d4-218a090e681e,81ce6030-0830-41db-afc0-8340c2a6d671}"##;
+    let expected = "1:81ce6030-0830-41db-afc0-8340c2a6d671";
+    assert_eq!(
+        opaque_form_main_table_xml(matching, Some("1")).as_deref(),
+        Some(expected)
+    );
+    for category in [None, Some("0"), Some("9")] {
+        assert_eq!(opaque_form_main_table_xml(matching, category), None);
+    }
+    for invalid in [
+        r##"{"#",fc01b5df-97fe-449b-83d4-218a090e681e,00000000-0000-0000-0000-000000000000}"##,
+        r##"{"#",fc01b5df-97fe-449b-83d4-218a090e681e,not-a-uuid}"##,
+        r##"{"#",00000000-0000-0000-0000-000000000001,81ce6030-0830-41db-afc0-8340c2a6d671}"##,
+        r##"{"#",fc01b5df-97fe-449b-83d4-218a090e681e,81ce6030-0830-41db-afc0-8340c2a6d671,1}"##,
+    ] {
+        assert_eq!(opaque_form_main_table_xml(invalid, Some("1")), None);
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum FormButtonParameter {
+    MdObjectRef(String),
+    TypeDescription(Vec<ConstantValueType>),
+}
+
+pub(super) fn parse_form_button_parameter_typed(
+    field: &str,
+    object_refs: &BTreeMap<String, String>,
+    type_index: &BTreeMap<String, String>,
+) -> Option<FormButtonParameter> {
+    let fields = split_1c_braced_fields(field.trim(), 0)?;
+    if fields.len() != 3 || fields.first().map(|value| value.trim()) != Some("\"#\"") {
+        return None;
+    }
+    let type_uuid = parse_non_zero_uuid(fields.get(1)?.trim())?;
+    if type_uuid == FORM_METADATA_OBJECT_REFERENCE_TYPE_UUID {
+        let uuid = parse_non_zero_uuid(fields.get(2)?.trim())?;
+        return object_refs
+            .get(&uuid)
+            .cloned()
+            .or_else(|| crate::mssql_dump::extension::active().is_some().then_some(uuid))
+            .map(FormButtonParameter::MdObjectRef);
+    }
+    if type_uuid == FORM_TYPE_DESCRIPTION_PARAMETER_TYPE_UUID {
+        let value_types = parse_form_type_pattern(fields.get(2)?.trim(), type_index)?;
+        return Some(FormButtonParameter::TypeDescription(value_types));
+    }
+    None
+}
+
+const FORM_TYPE_DESCRIPTION_PARAMETER_TYPE_UUID: &str = "f5c65050-3bbb-11d5-b988-0050bae0a95d";
+
 /// The metadata object a command button hands its command, spelled as the
 /// typed value `{"#", <type>, <value>}` -- the same typed-value grammar the
 /// main-table slot uses -- whose value member dereferences to the reference the
@@ -10242,7 +11969,10 @@ pub(super) fn parse_form_button_parameter(
         return None;
     }
     let uuid = parse_non_zero_uuid(fields.get(2)?.trim())?;
-    object_refs.get(&uuid).cloned()
+    object_refs
+        .get(&uuid)
+        .cloned()
+        .or_else(|| crate::mssql_dump::extension::active().is_some().then_some(uuid))
 }
 
 /// The value type of a button parameter: a metadata object reference. All ten
@@ -10439,6 +12169,14 @@ fn parse_form_command_with_items(
         .and_then(|value| parse_non_zero_uuid(value.trim()))?;
     let name = parse_1c_quoted_string_with_len(fields.get(2)?.trim())?.0;
     let mut action = parse_1c_quoted_string_with_len(fields.get(8)?.trim())?.0;
+    let mut raw_call_type_code = if !action.is_empty() {
+        fields
+            .get(16)
+            .and_then(|field| field.trim().parse::<u8>().ok())
+            .filter(|code| matches!(*code, 0..=2))
+    } else {
+        None
+    };
     // A command whose own action slot is empty is bound only by its later
     // bindings, and the platform writes the first of those as the `<Action>`.
     if action.is_empty() {
@@ -10453,6 +12191,10 @@ fn parse_form_command_with_items(
                 continue;
             };
             action = extra;
+            raw_call_type_code = fields
+                .get(start + index * 2 + 1)
+                .and_then(|field| field.trim().parse::<u8>().ok())
+                .filter(|code| matches!(*code, 0..=2));
             break;
         }
     }
@@ -10516,6 +12258,7 @@ fn parse_form_command_with_items(
             .flatten(),
         action,
         call_type: None,
+        raw_call_type_code,
         representation: parse_form_command_representation(fields.get(9).copied()),
         functional_options: fields
             .get(12)
@@ -10946,6 +12689,33 @@ fn form_attribute_undeclared_standard_attributes(
     undeclared
 }
 
+/// Only a declaration-confirmed hierarchical owner supplies Parent for a
+/// CatalogRef column. Direct refs and metadata fields use their own tables.
+fn form_catalog_column_parent_types(
+    attributes: &[FormAttribute],
+    declarations: Option<&MetadataFieldDeclarationIndex>,
+) -> BTreeSet<String> {
+    let Some(declarations) = declarations else {
+        return BTreeSet::new();
+    };
+    attributes
+        .iter()
+        .flat_map(|attribute| &attribute.columns)
+        .filter_map(|column| {
+            let [ConstantValueType::Reference { reference }] = column.value_types.as_slice() else {
+                return None;
+            };
+            let owner = form_generated_owner_type_from_type_reference(reference)?;
+            (owner.family() == GeneratedMetadataOwnerFamily::Catalog
+                && owner.role() == GeneratedMetadataOwnerRole::Ref
+                && declarations
+                    .table(&owner.owner_reference())
+                    .is_some_and(|table| table.explicitly_hierarchical()))
+                .then(|| reference.clone())
+        })
+        .collect()
+}
+
 pub(super) fn form_attribute_metadata_owners_by_id(
     attributes: &[FormAttribute],
 ) -> BTreeMap<String, FormAttributeMetadataOwner> {
@@ -11202,6 +12972,10 @@ pub(super) struct FormChildItemIndexes {
 
 #[cfg(test)]
 impl FormChildItemIndexes {
+    pub(super) fn mark_form_catalog_column_parent_type_for_test(&mut self, reference: &str) {
+        self.owner_scoped_bindings.catalog_column_parent_types.insert(reference.to_owned());
+    }
+
     pub(super) fn owner_scoped_bindings_for_test(&self) -> &FormOwnerScopedBindingIndexes {
         &self.owner_scoped_bindings
     }
@@ -11299,6 +13073,8 @@ pub(super) struct FormOwnerScopedBindingIndexes {
     declared_column_types: BTreeMap<FormAttributeColumnKey, Option<String>>,
     /// Declared columns whose type lists more than one reference.
     composite_reference_columns: BTreeSet<FormAttributeColumnKey>,
+    /// CatalogRef types of declared columns with a confirmed hierarchical owner.
+    catalog_column_parent_types: BTreeSet<String>,
     /// The single reference type each *metadata* field is declared to hold,
     /// keyed by that field's uuid. Configuration-wide and shared, not form
     /// local: a chain segment that names a metadata field reaches a value of
@@ -11325,12 +13101,20 @@ pub(super) struct FormOwnerScopedBindingIndexes {
     /// starts from a form item continues in the attribute's own namespace, so
     /// the indexes it reads on the way have to be keyed by that namespace and
     /// not by the `Items.<table>.CurrentData` prefix the platform writes.
-    table_root: BTreeMap<String, FormTableChainRoot>,
+    pub(super) table_root: BTreeMap<String, FormTableChainRoot>,
     /// The settings-composer type a table item's own binding walks to, for the
     /// tables that are bound into a composer at all. The member codes a chain
     /// reads past `CurrentData` are only meaningful against the row type of
     /// that collection.
     table_settings_composer_type: BTreeMap<String, FormSettingsComposerType>,
+    /// Existing `Table` item ids whose own data-path binding slot is literally
+    /// `{0}` (unbound table). Used in CFE to preserve item-rooted physical
+    /// chains `{id, item-uuid}/{column}` rather than guessing standard names.
+    empty_binding_table_ids: BTreeSet<String>,
+    /// Unmapped manual-query SELECT projection columns keyed by
+    /// `(dynamic_list_attribute_id, inferred_column_id)`, consulted strictly as
+    /// the last fallback for button `{2,{table,item-uuid},{positive}}` paths.
+    inferred_button_columns: BTreeMap<FormAttributeColumnKey, String>,
     /// The dynamic-list columns whose field name is outside the list's
     /// resolvable-field universe. A data path onto one of them carries the
     /// platform's `~` marker, the same marker `<UseAlways>` already writes.
@@ -11367,12 +13151,16 @@ pub(super) struct FormOwnerScopedBindingIndexes {
 
 /// The attribute-namespace root a chain rooted at a form item continues from.
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct FormTableChainRoot {
-    attribute_id: String,
+pub(super) struct FormTableChainRoot {
+    pub(super) attribute_id: String,
     /// The table's own data path as the attribute spells it, e.g.
     /// `Объект.ПрочиеДоходы` — the path the additional-column declarations are
     /// keyed by.
-    attribute_path: String,
+    pub(super) attribute_path: String,
+    /// The final metadata reference reached by the table's own binding (e.g.
+    /// `Document.<Name>.TabularSection.<Section>`), when the table stands on a
+    /// metadata member.
+    pub(super) metadata_reference: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -11407,6 +13195,15 @@ fn collect_form_attribute_data_path_columns(
                 if let Some(item_id) = &field.item_id {
                     insert(item_id, &field.field);
                 }
+            }
+            for (column_id, column_name) in &settings.inferred_projection_columns {
+                owner_scoped_bindings.inferred_button_columns.insert(
+                    FormAttributeColumnKey {
+                        attribute_id: attribute.id.clone(),
+                        column_id: column_id.clone(),
+                    },
+                    column_name.clone(),
+                );
             }
         }
     }
@@ -11656,21 +13453,24 @@ pub(super) fn collect_form_item_rooted_chain_roots(
         let Some(attribute) = attribute_metadata_owners_by_id.get(attribute_id) else {
             continue;
         };
-        if let Some((_, attribute_path)) = walk_form_bound_chain_members(
-            members,
-            attribute_id,
-            attribute.exact_single_type_reference.as_deref(),
-            attribute.name.clone(),
-            attribute.name.clone(),
-            &indexes.owner_scoped_bindings,
-            object_refs,
-            false,
-        ) {
+        if let Some((_, attribute_path, metadata_reference)) =
+            walk_form_bound_chain_members_with_metadata(
+                members,
+                attribute_id,
+                attribute.exact_single_type_reference.as_deref(),
+                attribute.name.clone(),
+                attribute.name.clone(),
+                &indexes.owner_scoped_bindings,
+                object_refs,
+                false,
+            )
+        {
             table_root.insert(
                 table_id.clone(),
                 FormTableChainRoot {
                     attribute_id: attribute_id.to_string(),
                     attribute_path,
+                    metadata_reference,
                 },
             );
         }
@@ -11693,16 +13493,18 @@ pub(super) fn collect_form_item_rooted_chain_roots(
             let Some(parent_root) = table_root.get(parent_item_id) else {
                 continue;
             };
-            let Some((_, attribute_path)) = walk_form_bound_chain_members(
-                &members,
-                &parent_root.attribute_id,
-                None,
-                parent_root.attribute_path.clone(),
-                parent_root.attribute_path.clone(),
-                &indexes.owner_scoped_bindings,
-                object_refs,
-                false,
-            ) else {
+            let Some((_, attribute_path, metadata_reference)) =
+                walk_form_bound_chain_members_with_metadata(
+                    &members,
+                    &parent_root.attribute_id,
+                    None,
+                    parent_root.attribute_path.clone(),
+                    parent_root.attribute_path.clone(),
+                    &indexes.owner_scoped_bindings,
+                    object_refs,
+                    false,
+                )
+            else {
                 continue;
             };
             discovered.push((
@@ -11710,6 +13512,7 @@ pub(super) fn collect_form_item_rooted_chain_roots(
                 FormTableChainRoot {
                     attribute_id: parent_root.attribute_id.clone(),
                     attribute_path,
+                    metadata_reference,
                 },
             ));
         }
@@ -12229,13 +14032,13 @@ fn collect_form_child_item_indexes_from_field_traced(
     let revision_fields = normalize_form_item_record_revision(&split_fields);
     let raw_fields = revision_fields.as_deref().unwrap_or(&split_fields);
     let wrapper = raw_fields.first().map(|field| field.trim());
-    let conditional_table_schema =
-        wrapper.and_then(|wrapper| form_conditional_table_schema(wrapper, raw_fields));
-    let normalized_fields = conditional_table_schema.map(|schema| {
+    let conditional_prefix_slot =
+        wrapper.and_then(|wrapper| form_child_item_conditional_prefix_slot(wrapper, raw_fields));
+    let normalized_fields = conditional_prefix_slot.map(|prefix_slot| {
         raw_fields
             .iter()
             .enumerate()
-            .filter_map(|(index, field)| (index != schema.prefix_slot()).then_some(*field))
+            .filter_map(|(index, field)| (index != prefix_slot).then_some(*field))
             .collect::<Vec<_>>()
     });
     let fields = normalized_fields.as_deref().unwrap_or(&raw_fields);
@@ -12426,9 +14229,16 @@ fn collect_form_child_item_indexes_from_field_traced(
                 .table_name_by_id
                 .insert(id.to_string(), name.clone());
             if let Some(binding) = fields.get(11) {
+                let trimmed = binding.trim();
+                if trimmed == "{0}" {
+                    indexes
+                        .owner_scoped_bindings
+                        .empty_binding_table_ids
+                        .insert(id.to_string());
+                }
                 indexes
                     .table_binding_by_id
-                    .insert(id.to_string(), binding.trim().to_string());
+                    .insert(id.to_string(), trimmed.to_string());
             }
             if let Some(attribute_id) = fields.get(11).and_then(|field| {
                 parse_form_table_binding(field)
@@ -13258,26 +15068,13 @@ fn parse_form_child_item_with_metadata_owners(
             direct_discriminator,
             fields.get(9).map(|field| field.trim()),
         );
-    let field_schema_and_options = fields
-        .get(FormFieldSchema::OPTIONS_BASE_SLOT + input_field_top_level_offset)
-        .and_then(|field| {
-            let options_text = field.trim();
-            (scan_1c_braced_value(options_text, 0) == Some(options_text.len()))
-                .then(|| split_1c_braced_fields(options_text, 0))
-                .flatten()
-        })
-        .map(|options| normalize_form_property_bag_revision(&options).unwrap_or(options))
-        .and_then(|options| {
-            FormFieldSchema::from_raw_layout(
-                wrapper,
-                fields.len(),
-                tag,
-                input_field_top_level_offset,
-                direct_discriminator,
-                &options,
-            )
-            .map(|schema| (schema, options))
-        });
+    let field_schema_and_options = form_field_schema_options(
+        wrapper,
+        tag,
+        fields,
+        input_field_top_level_offset,
+        direct_discriminator,
+    );
     let spreadsheet_document_properties = field_schema_and_options
         .as_ref()
         .and_then(|(schema, options)| schema.spreadsheet_document_properties(&fields, options));
@@ -13704,6 +15501,11 @@ fn parse_form_child_item_with_metadata_owners(
         tag,
         direct_discriminator,
     );
+    let legacy_picture_decoration_hyperlink = picture_decoration_schema
+        .zip(picture_decoration_options.as_deref())
+        .and_then(|(_, options)| {
+            parse_legacy_picture_decoration_hyperlink(&split_fields, conditional_prefix_slot, options)
+        });
     let picture_decoration_properties =
         picture_decoration_schema.map(|schema| schema.properties(&fields));
     let label_field_options = (tag == "LabelField")
@@ -13853,11 +15655,9 @@ fn parse_form_child_item_with_metadata_owners(
     });
     let rows_picture =
         table_schema.and_then(|schema| parse_form_table_rows_picture(schema, &fields, object_refs));
-    // A `Button` and a `PictureField` read the very slot that already feeds
-    // their picture reference; when that slot holds an inline payload instead of
-    // a reference there is nothing for the reference resolver to return, and the
-    // element went unwritten.  The two owners spell the property differently, so
-    // each passes its own name.
+    // The inline representation holds the same picture as the reference
+    // representation, but carries its bytes in the item. Each owner names
+    // the sibling file by the property it will refer to in Form.xml.
     let embedded_picture = if tag == "Button" && form_button_layout_is_extended(fields) {
         fields
             .get(25 + button_top_level_offset)
@@ -13867,6 +15667,11 @@ fn parse_form_child_item_with_metadata_owners(
             .as_deref()
             .and_then(|options| options.get(5))
             .and_then(|field| parse_form_embedded_picture_file_name(field, "ValuesPicture"))
+    } else if popup_schema.is_some() {
+        popup_options
+            .as_deref()
+            .and_then(popup_picture_member)
+            .and_then(|field| parse_form_embedded_picture_file_name(field, "Picture"))
     } else {
         None
     };
@@ -13912,14 +15717,41 @@ fn parse_form_child_item_with_metadata_owners(
     // declares as exactly the built-in dynamic list. Two properties turn on it
     // -- the row-set commands of `<CommandSet>` and `<AllowGettingCurrentRowURL>`
     // -- so the binding is resolved once instead of twice.
-    let table_bound_to_dynamic_list = data_path_resolution.as_ref().is_some_and(|resolved| {
-        attribute_names_by_id.iter().any(|(id, name)| {
-            *name == resolved.data_path
+    let bound_dynamic_list_owner = data_path_resolution.as_ref().and_then(|resolved| {
+        attribute_names_by_id.iter().find_map(|(id, name)| {
+            (*name == resolved.data_path
                 && owner_scoped_bindings
                     .dynamic_list_attribute_ids
-                    .contains(id)
+                    .contains(id))
+            .then(|| attribute_metadata_owners_by_id.get(id))
         })
     });
+    let table_bound_to_dynamic_list = bound_dynamic_list_owner.is_some();
+    let table_unresolved_numeric_adopted = crate::mssql_dump::extension::active().is_some()
+        && table_schema.is_some_and(|schema| {
+            fields
+                .get(schema.data_path_slot())
+                .and_then(|raw| parse_exact_form_attribute_binding_id(raw.trim()))
+                .is_some_and(|attr_id| !attribute_names_by_id.contains_key(&attr_id))
+        });
+    let table_command_binding = if data_path_resolution.is_none() || table_unresolved_numeric_adopted
+    {
+        if crate::mssql_dump::extension::active().is_some() {
+            FormTableCommandBinding::AdoptedUnbound
+        } else {
+            FormTableCommandBinding::Unbound
+        }
+    } else if let Some(owner) = bound_dynamic_list_owner {
+        match owner.and_then(|meta| meta.main_table.as_deref()) {
+            None => FormTableCommandBinding::DynamicListNoMainTable,
+            Some(main_table) if main_table.starts_with("InformationRegister.") => {
+                FormTableCommandBinding::DynamicListInfoRegister
+            }
+            Some(_) => FormTableCommandBinding::DynamicListRefObject,
+        }
+    } else {
+        FormTableCommandBinding::NonDynamicList
+    };
     let mut item = FormChildItem {
         tag,
         id: id.to_string(),
@@ -14087,7 +15919,17 @@ fn parse_form_child_item_with_metadata_owners(
         table_search_string_location: table_schema
             .and_then(|schema| schema.search_string_location(&fields)),
         table_view_status_location: table_schema
-            .and_then(|schema| schema.view_status_location(&fields)),
+            .and_then(|schema| schema.view_status_location(&fields))
+            .or_else(|| {
+                (tag == "PDFDocumentField")
+                    .then(|| {
+                        field_schema_and_options.as_ref().and_then(|(_, options)| {
+                            (options.get(13)?.trim() == "1")
+                                .then_some(FormTableViewStatusLocation::None)
+                        })
+                    })
+                    .flatten()
+            }),
         table_search_control_location: table_schema
             .and_then(|schema| schema.search_control_location(&fields)),
         height_in_table_rows: if tag == "Table" {
@@ -14129,7 +15971,11 @@ fn parse_form_child_item_with_metadata_owners(
                 parse_form_table_file_drag_mode_from_fields(wrapper, &fields)
             }
         } else if tag == "PictureDecoration" {
-            parse_form_picture_decoration_file_drag_mode(&fields)
+            if legacy_picture_decoration_hyperlink.is_some() {
+                Some("AsFile")
+            } else {
+                parse_form_picture_decoration_file_drag_mode(&fields)
+            }
         } else if tag == "PictureField" {
             field_schema_and_options
                 .as_ref()
@@ -14149,7 +15995,7 @@ fn parse_form_child_item_with_metadata_owners(
             None
         },
         period: if tag == "Table" {
-            parse_form_table_period(&fields)
+            parse_form_table_period(&fields, table_bound_to_dynamic_list)
         } else {
             None
         },
@@ -14180,6 +16026,7 @@ fn parse_form_child_item_with_metadata_owners(
                         schema,
                         &fields,
                         names_row_set_commands,
+                        table_command_binding,
                     )
                 })
                 .unwrap_or_else(|| {
@@ -14232,6 +16079,7 @@ fn parse_form_child_item_with_metadata_owners(
                     // it is `1` on exactly the 7 that carry
                     // `<DefaultItem>true</DefaultItem>` and `0` on the other 13.
                     | "GanttChartField"
+                    | "PlannerField"
             )
         {
             fields
@@ -14246,6 +16094,9 @@ fn parse_form_child_item_with_metadata_owners(
         table_choice_mode: table_schema.and_then(|schema| schema.choice_mode(&fields)),
         table_multiple_choice: table_schema.and_then(|schema| schema.multiple_choice(&fields)),
         table_selection_mode: table_schema.and_then(|schema| schema.selection_mode(&fields)),
+        table_dcs_choose_excluded: table_schema
+            .and_then(|schema| form_table_command_set_excluded_uuids(schema, &fields))
+            .is_some_and(|uuids| uuids.contains(&FORM_DCS_TABLE_CHOOSE_UUID)),
         table_header: table_schema.and_then(|schema| schema.header(&fields)),
         table_footer: table_schema.and_then(|schema| schema.footer(fields)),
         table_horizontal_scroll_bar: table_schema
@@ -14296,7 +16147,22 @@ fn parse_form_child_item_with_metadata_owners(
         // member.  Over all 4 543 native tables the walk reproduces
         // `<RowFilter xsi:nil="true"/>` on exactly the 1 986 that carry it.
         row_filter_nil: if tag == "Table" {
-            form_table_counted_bag_undefined(&fields, TableBagKey::RowFilter)
+            form_table_counted_bag_undefined(&fields, TableBagKey::RowFilter).or_else(|| {
+                (crate::mssql_dump::extension::active().is_none()
+                    && wrapper == "55"
+                    && table_schema.is_some_and(|schema| {
+                        schema
+                            .counted_property_bag_bounds(&fields)
+                            .is_some_and(|(start, end)| start == end)
+                    })
+                    && form_table_binding_is_direct_tabular_section(
+                        &fields,
+                        table_schema,
+                        attribute_metadata_owners_by_id,
+                        object_refs,
+                    ))
+                .then_some(true)
+            })
         } else {
             None
         },
@@ -14405,6 +16271,18 @@ fn parse_form_child_item_with_metadata_owners(
                         .is_some()
                         .then_some(true)
                 })
+        } else if tag == "Table"
+            && crate::mssql_dump::extension::active().is_some()
+            && data_path_resolution.is_none()
+            && form_table_property_bag_value(&fields, TableBagKey::AutoRefresh).is_some()
+        {
+            table_schema.and_then(|schema| {
+                parse_form_table_counted_bag_bool(
+                    schema,
+                    &fields,
+                    TableBagKey::AllowGettingCurrentRowUrl.key(),
+                )
+            })
         } else {
             None
         },
@@ -14466,6 +16344,10 @@ fn parse_form_child_item_with_metadata_owners(
             picture_decoration_properties
                 .as_ref()
                 .and_then(|properties| properties.group_horizontal_align())
+        } else if tag == "SearchControlAddition" && wrapper == "5" && fields.len() == 24 {
+            // Native UAT and regenerated search-control records use 2 in
+            // slot 21, published as Right. Do not name unknown other codes.
+            (fields.get(21).map(|field| field.trim()) == Some("2")).then_some("Right")
         } else {
             parse_form_pages_group_align(
                 tag,
@@ -14528,6 +16410,41 @@ fn parse_form_child_item_with_metadata_owners(
         } else {
             None
         },
+        column_group_header_data_path: if tag == "ColumnGroup" {
+            column_group_options
+                .as_ref()
+                .and_then(|options| options.header_data_path_raw.as_deref())
+                .and_then(|raw| {
+                    resolve_form_bound_chain_member_path(
+                        raw,
+                        attribute_metadata_owners_by_id,
+                        owner_scoped_bindings,
+                        object_refs,
+                        false,
+                    )
+                    .or_else(|| parse_form_attribute_data_path(raw, attribute_names_by_id))
+                    .or_else(|| {
+                        parse_form_bound_data_path(
+                            raw,
+                            attribute_names_by_id,
+                            table_name_by_id,
+                            table_column_names_by_id,
+                            bound_table_path_by_binding_key,
+                            table_column_names_by_binding_key,
+                        )
+                    })
+                })
+        } else {
+            None
+        },
+        column_group_header_format: if tag == "ColumnGroup" {
+            column_group_options
+                .as_ref()
+                .map(|options| options.header_format.clone())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        },
         mark_negatives: if tag == "LabelField" {
             label_field_options
                 .as_ref()
@@ -14553,7 +16470,7 @@ fn parse_form_child_item_with_metadata_owners(
                     .get(37 + input_field_top_level_offset)
                     .and_then(|field| parse_common_command_shortcut_value(field))
             }
-            "Page" => fields
+            "Page" | "Pages" => fields
                 .get(18)
                 .and_then(|field| parse_common_command_shortcut_value(field)),
             // A `Table` spells the same tuple in slot 51 of its own head.
@@ -14678,6 +16595,23 @@ fn parse_form_child_item_with_metadata_owners(
         enabled: field_schema_and_options
             .as_ref()
             .and_then(|(schema, _)| schema.enabled(&fields))
+            .or_else(|| {
+                (wrapper == "37"
+                    && matches!(
+                        tag,
+                        "ProgressBarField"
+                            | "TrackBarField"
+                            | "ChartField"
+                            | "GanttChartField"
+                            | "PeriodField"
+                    )
+                    && matches!((fields.len(), input_field_top_level_offset), (59, 0) | (60, 1))
+                    && fields
+                        .get(13 + input_field_top_level_offset)
+                        .map(|field| field.trim())
+                        == Some("0"))
+                .then_some(false)
+            })
             .or_else(|| button_common_schema.and_then(|schema| schema.enabled(&fields)))
             .or_else(|| command_bar_schema.and_then(|schema| schema.enabled(&fields)))
             .or_else(|| table_schema.and_then(|schema| schema.enabled(fields)))
@@ -14778,6 +16712,11 @@ fn parse_form_child_item_with_metadata_owners(
         // `GraphicalSchemaField` items of the native tree slot 26 is `1` on the
         // 513 without an `<EditMode>` and `2` on all 5 that say `EnterOnInput`,
         // with no third code.
+        // A controlled native 8.3.27 test toggled only this property:
+        // member 56 0->2. The real ERP/УАТ item also has a prefix shift.
+        keep_when_main_server_unavailable: tag == "InputField"
+            && field_schema_and_options.is_some()
+            && fields.get(56 + input_field_top_level_offset).is_some_and(|field| field.trim() == "2"),
         edit_mode: if matches!(
             tag,
             "InputField"
@@ -14791,6 +16730,7 @@ fn parse_form_child_item_with_metadata_owners(
                 | "SpreadSheetDocumentField"
                 | "CalendarField"
                 | "GraphicalSchemaField"
+                | "TrackBarField"
         ) && form_input_field_layout_is_extended(&fields)
         {
             fields
@@ -14834,6 +16774,10 @@ fn parse_form_child_item_with_metadata_owners(
                         == Some("0"))
                     .then_some(FormChildItemAlignment::Horizontal("Left"))
                 } else if let Some((schema, _)) = check_box_field_layout.as_ref() {
+                    schema
+                        .horizontal_align(&fields)
+                        .map(FormChildItemAlignment::Horizontal)
+                } else if let Some((schema, _)) = special_field_layout.as_ref() {
                     schema
                         .horizontal_align(&fields)
                         .map(FormChildItemAlignment::Horizontal)
@@ -14934,10 +16878,11 @@ fn parse_form_child_item_with_metadata_owners(
                     .as_ref()
                     .is_some_and(|options| options.hyperlink))
             || (tag == "PictureDecoration"
-                && picture_decoration_schema
-                    .zip(picture_decoration_options.as_deref())
-                    .and_then(|(schema, options)| schema.hyperlink(options))
-                    == Some(true))
+                && (legacy_picture_decoration_hyperlink == Some(true)
+                    || picture_decoration_schema
+                        .zip(picture_decoration_options.as_deref())
+                        .and_then(|(schema, options)| schema.hyperlink(options))
+                        == Some(true)))
             || (tag == "PictureField"
                 && field_schema_and_options
                     .as_ref()
@@ -14948,7 +16893,15 @@ fn parse_form_child_item_with_metadata_owners(
         } else {
             None
         },
-        text_color: if let Some(schema) = button_color_schema {
+        text_color: if let Some((_, options)) = check_box_field_layout.as_ref() {
+            options
+                .get(6)
+                .and_then(|field| parse_form_control_color(field, object_refs))
+        } else if let Some((_, options)) = search_string_addition.as_ref() {
+            options
+                .get(4)
+                .and_then(|field| parse_form_control_color(field, object_refs))
+        } else if let Some(schema) = button_color_schema {
             fields
                 .get(schema.text_color_slot())
                 .and_then(|field| parse_form_control_color(field, object_refs))
@@ -14982,7 +16935,15 @@ fn parse_form_child_item_with_metadata_owners(
         } else {
             None
         },
-        back_color: if let Some(schema) = button_color_schema {
+        back_color: if let Some((_, options)) = check_box_field_layout.as_ref() {
+            options
+                .get(3)
+                .and_then(|field| parse_form_control_color(field, object_refs))
+        } else if let Some((_, options)) = search_string_addition.as_ref() {
+            options
+                .get(3)
+                .and_then(|field| parse_form_control_color(field, object_refs))
+        } else if let Some(schema) = button_color_schema {
             fields
                 .get(schema.back_color_slot())
                 .and_then(|field| parse_form_control_color(field, object_refs))
@@ -15045,7 +17006,11 @@ fn parse_form_child_item_with_metadata_owners(
                     .get(schema.hidden_state_title_back_color_option_slot()?)
             })
             .and_then(|field| parse_form_control_color(field, object_refs)),
-        border_color: if let Some(schema) = button_color_schema {
+        border_color: if let Some((_, options)) = check_box_field_layout.as_ref() {
+            options
+                .get(2)
+                .and_then(|field| parse_form_control_color(field, object_refs))
+        } else if let Some(schema) = button_color_schema {
             fields
                 .get(schema.border_color_slot())
                 .and_then(|field| parse_form_control_color(field, object_refs))
@@ -15104,7 +17069,7 @@ fn parse_form_child_item_with_metadata_owners(
         },
         button_parameter: button_common_schema
             .and_then(|schema| fields.get(schema.parameter_slot()))
-            .and_then(|field| parse_form_button_parameter(field, object_refs)),
+            .and_then(|field| parse_form_button_parameter_typed(field, object_refs, type_index)),
         button_check: button_common_schema.and_then(|schema| schema.check(&fields)),
         control_border,
         // The title colour rides one slot ahead of the title font in every
@@ -15249,6 +17214,7 @@ fn parse_form_child_item_with_metadata_owners(
                     | "ProgressBarField"
                     | "TrackBarField"
                     | "ChartField"
+                    | "GanttChartField"
             )
         {
             fields
@@ -15257,7 +17223,17 @@ fn parse_form_child_item_with_metadata_owners(
         } else {
             None
         },
-        font_xml: if tag == "LabelField" {
+        font_xml: if let Some((_, options)) = check_box_field_layout.as_ref() {
+            // Native UAT terminal toggle fields store the complete Font tuple
+            // in option 7, just as in the independently regenerated CF.
+            options
+                .get(7)
+                .and_then(|field| parse_form_font_tuple_xml(field, object_refs))
+        } else if let Some((_, options)) = search_string_addition.as_ref() {
+            options
+                .get(6)
+                .and_then(|field| parse_form_font_tuple_xml(field, object_refs))
+        } else if tag == "LabelField" {
             label_field_options
                 .as_ref()
                 .and_then(|options| options.font_xml.clone())
@@ -15529,6 +17505,8 @@ fn parse_form_child_item_with_metadata_owners(
             picture_decoration_properties
                 .as_ref()
                 .and_then(|properties| properties.max_width().map(str::to_owned))
+        } else if tag == "ViewStatusAddition" {
+            parse_form_view_status_addition_max_width(&fields)
         } else if let Some(value) = special_field_layout
             .as_ref()
             .and_then(|(schema, options)| schema.max_width(options))
@@ -15585,8 +17563,18 @@ fn parse_form_child_item_with_metadata_owners(
             picture_decoration_properties
                 .as_ref()
                 .and_then(|properties| properties.max_height().map(str::to_owned))
+        } else if let Some(value) = special_field_layout
+            .as_ref()
+            .and_then(|(schema, options)| schema.max_height(options))
+        {
+            Some(value)
         } else if let Some(value) =
             parse_form_table_max_extent(tag, fields, FORM_TABLE_MAX_HEIGHT_FROM_END)
+        {
+            Some(value)
+        } else if let Some(value) = special_field_layout
+            .as_ref()
+            .and_then(|(schema, options)| schema.max_height(options))
         {
             Some(value)
         } else {
@@ -16015,6 +18003,9 @@ fn parse_form_child_item_with_metadata_owners(
         choice_button_picture_ref: choice_button_picture
             .as_ref()
             .and_then(|picture| picture.reference.clone()),
+        choice_button_picture_file_name: choice_button_picture
+            .as_ref()
+            .and_then(|picture| picture.file_name.clone()),
         choice_button_picture_load_transparent: choice_button_picture
             .as_ref()
             .is_some_and(|picture| picture.load_transparent),
@@ -16053,17 +18044,13 @@ fn parse_form_child_item_with_metadata_owners(
         addition_source_item: if tag.ends_with("Addition") {
             fields.get(19).and_then(|field| {
                 parse_form_search_addition_source_item(field, table_name_by_id).or_else(|| {
-                    // A view-status addition owned by a PDF viewer field names
-                    // that field, not a table, so the table-only index cannot
-                    // answer it. Slot 19 holds `{<owner id>,1}` on all five such
-                    // additions of UT 11.5.27.75 and the id is the owning
-                    // `PDFDocumentField`'s own, which is what the platform
-                    // writes in `<AdditionSource><Item>`. The wider item index is
-                    // consulted only under that owner, so no addition that the
-                    // table index already answers changes hands.
-                    (parent_tag == Some("PDFDocumentField"))
-                        .then(|| parse_form_search_addition_source_item(field, item_name_by_id))
-                        .flatten()
+                    if parent_tag == Some("CommandBar") {
+                        raw_toolbar_addition_source_item(field, tag)
+                    } else if matches!(parent_tag, Some("PDFDocumentField" | "Table")) {
+                        parse_form_search_addition_source_item(field, item_name_by_id)
+                    } else {
+                        None
+                    }
                 })
             })
         } else {
@@ -16119,9 +18106,10 @@ fn parse_form_child_item_with_metadata_owners(
                 .is_some_and(|picture| picture.load_transparent)
         } else if tag == "Popup" {
             fields
-                .get(20)
+                .get(FormPopupSchema::OPTIONS_SLOT)
                 .and_then(|field| parse_form_popup_picture_value(field, object_refs))
                 .map(|(_, load_transparent)| load_transparent)
+                .or_else(|| embedded_picture.as_ref().map(|picture| picture.load_transparent))
                 .unwrap_or(false)
         } else if tag == "Page" {
             page_picture
@@ -16273,7 +18261,7 @@ fn parse_form_child_item_with_metadata_owners(
             |(schema, options)| {
                 schema.input_field_option(options, InputFieldSlot::ChoiceParameters)?;
                 Some(FormChoiceParameterCluster::new(
-                    canonical_form_input_field_choice_parameter_links_with_metadata(
+                    canonical_form_input_field_choice_parameter_links_with_table_roots(
                         *schema,
                         options,
                         attribute_names_by_id,
@@ -16284,6 +18272,7 @@ fn parse_form_child_item_with_metadata_owners(
                         type_link_data_path_by_table_column,
                         data_path_by_binding_key,
                         object_refs,
+                        Some(&owner_scoped_bindings.table_root),
                     ),
                     canonical_form_input_field_choice_parameters(
                         *schema,
@@ -16495,6 +18484,7 @@ pub(super) fn is_form_field_direct_service_parent(tag: &str) -> bool {
             | "TextDocumentField"
             | "FormattedDocumentField"
             | "CalendarField"
+            | "PeriodField"
             | "GraphicalSchemaField"
             | "SpreadSheetDocumentField"
             | "HTMLDocumentField"
@@ -16715,6 +18705,8 @@ pub(super) struct FormColumnGroupOptions {
     pub(super) show_in_header: Option<bool>,
     pub(super) header_horizontal_align: Option<&'static str>,
     pub(super) fixing_in_table: Option<FormFixingInTable>,
+    pub(super) header_data_path_raw: Option<String>,
+    pub(super) header_format: Vec<(String, String)>,
 }
 
 pub(super) struct FormLabelFieldOptions {
@@ -16772,6 +18764,15 @@ pub(super) fn parse_form_column_group_options(fields: &[&str]) -> Option<FormCol
             .and_then(|field| parse_form_child_item_show_title(field)),
         header_horizontal_align: parse_form_column_group_header_horizontal_align(&options),
         fixing_in_table: strict_schema.and_then(|schema| schema.fixing_in_table(&options)),
+        header_data_path_raw: options
+            .get(7)
+            .map(|field| field.trim())
+            .filter(|field| !field.is_empty() && *field != "{0}")
+            .map(str::to_owned),
+        header_format: options
+            .get(10)
+            .map(|field| parse_form_localized_strings(field))
+            .unwrap_or_default(),
     })
 }
 
@@ -16846,6 +18847,7 @@ pub(super) fn parse_form_label_field_options(
             .map(|field| field.trim())
         {
             Some("0") => Some(false),
+            Some("1") => Some(true),
             _ => None,
         },
         mark_negatives: parse_form_option_mark_negatives(
@@ -16975,19 +18977,25 @@ fn parse_form_control_color_space(
             .map(ToOwned::to_owned),
         "3" if payload.len() == 2 && payload.first()?.trim() == "0" => {
             let uuid = parse_non_zero_uuid(payload.get(1)?.trim())?;
-            object_refs
-                .get(&uuid)
-                .and_then(|reference| reference.strip_prefix("StyleItem."))
-                .map(|name| format!("style:{name}"))
+            match object_refs.get(&uuid) {
+                Some(reference) => reference.strip_prefix("StyleItem.").map(|name| format!("style:{name}")),
+                // A missing style UUID remains an opaque physical ref in
+                // native form XML, not an omitted colour or a guessed name.
+                None => Some(format!("0:{uuid}")),
+            }
         }
         "4" if payload.len() == 1 && payload.first()?.trim() == "0" => None,
-        // The automatic colour is a distinct payload of the same space, not
-        // an unset colour. Full-layout census over the eight stand corpora
-        // finds `{3,4,{-1}}` exactly once, on the BackColor slot of ERP UH
-        // `Reports/ДвиженияНастраиваемойОтчетности/Forms/ФормаОтчета` button
-        // `КнопкаСформировать`; the native tree's sole `<BackColor>auto` is on
-        // that same item. No other raw occurrence or native element exists.
-        "4" if payload.len() == 1 && payload.first()?.trim() == "-1" => Some("auto".to_string()),
+        // Space 4 is the automatic colour space: `0` means unset (omitted in
+        // XML), whereas any non-zero integer payload (`-1`, or a cached theme
+        // RGB value such as `10485692` on a Popup BackColor) denotes an
+        // explicit `auto` colour.
+        "4" if payload.len() == 1 => payload
+            .first()?
+            .trim()
+            .parse::<i64>()
+            .ok()
+            .filter(|value| *value != 0)
+            .map(|_| "auto".to_string()),
         _ => None,
     }
 }
@@ -17023,6 +19031,7 @@ pub(super) fn form_control_system_color_name(code: i32) -> Option<&'static str> 
         -35 => Some("style:TableHeaderBackColor"),      // 87
         -36 => Some("style:TableHeaderTextColor"),      // 19
         -37 => Some("style:TableFooterBackColor"),      // 3
+        -38 => Some("style:TableFooterTextColor"),
         -42 => Some("style:NavigationColor"),           // 5
         -43 => Some("style:AuxiliaryNavigationColor"),  // 2
         -44 => Some("style:ActivityColor"),             // 3
@@ -17095,9 +19104,11 @@ fn form_control_web_color_name(code: i32) -> Option<&'static str> {
     match code {
         1 => Some("web:AliceBlue"),       // 6
         6 => Some("web:Beige"),           // 7
+        9 => Some("web:BlanchedAlmond"),
         14 => Some("web:CadetBlue"),      // 1
         30 => Some("web:DarkOliveGreen"), // 3
         31 => Some("web:DarkOrange"),     // 2
+        34 => Some("web:DarkSalmon"),
         41 => Some("web:DeepSkyBlue"),    // 1
         42 => Some("web:DimGray"),        // 22
         43 => Some("web:DodgerBlue"),     // 1
@@ -17477,7 +19488,9 @@ const FORM_DOCUMENT_FIELD_GEOMETRY: &[(&str, FormDocumentFieldGeometry)] = &[
             len: 16,
             width: Some((1, "50")),
             height: Some((2, "10")),
-            max_width: None,
+            // The width cap sits immediately behind its auto flag (slot 11),
+            // as on every sibling kind; zero is suppressed by the reader.
+            max_width: Some(12),
             // The height cap sits immediately behind the auto flag that bounds
             // it, exactly as it does on every sibling kind.  Over the 186
             // native `FormattedDocumentField` items of the eight stand corpora
@@ -17611,8 +19624,8 @@ const FORM_DOCUMENT_FIELD_GEOMETRY: &[(&str, FormDocumentFieldGeometry)] = &[
             max_height: None,
             auto_max_width: Some(7),
             auto_max_height: None,
-            horizontal_stretch: None,
-            vertical_stretch: None,
+            horizontal_stretch: Some(12),
+            vertical_stretch: Some(13),
             edit: Some(4),
             enable_start_drag: None,
             font: None,
@@ -17896,10 +19909,11 @@ const FORM_GRAPHICAL_SCHEME_COMMANDS: &[(&str, &str)] = &[
 /// A `PlannerField` keeps `EnableDrag` in the option slot behind
 /// `EnableStartDrag` (slot 6, behind slot 5). Evidence: the one planner of the
 /// ServiceDesk extension (`сд_Канбан2`), written `<EnableStartDrag>true` and
-/// `<EnableDrag>true` with both slots `1`; the planners of the ordinary
-/// corpora write neither. Read in an extension export only.
+/// `<EnableDrag>true` with both slots `1`; additionally two UAT 8.3.27
+/// main-configuration forms with raw option 5 = 0, option 6 = 1 publish only
+/// `EnableDrag`. The two options are independent in both storage routes.
 fn parse_planner_field_enable_drag(tag: &str, fields: &[&str]) -> Option<bool> {
-    if tag != "PlannerField" || super::extension::active().is_none() {
+    if tag != "PlannerField" {
         return None;
     }
     let (_, options) = form_document_field_geometry_options(tag, fields)?;
@@ -18668,6 +20682,34 @@ pub(super) fn parse_form_input_field_choice_parameter_links_with_metadata(
     data_path_by_binding_key: &BTreeMap<String, String>,
     object_refs: &BTreeMap<String, String>,
 ) -> Result<Vec<ibcmd_schema::FormChoiceParameterLink>, FormChoiceParameterLinksParseError> {
+    parse_form_input_field_choice_parameter_links_with_table_roots(
+        primary,
+        duplicate,
+        attribute_names_by_id,
+        attribute_metadata_owners_by_id,
+        attribute_ids_without_declared_owner,
+        table_name_by_id,
+        table_column_names_by_id,
+        type_link_data_path_by_table_column,
+        data_path_by_binding_key,
+        object_refs,
+        None,
+    )
+}
+
+fn parse_form_input_field_choice_parameter_links_with_table_roots(
+    primary: &str,
+    duplicate: Option<&str>,
+    attribute_names_by_id: &BTreeMap<String, String>,
+    attribute_metadata_owners_by_id: &BTreeMap<String, FormAttributeMetadataOwner>,
+    attribute_ids_without_declared_owner: &BTreeSet<String>,
+    table_name_by_id: &BTreeMap<String, String>,
+    table_column_names_by_id: &BTreeMap<String, BTreeMap<String, String>>,
+    type_link_data_path_by_table_column: &BTreeMap<(String, String), String>,
+    data_path_by_binding_key: &BTreeMap<String, String>,
+    object_refs: &BTreeMap<String, String>,
+    table_roots: Option<&BTreeMap<String, FormTableChainRoot>>,
+) -> Result<Vec<ibcmd_schema::FormChoiceParameterLink>, FormChoiceParameterLinksParseError> {
     parse_schema_form_choice_parameter_links_with_optional_mirror(primary, duplicate, |reference| {
         match reference {
             FormChoiceParameterLinkReference::FormAttribute {
@@ -18752,18 +20794,26 @@ pub(super) fn parse_form_input_field_choice_parameter_links_with_metadata(
                             })
                     }
                     FormChoiceParameterLinkTableCurrentDataTerminal::MetadataUuid(uuid) => {
-                        type_link_data_path_by_table_column
-                            .get(&(table_id.clone(), format!("0|{uuid}")))
-                            .cloned()
-                            .or_else(|| {
-                                resolve_form_table_current_data_metadata_uuid_path(
-                                    &table_id,
-                                    uuid,
-                                    table_name_by_id,
-                                    object_refs,
-                                )
-                            })
-                            .or_else(|| Some(format!("{physical_owner}/0:{uuid}")))
+                        // A metadata UUID names the metadata member directly;
+                        // prefer its own metadata name over the item-side route
+                        // table, which may hold a form-control column alias.
+                        // When the table's bound metadata owner is known, a
+                        // foreign-owner UUID must remain physical, matching the
+                        // FormAttribute ForeignOwner rule above.
+                        resolve_form_table_current_data_metadata_uuid_path_scoped(
+                            &table_id,
+                            uuid,
+                            table_name_by_id,
+                            attribute_metadata_owners_by_id,
+                            table_roots,
+                            object_refs,
+                        )
+                        .or_else(|| {
+                            type_link_data_path_by_table_column
+                                .get(&(table_id.clone(), format!("0|{uuid}")))
+                                .cloned()
+                        })
+                        .or_else(|| Some(format!("{physical_owner}/0:{uuid}")))
                     }
                     FormChoiceParameterLinkTableCurrentDataTerminal::BindingUuid {
                         binding_id,
@@ -18856,6 +20906,7 @@ pub(super) fn canonical_form_input_field_choice_parameter_links(
     }
 }
 
+#[cfg(test)]
 pub(super) fn canonical_form_input_field_choice_parameter_links_with_metadata(
     schema: FormFieldSchema,
     options: &[&str],
@@ -18867,6 +20918,34 @@ pub(super) fn canonical_form_input_field_choice_parameter_links_with_metadata(
     type_link_data_path_by_table_column: &BTreeMap<(String, String), String>,
     data_path_by_binding_key: &BTreeMap<String, String>,
     object_refs: &BTreeMap<String, String>,
+) -> CanonicalFormChoiceParameterLinks {
+    canonical_form_input_field_choice_parameter_links_with_table_roots(
+        schema,
+        options,
+        attribute_names_by_id,
+        attribute_metadata_owners_by_id,
+        attribute_ids_without_declared_owner,
+        table_name_by_id,
+        table_column_names_by_id,
+        type_link_data_path_by_table_column,
+        data_path_by_binding_key,
+        object_refs,
+        None,
+    )
+}
+
+fn canonical_form_input_field_choice_parameter_links_with_table_roots(
+    schema: FormFieldSchema,
+    options: &[&str],
+    attribute_names_by_id: &BTreeMap<String, String>,
+    attribute_metadata_owners_by_id: &BTreeMap<String, FormAttributeMetadataOwner>,
+    attribute_ids_without_declared_owner: &BTreeSet<String>,
+    table_name_by_id: &BTreeMap<String, String>,
+    table_column_names_by_id: &BTreeMap<String, BTreeMap<String, String>>,
+    type_link_data_path_by_table_column: &BTreeMap<(String, String), String>,
+    data_path_by_binding_key: &BTreeMap<String, String>,
+    object_refs: &BTreeMap<String, String>,
+    table_roots: Option<&BTreeMap<String, FormTableChainRoot>>,
 ) -> CanonicalFormChoiceParameterLinks {
     let primary_slot = InputFieldSlot::ChoiceParameterLinks.index();
     let duplicate_slot = InputFieldSlot::ChoiceParameterLinksDuplicate.index();
@@ -18909,7 +20988,7 @@ pub(super) fn canonical_form_input_field_choice_parameter_links_with_metadata(
         };
         Some(duplicate)
     };
-    match parse_form_input_field_choice_parameter_links_with_metadata(
+    match parse_form_input_field_choice_parameter_links_with_table_roots(
         primary,
         duplicate,
         attribute_names_by_id,
@@ -18920,6 +20999,7 @@ pub(super) fn canonical_form_input_field_choice_parameter_links_with_metadata(
         type_link_data_path_by_table_column,
         data_path_by_binding_key,
         object_refs,
+        table_roots,
     ) {
         Ok(links) if links.is_empty() => FormChoiceParameterLinks::Empty,
         Ok(links) => FormChoiceParameterLinks::Typed(links),
@@ -19658,6 +21738,13 @@ pub(super) fn parse_form_view_status_addition_auto_max_width(fields: &[&str]) ->
     (options.get(13).map(|field| field.trim()) == Some("0")).then_some(false)
 }
 
+pub(super) fn parse_form_view_status_addition_max_width(fields: &[&str]) -> Option<String> {
+    let options = split_1c_braced_fields(fields.get(13)?.trim(), 0)?;
+    let width = options.get(14)?.trim();
+    (!width.is_empty() && width != "0" && width.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| width.to_owned())
+}
+
 pub(super) fn parse_form_command_bar_horizontal_location(field: &str) -> Option<&'static str> {
     parse_form_auto_command_bar_horizontal_align(field)
 }
@@ -19858,7 +21945,7 @@ fn parse_form_font_mask_tuple_xml(
                 "faceName",
                 parse_1c_quoted_string(fields.get(16)?.trim()).unwrap_or_default(),
             ));
-            attributes.push(("height", form_font_mask_height(fields.get(3)?.trim())?));
+            attributes.push(("height", (fields.get(3)?.trim().parse::<i32>().ok()? / 10).to_string()));
             attributes.push(("bold", form_font_mask_bold(fields.get(7)?.trim())?));
             for (slot, member) in [
                 (8, FormFontMember::Italic),
@@ -19912,7 +21999,14 @@ fn parse_form_font_mask_tuple_xml(
         return None;
     }
     let scale = (mask >> FORM_FONT_MASK_SCALE_BIT) & 1 == 1;
-    if present.is_empty() && !scale && kind_xml == "AutoFont" {
+    // The penultimate slot is the unset-default flag: `{7,3,0,1,100}` carries
+    // `1` (unset, omitted in XML), whereas `{7,3,0,0,100}` carries `0` and
+    // publishes an explicit `<TitleFont kind="AutoFont"/>` / `<Font kind="AutoFont"/>`.
+    let is_unset_default = fields
+        .get(fields.len().checked_sub(2)?)
+        .map(|field| field.trim())
+        != Some("0");
+    if present.is_empty() && !scale && kind_xml == "AutoFont" && is_unset_default {
         return None;
     }
     for member in FORM_FONT_XML_ATTRIBUTE_ORDER {
@@ -19939,10 +22033,15 @@ fn parse_form_font_mask_tuple_xml(
     Some(format!("<{tag_name}{rendered}/>"))
 }
 
-/// Font heights are stored in tenths of a point and written whole, including
-/// the `height="0"` the platform writes for a zero-tenths height.
+/// Native form XML emits one decimal place only for a non-integral height.
 fn form_font_mask_height(raw: &str) -> Option<String> {
-    Some((raw.parse::<i32>().ok()? / 10).to_string())
+    let tenths = raw.parse::<i32>().ok()?;
+    if tenths % 10 == 0 {
+        return Some((tenths / 10).to_string());
+    }
+    let sign = if tenths < 0 { "-" } else { "" };
+    let magnitude = tenths.unsigned_abs();
+    Some(format!("{sign}{}.{}", magnitude / 10, magnitude % 10))
 }
 
 fn form_font_mask_bold(raw: &str) -> Option<String> {
@@ -19974,6 +22073,9 @@ pub(super) fn parse_form_font_style_ref(
     let style_slot = split_1c_braced_fields(fields.get(3)?.trim(), 0)?;
     if style_slot.len() == 1 {
         let code = style_slot.first()?.trim().parse::<i32>().ok()?;
+        if code == 0 {
+            return Some("0".to_string());
+        }
         return standard_style_item_for_code(code).map(|(_, name)| format!("style:{name}"));
     }
     if style_slot.first().map(|value| value.trim()) != Some("0") {
@@ -20047,6 +22149,9 @@ fn parse_form_input_field_special_text_input_mode(
         .input_field_option(options, InputFieldSlot::SpecialTextInputMode)?
         .trim()
     {
+        // Both explicit None input fields of native УАТ's related-route
+        // chooser store 1 in slot 60. Zero is omission, not this override.
+        "1" => Some("None"),
         "4" => Some("Email"),
         "5" => Some("PhoneNumber"),
         "6" => Some("Digits"),
@@ -20969,6 +23074,39 @@ pub(super) fn parse_form_search_addition_type(field: &str) -> Option<&'static st
     }
 }
 
+/// A dangling toolbar owner is printed as id:form-item-namespace, not dropped.
+fn raw_toolbar_addition_source_item(field: &str, tag: &str) -> Option<String> {
+    let kind = match tag {
+        "SearchStringAddition" => "0",
+        "SearchControlAddition" => "2",
+        _ => return None,
+    };
+    let fields = split_1c_braced_fields(field.trim(), 0)?;
+    let [id, actual_kind] = fields.as_slice() else {
+        return None;
+    };
+    if actual_kind.trim() != kind {
+        return None;
+    }
+    let id = id.trim().parse::<u64>().ok().filter(|id| *id > 0)?;
+    Some(format!("{id}:{FORM_ITEM_TYPE_UUID}"))
+}
+
+#[cfg(test)]
+#[test]
+fn raw_toolbar_addition_reports_dangling_owner_but_not_unbound_sentinel() {
+    assert_eq!(
+        raw_toolbar_addition_source_item("{3999,0}", "SearchStringAddition"),
+        Some(format!("3999:{FORM_ITEM_TYPE_UUID}"))
+    );
+    assert_eq!(
+        raw_toolbar_addition_source_item("{1,2}", "SearchControlAddition"),
+        Some(format!("1:{FORM_ITEM_TYPE_UUID}"))
+    );
+    assert!(raw_toolbar_addition_source_item("{-1,-1}", "SearchStringAddition").is_none());
+    assert!(raw_toolbar_addition_source_item("{1,2}", "SearchStringAddition").is_none());
+}
+
 pub(super) fn parse_form_search_addition_source_item(
     field: &str,
     table_name_by_id: &BTreeMap<String, String>,
@@ -21451,8 +23589,21 @@ fn parse_form_table_settings_view_mode(
     }
 }
 
-pub(super) fn parse_form_table_period(fields: &[&str]) -> Option<FormTablePeriod> {
+pub(super) fn parse_form_table_period(
+    fields: &[&str],
+    is_dynamic_list: bool,
+) -> Option<FormTablePeriod> {
     let value = form_table_property_bag_value(fields, TableBagKey::Period)?;
+    if crate::mssql_dump::extension::active().is_some()
+        && is_dynamic_list
+        && parse_form_table_root_property_undefined(value) == Some(true)
+    {
+        return Some(FormTablePeriod {
+            variant: "Custom",
+            start_date: "0001-01-01T00:00:00".to_string(),
+            end_date: "0001-01-01T00:00:00".to_string(),
+        });
+    }
     let fields = split_1c_braced_fields(value.trim(), 0)?;
     let payload = split_1c_braced_fields(fields.get(2)?.trim(), 0)?;
     match (
@@ -21677,6 +23828,8 @@ fn map_form_table_excluded_commands(schema: FormTableSchema, uuids: &[&str]) -> 
     commands
 }
 
+const FORM_DCS_TABLE_CHOOSE_UUID: &str = "d77e5787-b130-4355-8f8f-01ecec82f843";
+
 /// The commands a dynamic list has only while its row set is changeable.
 ///
 /// Census over the eight stand corpora of every `Table` that carries a
@@ -21696,24 +23849,113 @@ const FORM_TABLE_ROW_SET_EXCLUDED_COMMANDS: [&str; 6] = [
     "SetDeletionMark",
 ];
 
-fn parse_form_table_command_set_excluded_commands_for_table(
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FormTableCommandBinding {
+    Unbound,
+    AdoptedUnbound,
+    NonDynamicList,
+    DynamicListNoMainTable,
+    DynamicListInfoRegister,
+    DynamicListRefObject,
+}
+
+/// Whether a table command UUID belongs to the extension of `binding`.
+///
+/// Matches the platform's own table command UUID split (`form_native.rs`):
+/// `OutputList` (`49602716-…` collection vs `825c1c15-…` DynamicList),
+/// `Delete` (`8d772f97-…` collection/InformationRegister vs `ec576e13-…`
+/// reference-object DynamicList), DynamicList-only commands, and
+/// collection-only editing/ordering/selection commands.
+fn form_table_command_uuid_matches_binding(
+    uuid: &str,
+    command: &str,
+    binding: FormTableCommandBinding,
+) -> bool {
+    const OUTPUT_LIST_COLLECTION: &str = "49602716-fea6-497f-8047-726404038857";
+    const OUTPUT_LIST_DYNAMIC_LIST: &str = "825c1c15-ef8f-47ab-b002-e6b84b3e5b10";
+    const DELETE_COLLECTION_OR_INFO_REG: &str = "8d772f97-c0ef-47c0-9cb0-efea28c61341";
+    const DELETE_REF_DYNAMIC_LIST: &str = "ec576e13-1e76-4c33-98aa-a33204514227";
+
+    let is_dynamic_list_only = uuid == OUTPUT_LIST_DYNAMIC_LIST
+        || matches!(
+            command,
+            "ChangeHistory"
+                | "Create"
+                | "CreateFolder"
+                | "DynamicListStandardSettings"
+                | "GetURL"
+                | "LevelDown"
+                | "LevelUp"
+                | "ListSettings"
+                | "LoadDynamicListSettings"
+                | "MoveItem"
+                | "Post"
+                | "Refresh"
+                | "SaveDynamicListSettings"
+                | "SetDateInterval"
+                | "SetDeletionMark"
+                | "UndoPosting"
+        );
+    let is_collection_only = uuid == OUTPUT_LIST_COLLECTION
+        || matches!(
+            command,
+            "Add"
+                | "CheckAll"
+                | "DeselectAll"
+                | "EndEdit"
+                | "MoveDown"
+                | "MoveUp"
+                | "SelectAll"
+                | "ShowRowRearrangement"
+                | "SortListAsc"
+                | "SortListDesc"
+                | "UncheckAll"
+        );
+
+    match binding {
+        FormTableCommandBinding::Unbound => true,
+        FormTableCommandBinding::AdoptedUnbound => false,
+        FormTableCommandBinding::NonDynamicList => {
+            !is_dynamic_list_only && uuid != DELETE_REF_DYNAMIC_LIST
+        }
+        FormTableCommandBinding::DynamicListNoMainTable => {
+            !is_collection_only
+                && uuid != DELETE_COLLECTION_OR_INFO_REG
+                && uuid != DELETE_REF_DYNAMIC_LIST
+        }
+        FormTableCommandBinding::DynamicListInfoRegister => {
+            !is_collection_only && uuid != DELETE_REF_DYNAMIC_LIST
+        }
+        FormTableCommandBinding::DynamicListRefObject => {
+            !is_collection_only && uuid != DELETE_COLLECTION_OR_INFO_REG
+        }
+    }
+}
+
+fn map_form_table_excluded_commands_for_binding(
     schema: FormTableSchema,
-    fields: &[&str],
-    names_row_set_commands: bool,
+    uuids: &[&str],
+    binding: FormTableCommandBinding,
 ) -> Vec<&'static str> {
+    let filtered: Vec<&str> = uuids
+        .iter()
+        .copied()
+        .filter(|uuid| match form_table_excluded_command_name(schema, uuid) {
+            Some(command) => form_table_command_uuid_matches_binding(uuid, command, binding),
+            None => true,
+        })
+        .collect();
+    map_form_table_excluded_commands(schema, &filtered)
+}
+
+fn form_table_command_set_excluded_uuids<'a>(
+    schema: FormTableSchema,
+    fields: &[&'a str],
+) -> Option<Vec<&'a str>> {
     let pair_count_slot = schema.counted_property_bag_pair_count_slot();
-    let Some(pair_count) = fields
-        .get(pair_count_slot)
-        .and_then(|field| field.trim().parse::<usize>().ok())
-    else {
-        return Vec::new();
-    };
-    let Some(event_slot) = pair_count
-        .checked_mul(2)
-        .and_then(|pair_fields| pair_count_slot.checked_add(1 + pair_fields))
-    else {
-        return Vec::new();
-    };
+    let pair_count = fields.get(pair_count_slot)?.trim().parse::<usize>().ok()?;
+    let event_slot = pair_count_slot.checked_add(1usize.checked_add(pair_count.checked_mul(2)?)?)?;
+    fields.get(event_slot)?;
     for pair_index in 0..pair_count {
         let key_slot = pair_count_slot + 1 + pair_index * 2;
         if fields
@@ -21724,26 +23966,28 @@ fn parse_form_table_command_set_excluded_commands_for_table(
                 .and_then(|field| split_1c_braced_fields(field.trim(), 0))
                 .is_none()
         {
-            return Vec::new();
+            return None;
         }
     }
-    if fields
-        .get(event_slot)
-        .is_none_or(|field| !form_table_event_collection_is_valid(field))
-    {
-        return Vec::new();
+    if !form_table_event_collection_is_valid(fields.get(event_slot)?) {
+        return None;
     }
-    let command_slot = event_slot + 1;
-    let Some(uuids) = fields
-        .get(command_slot)
-        .and_then(|field| parse_form_table_counted_uuid_list(field))
-    else {
+    let command_slot = event_slot.checked_add(1)?;
+    let uuids = parse_form_table_counted_uuid_list(fields.get(command_slot)?)?;
+    form_table_child_owner_section_starts_at(fields, command_slot.checked_add(1)?)
+        .then_some(uuids)
+}
+
+fn parse_form_table_command_set_excluded_commands_for_table(
+    schema: FormTableSchema,
+    fields: &[&str],
+    names_row_set_commands: bool,
+    binding: FormTableCommandBinding,
+) -> Vec<&'static str> {
+    let Some(uuids) = form_table_command_set_excluded_uuids(schema, fields) else {
         return Vec::new();
     };
-    if !form_table_child_owner_section_starts_at(fields, command_slot + 1) {
-        return Vec::new();
-    }
-    let mut commands = map_form_table_excluded_commands(schema, &uuids);
+    let mut commands = map_form_table_excluded_commands_for_binding(schema, &uuids, binding);
     if !names_row_set_commands {
         commands.retain(|command| !FORM_TABLE_ROW_SET_EXCLUDED_COMMANDS.contains(command));
     }
@@ -21754,7 +23998,123 @@ fn parse_form_table_command_set_excluded_commands_for_table(
 pub(super) fn parse_form_table_command_set_excluded_commands_for_table_test(
     fields: &[&str],
 ) -> Vec<&'static str> {
-    parse_form_table_command_set_excluded_commands_for_table(FormTableSchema, fields, true)
+    parse_form_table_command_set_excluded_commands_for_table(
+        FormTableSchema,
+        fields,
+        true,
+        FormTableCommandBinding::Unbound,
+    )
+}
+
+#[cfg(test)]
+mod command_set_ownership_tests {
+    use super::*;
+
+    #[test]
+    fn table_command_binding_separates_collection_and_dynamic_list_uuids() {
+        const OUT_COLL: &str = "49602716-fea6-497f-8047-726404038857";
+        const OUT_DL: &str = "825c1c15-ef8f-47ab-b002-e6b84b3e5b10";
+        const DEL_COLL_IR: &str = "8d772f97-c0ef-47c0-9cb0-efea28c61341";
+        const DEL_REF_DL: &str = "ec576e13-1e76-4c33-98aa-a33204514227";
+
+        assert!(form_table_command_uuid_matches_binding(
+            OUT_COLL,
+            "OutputList",
+            FormTableCommandBinding::NonDynamicList
+        ));
+        assert!(!form_table_command_uuid_matches_binding(
+            OUT_DL,
+            "OutputList",
+            FormTableCommandBinding::NonDynamicList
+        ));
+        assert!(form_table_command_uuid_matches_binding(
+            OUT_DL,
+            "OutputList",
+            FormTableCommandBinding::DynamicListRefObject
+        ));
+        assert!(!form_table_command_uuid_matches_binding(
+            OUT_COLL,
+            "OutputList",
+            FormTableCommandBinding::DynamicListRefObject
+        ));
+        assert!(form_table_command_uuid_matches_binding(
+            DEL_COLL_IR,
+            "Delete",
+            FormTableCommandBinding::DynamicListInfoRegister
+        ));
+        assert!(!form_table_command_uuid_matches_binding(
+            DEL_REF_DL,
+            "Delete",
+            FormTableCommandBinding::DynamicListInfoRegister
+        ));
+        assert!(form_table_command_uuid_matches_binding(
+            DEL_REF_DL,
+            "Delete",
+            FormTableCommandBinding::DynamicListRefObject
+        ));
+        assert!(!form_table_command_uuid_matches_binding(
+            DEL_COLL_IR,
+            "Delete",
+            FormTableCommandBinding::DynamicListRefObject
+        ));
+        assert!(!form_table_command_uuid_matches_binding(
+            "51c99108-107c-43e1-8918-e48835bf2495",
+            "SelectAll",
+            FormTableCommandBinding::DynamicListNoMainTable
+        ));
+        assert!(form_table_command_uuid_matches_binding(
+            "51c99108-107c-43e1-8918-e48835bf2495",
+            "SelectAll",
+            FormTableCommandBinding::NonDynamicList
+        ));
+    }
+
+    #[test]
+    fn list_owner_capabilities_gate_posting_and_date_interval() {
+        let index = MetadataFieldDeclarationIndex::default()
+            .with_table(
+                "InformationRegister.Flat",
+                MetadataTableStandardAttributes::default().with_periodical(false),
+            )
+            .with_table(
+                "InformationRegister.Dated",
+                MetadataTableStandardAttributes::default().with_periodical(true),
+            )
+            .with_table(
+                "Document.NoPost",
+                MetadataTableStandardAttributes::default().with_posting(false),
+            )
+            .with_table(
+                "Document.CanPost",
+                MetadataTableStandardAttributes::default().with_posting(true),
+            );
+
+        assert!(!form_list_owner_declares_standard_command(
+            "Post",
+            Some("InformationRegister.Flat"),
+            Some(&index)
+        ));
+        assert!(!form_list_owner_declares_standard_command(
+            "SetDateInterval",
+            Some("InformationRegister.Flat"),
+            Some(&index)
+        ));
+        assert!(form_list_owner_declares_standard_command(
+            "SetDateInterval",
+            Some("InformationRegister.Dated"),
+            Some(&index)
+        ));
+        assert!(!form_list_owner_declares_standard_command(
+            "Post",
+            Some("Document.NoPost"),
+            Some(&index)
+        ));
+        assert!(form_list_owner_declares_standard_command(
+            "Post",
+            Some("Document.CanPost"),
+            Some(&index)
+        ));
+    }
 }
 
 /// A document field's own `<CommandSet>`, read at the offset the record itself
@@ -21801,6 +24161,7 @@ fn parse_form_field_command_set_excluded_commands(
             ("FormattedDocumentField", Some("17")) => {
                 form_formatted_document_standard_command_suffix
             }
+            ("PlannerField", Some("19")) => crate::form_schema::form_planner_standard_command_suffix,
             _ => return Vec::new(),
         };
     let Some(uuids) = fields
@@ -21950,7 +24311,39 @@ fn form_child_item_conditional_prefix_slot(wrapper: &str, raw_fields: &[&str]) -
     // `UserVisible`-common tuple is an addition record -- 136 of them in ERP УХ,
     // none anywhere else, all 25 members long, all carrying the `{id, form-uuid}`
     // identity at slot 1 and a `0`/`1`/`2` kind code behind the prefix.
-    (matches!(wrapper, "35" | "5")
+    // Two native formatted-document items in ERP/UAT insert an explicit
+    // default-true tuple before discriminator 17. Native XML omits it; the
+    // positional fallback instead invented UserVisible=false.
+    let formatted_document_default = wrapper == "37"
+        && raw_fields.len() == 60
+        && raw_fields.get(6).map(|value| value.trim()) == Some("17")
+        && raw_fields
+            .get(5)
+            .and_then(|value| parse_form_conditional_user_visible_common(value))
+            == Some(true);
+    // An 8.5.1 adopted `InputField` down-converted `48 -> 37` (len 60, bag `36`
+    // len 66) may carry an explicit default-true visibility prefix ahead of
+    // discriminator `2`. Native 2.21 XML omits `<UserVisible>`; stripping the
+    // prefix suppresses the positional fallback that fabricated `false` and
+    // lets `FormFieldSchema` read `options[65]` (`ExtendedEditMultipleValues`).
+    let input_field_v85_default = wrapper == "37"
+        && raw_fields.len() == 60
+        && crate::mssql_dump::extension::active().is_some()
+        && raw_fields.get(6).map(|value| value.trim()) == Some("2")
+        && raw_fields
+            .get(5)
+            .and_then(|value| parse_form_conditional_user_visible_common(value))
+            == Some(true)
+        && raw_fields.get(40).is_some_and(|bag| {
+            split_1c_braced_fields(bag.trim(), 0).is_some_and(|bag_fields| {
+                bag_fields.first().map(|v| v.trim()) == Some("36") && bag_fields.len() == 66
+            })
+        });
+    let period_visibility = wrapper == "37" && period_field_has_visibility_prefix(raw_fields);
+    ((matches!(wrapper, "35" | "5")
+        || formatted_document_default
+        || input_field_v85_default
+        || period_visibility)
         && raw_fields.get(4).map(|value| value.trim()) == Some("1")
         && raw_fields
             .get(5)
@@ -22089,8 +24482,8 @@ fn form_item_record_canonical_revision(
         // 20, not 21: revision `30` added two trailing members where the leading
         // member advanced by one.  The leading member names the revision; only
         // the measured arity says which shape it is, so the guard pins the one
-        // length the corpus writes.  A `29` record of any other length stays
-        // refused rather than padded on the strength of a formula.
+        // length the corpus writes. The separate prefixed form is recognized
+        // by its conditional slot and item identity, not by length alone.
         //
         // Collision pre-flight: over every braced block of the dumped layouts
         // no `{29,...}` at 49 members is anything but a class-anchored button.
@@ -22199,13 +24592,99 @@ fn form_button_record_is_full_length_30(fields: &[&str]) -> bool {
     }
 }
 
+fn is_legacy_form_item_identity(fields: &[&str]) -> bool {
+    fields.get(1).and_then(|v| split_1c_braced_fields(v.trim(), 0))
+        .is_some_and(|id| matches!(id.as_slice(), [number, kind]
+            if number.trim().parse::<i32>().is_ok() && kind.trim().eq_ignore_ascii_case(FORM_ITEM_TYPE_UUID)))
+}
+
+/// Table v53 predates FileDragMode. Unlike v54 it has two fewer members;
+/// the missing mode is the legacy "AsFile", not a missing or invalid scalar.
+/// Validate the same counted bag, fixed tail and optional visibility
+/// prefix as current v55. This avoids treating an arbitrary list as a table.
+fn legacy_table_53<'a>(fields: &[&'a str]) -> Option<Vec<&'a str>> {
+    if fields.len() < 97 || !is_legacy_form_item_identity(fields) {
+        return None;
+    }
+    let mut normalized = Vec::with_capacity(fields.len() + 2);
+    normalized.push("55");
+    normalized.extend_from_slice(&fields[1..]);
+    normalized.extend(["0", "0"]);
+    let prefix = form_conditional_table_schema("55", &normalized).map(|s| s.prefix_slot());
+    let plain;
+    let check = if let Some(slot) = prefix {
+        plain = normalized.iter().enumerate()
+            .filter_map(|(i, v)| (i != slot).then_some(*v)).collect::<Vec<_>>();
+        plain.as_slice()
+    } else {
+        normalized.as_slice()
+    };
+    parse_1c_quoted_string_with_len(check.get(5)?.trim())?;
+    let schema = FormTableSchema::from_raw_layout("55", "Table", check)?;
+    let count_slot = schema.counted_property_bag_pair_count_slot();
+    let count = check.get(count_slot)?.trim().parse::<usize>().ok()?;
+    if 99usize.checked_add(count.checked_mul(2)?)? > check.len() {
+        return None;
+    }
+    Some(normalized)
+}
+
+#[test]
+fn legacy_forms_validate_count_and_visibility_before_extending_the_tail() {
+    let identity = "{1,02023637-7868-4a5f-8576-835a76e0c9ba}";
+    let yes = r#"{0,{0,{"B",1},0}}"#;
+    let mut fields = vec!["0"; 97];
+    fields[0] = "53";
+    fields[1] = identity;
+    fields[5] = r#""TableOne""#;
+    fields[19] = "10";
+    fields[20] = "10";
+    fields[84] = "1";
+    assert!(normalize_form_item_record_revision(&fields[..96]).is_none());
+    let ordinary = normalize_form_item_record_revision(&fields).unwrap();
+    assert_eq!(ordinary.len(), 99);
+    assert_eq!(ordinary[97], "0");
+    fields[54] = "1";
+    assert!(normalize_form_item_record_revision(&fields).is_none());
+    fields[54] = "0";
+    fields[4] = "1";
+    fields.insert(5, yes);
+    let shifted = normalize_form_item_record_revision(&fields).unwrap();
+    assert_eq!(shifted.len(), 100);
+    assert_eq!(shifted[6], r#""TableOne""#);
+    fields[5] = "1";
+    assert!(normalize_form_item_record_revision(&fields).is_none());
+    let mut button = vec!["0"; 50];
+    button[0] = "29";
+    button[1] = identity;
+    button[3] = "1";
+    button[4] = yes;
+    button[6] = r#""Confirm""#;
+    let normalized = normalize_form_item_record_revision(&button).unwrap();
+    assert_eq!(normalized.len(), 53);
+    assert_eq!(normalized[0], "31");
+    assert_eq!(form_button_top_level_offset(&normalized), 1);
+    button[4] = "{0}";
+    assert!(normalize_form_item_record_revision(&button).is_none());
+}
+
 /// Rewrite a short item-record revision into its canonical one, or `None` when
 /// the record already declares the canonical revision (the overwhelmingly
 /// common case, which stays allocation-free).
 fn normalize_form_item_record_revision<'a>(fields: &[&'a str]) -> Option<Vec<&'a str>> {
     let wrapper = fields.first()?.trim();
+    if wrapper == "53" {
+        return legacy_table_53(fields);
+    }
     let (canonical, dropped_trailing) = if form_button_record_is_full_length_30(fields) {
         ("31", 0)
+    } else if wrapper == "29" && fields.len() == 50
+        && is_legacy_form_item_identity(fields)
+        && fields[3].trim() == "1"
+        && parse_form_conditional_user_visible_common(fields[4]).is_some()
+        && parse_1c_quoted_string_with_len(fields[6].trim()).is_some()
+    {
+        ("31", 3)
     } else {
         form_item_record_canonical_revision(wrapper, fields.len())?
     };
@@ -22284,6 +24763,7 @@ pub(super) fn form_child_item_tag(wrapper: &str, fields: &[&str]) -> Option<&'st
                 "14" => (wrapper == "37").then_some("GraphicalSchemaField"),
                 "15" => (wrapper == "37").then_some("HTMLDocumentField"),
                 "17" => Some("FormattedDocumentField"),
+                "18" => (wrapper == "37" && fields.len() == 59).then_some("PeriodField"),
                 // The PDF viewer field. Census of UT 11.5.27.75: the
                 // configuration holds exactly five items whose wrapper-`37`
                 // record spells `20` in the discriminator slot, and they are
@@ -22311,6 +24791,85 @@ pub(super) fn form_child_item_tag(wrapper: &str, fields: &[&str]) -> Option<&'st
         "73" => Some("Table"),
         "55" => Some("Table"),
         _ => None,
+    }
+}
+
+// These are the only independently observed PeriodField visibility prefixes.
+// The surrounding normalized control is otherwise unchanged, including the
+// title, primary binding, ordinary Visible and Enabled slots.
+fn period_field_has_visibility_prefix(fields: &[&str]) -> bool {
+    fields.len() == 60
+        && fields.get(4).map(|field| field.trim()) == Some("1")
+        && fields.get(6).map(|field| field.trim()) == Some("18")
+        && fields.get(5).is_some_and(|field| {
+            let bytes = field.bytes().filter(|byte| !byte.is_ascii_whitespace());
+            bytes.clone().eq(b"{0,{0,{\"B\",0},0}}".iter().copied())
+                || bytes.eq(b"{0,{0,{\"B\",1},0}}".iter().copied())
+        })
+}
+
+fn supports_period_field_item_layout(fields: &[&str]) -> bool {
+    let offset = form_input_field_top_level_offset(fields);
+    (matches!((fields.len(), offset), (59, 0) | (60, 1)))
+        && (offset == 0 || period_field_has_visibility_prefix(fields))
+        && matches!(fields.get(7 + offset).map(|value| value.trim()), Some("0" | "1" | "2"))
+        && [13, 43].into_iter().all(|slot| {
+            matches!(fields.get(slot + offset).map(|value| value.trim()), Some("0" | "1"))
+        })
+        && fields.get(39 + offset).is_some_and(|value| {
+            crate::form_schema::supports_period_field_base_options(value)
+        })
+}
+
+// Only the measured default option layout is writable. Do not produce a form
+// without its control when a native record has unmeasured option members.
+fn unsupported_period_field_item(layout: &str) -> Option<String> {
+    if !layout.contains("18,") {
+        return None;
+    }
+    for (start, _) in layout.match_indices("{37,") {
+        let Some(end) = scan_1c_braced_value(layout, start) else { continue };
+        let Some(fields) = split_1c_braced_fields(&layout[start..end], 0) else { continue };
+        let offset = form_input_field_top_level_offset(&fields);
+        if fields.get(5 + offset).map(|value| value.trim()) != Some("18") {
+            continue;
+        }
+        let Some(id) = form_child_item_id(&fields) else { continue };
+        if !supports_period_field_item_layout(&fields) {
+            return Some(id.to_owned());
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod period_field_layout_tests {
+    use super::*;
+
+    #[test]
+    fn stock_period_visibility_prefix_does_not_change_bound_slots() {
+        let mut fields = vec!["0"; 59];
+        fields[0] = "37";
+        fields[5] = "18";
+        fields[6] = "\"period\"";
+        fields[7] = "2";
+        fields[11] = "{1,{7111}}";
+        fields[39] = crate::form_schema::FORM_PERIOD_FIELD_BASE_OPTIONS;
+        assert!(supports_period_field_item_layout(&fields));
+        assert_eq!(form_child_item_conditional_prefix_slot("37", &fields), None);
+        let mut shifted = fields.clone();
+        shifted[4] = "1";
+        shifted.insert(5, "{0, {0, {\"B\",0},0}}");
+        assert_eq!(shifted[12], fields[11]);
+        assert!(supports_period_field_item_layout(&shifted));
+        assert_eq!(form_child_item_conditional_prefix_slot("37", &shifted), Some(5));
+        shifted[5] = "{0,{0,{\"B\",1},0}}";
+        assert!(supports_period_field_item_layout(&shifted));
+        shifted[5] = "{0,{0,{\"B\",2},0}}";
+        assert!(!supports_period_field_item_layout(&shifted));
+        shifted[5] = "{0,{0,{\"B\",1},0}}";
+        shifted[40] = "{2,0}";
+        assert!(!supports_period_field_item_layout(&shifted));
     }
 }
 
@@ -22409,13 +24968,11 @@ pub(super) fn parse_form_child_item_title(
     // that read `formatted="true"`, with no third code. The flag had no
     // reader, so every picture decoration was written `formatted="false"`.
     if tag == "PictureDecoration"
-        && let Some(formatted) = parse_form_picture_decoration_title_formatted(fields)
+        && let Some((values, formatted)) = parse_form_picture_decoration_title(fields)
     {
-        let values = fields
-            .get(7)
-            .map(|field| parse_form_localized_strings(field))
-            .unwrap_or_default();
-        if !values.is_empty() {
+        // Slot 7 is only the unformatted copy. The title record holds full
+        // text markup, and formatted=true itself survives an empty value.
+        if formatted || !values.is_empty() {
             return (values, Some(formatted));
         }
     }
@@ -22454,9 +25011,8 @@ pub(super) fn parse_form_child_item_title(
     (values, None)
 }
 
-/// The formatted flag of a `PictureDecoration` title, read under the same
-/// shape guard the label decoration's title record answers to.
-fn parse_form_picture_decoration_title_formatted(fields: &[&str]) -> Option<bool> {
+/// The actual localized text and its formatting flag, not the flat cache.
+fn parse_form_picture_decoration_title(fields: &[&str]) -> Option<(Vec<(String, String)>, bool)> {
     if fields.first().map(|field| field.trim()) != Some("12")
         || fields.len() != 36
         || fields.get(5).map(|field| field.trim()) != Some("1")
@@ -22468,11 +25024,9 @@ fn parse_form_picture_decoration_title_formatted(fields: &[&str]) -> Option<bool
     if title.len() != 3 || title.first()?.trim() != "1" {
         return None;
     }
-    match title.get(2)?.trim() {
-        "0" => Some(false),
-        "1" => Some(true),
-        _ => None,
-    }
+    let values = parse_form_localized_strings(title.get(1)?);
+    let formatted = form_chart_bool(title.get(2)?)? == "true";
+    Some((values, formatted))
 }
 
 pub(super) fn parse_form_label_decoration_title(
@@ -22598,11 +25152,12 @@ pub(super) fn parse_form_field_tooltip_representation(
 ) -> Option<&'static str> {
     let slot = if let Some(schema) = table_schema {
         schema.tooltip_representation_slot(fields)?
-    } else if tag == "GanttChartField" && wrapper == "37" {
-        // The Gantt chart keeps the shared field slot 50, which a reverse
-        // offset cannot reach once its nested table trails the record. Монитор
-        // `Catalogs/Блокировки/Forms/ФормаЭлемента` stores `2` there and the
-        // platform writes `Balloon`.
+    } else if matches!(tag, "GanttChartField" | "SpreadSheetDocumentField") && wrapper == "37" {
+        // Fields that can carry trailing nested items/additions past slot 58
+        // (GanttChartField nested table, SpreadSheetDocumentField
+        // ViewStatusAddition) keep the shared ToolTipRepresentation slot at
+        // `50 + top_level_offset`, which a reverse offset from `fields.len()`
+        // misses once the trailing item is present.
         50 + form_input_field_top_level_offset(fields)
     } else {
         form_tooltip_representation_schema(
@@ -22651,8 +25206,16 @@ fn parse_form_extended_tooltip_option_events(fields: &[&str]) -> Option<Vec<Form
     if count == 0 {
         return Some(Vec::new());
     }
+    let non_empty_handlers = (0..count)
+        .filter(|&j| {
+            fields
+                .get(2 + 2 * j)
+                .and_then(|raw| parse_1c_quoted_string(raw.trim()))
+                .is_some_and(|handler| !handler.is_empty())
+        })
+        .count();
     let events = parse_form_child_item_event_record(fields, true);
-    (events.len() == count).then_some(events)
+    (events.len() == non_empty_handlers).then_some(events)
 }
 
 /// The leading member of a braced value, as its split would trim it, and the
@@ -22675,7 +25238,7 @@ fn form_braced_leading_member(field: &str) -> Option<(&str, u8)> {
 /// [`form_child_item_tag`] names, and the older revisions
 /// `form_item_record_canonical_revision` normalizes to one of them.
 const FORM_CHILD_ITEM_LEADING_MEMBERS: &[&str] = &[
-    "5", "6", "11", "12", "22", "29", "30", "31", "34", "35", "37", "48", "54", "55", "73",
+    "5", "6", "11", "12", "22", "29", "30", "31", "34", "35", "37", "48", "53", "54", "55", "73",
 ];
 
 /// Whether a member could be a child-item record, by its leading member.
@@ -22731,6 +25294,48 @@ fn form_child_item_extended_tooltip_identity(fields: &[&str]) -> Option<(String,
         }
         Some((id.to_string(), name))
     })
+}
+
+/// Reconcile a physical associated-item reference against the final parsed
+/// form tree. An InputField may be parsed through the table's nested field
+/// layout and omitted by the earlier raw index, although its own tooltip
+/// exists (native УАТ tooltip 3328). Only an unambiguous emitted tooltip id
+/// can replace the physical spelling; other ids remain untouched.
+fn resolve_form_tooltip_associations(items: &mut [FormChildItem]) {
+    fn has_physical(items: &[FormChildItem]) -> bool {
+        items.iter().any(|item| {
+            item.associated_table_element_id.as_deref().is_some_and(|id| id.ends_with(FORM_ITEM_TYPE_UUID))
+                || has_physical(&item.child_items)
+        })
+    }
+    fn collect(items: &[FormChildItem], found: &mut BTreeMap<String, Option<String>>) {
+        for item in items {
+            if let Some(tooltip) = &item.extended_tooltip
+                && tooltip.id != "0"
+            {
+                found.entry(tooltip.id.clone())
+                    .and_modify(|previous| *previous = None)
+                    .or_insert_with(|| Some(tooltip.name.clone()));
+            }
+            collect(&item.child_items, found);
+        }
+    }
+    fn apply(items: &mut [FormChildItem], found: &BTreeMap<String, Option<String>>) {
+        for item in items {
+            if let Some((id, kind)) = item.associated_table_element_id.as_deref().and_then(|value| value.split_once(':'))
+                && kind == FORM_ITEM_TYPE_UUID
+                && let Some(Some(name)) = found.get(id)
+            {
+                item.associated_table_element_id = Some(name.clone());
+            }
+            apply(&mut item.child_items, found);
+        }
+    }
+    if has_physical(items) {
+        let mut found = BTreeMap::new();
+        collect(items, &mut found);
+        apply(items, &found);
+    }
 }
 
 /// Whether the member at `index` is a child item: every child record follows
@@ -22887,7 +25492,7 @@ pub(super) fn parse_form_child_item_extended_tooltip(
         };
         tooltip.text_color = nested
             .get(schema.text_color_slot())
-            .and_then(|field| parse_form_label_field_text_color(field, object_refs));
+            .and_then(|field| parse_form_control_color(field, object_refs));
         tooltip.font_xml = nested
             .get(schema.font_slot())
             .and_then(|field| parse_form_font_tuple_xml(field, object_refs));
@@ -23181,13 +25786,12 @@ fn parse_form_page_picture(
     parse_form_owned_picture(raw, &value, value_schema, "Picture", object_refs)
 }
 
-fn parse_form_field_header_picture(
+fn form_field_header_picture_parts<'a>(
     wrapper: &str,
     item_tag: &str,
-    fields: &[&str],
+    fields: &[&'a str],
     top_level_offset: usize,
-    object_refs: &BTreeMap<String, String>,
-) -> Option<FormOwnedPicture> {
+) -> Option<(&'a str, Vec<&'a str>, FormPictureValueSchema)> {
     let picture_slot = 29 + top_level_offset;
     let raw = fields.get(picture_slot)?.trim();
     let value = split_1c_braced_fields(raw, 0)?;
@@ -23201,7 +25805,19 @@ fn parse_form_field_header_picture(
     if schema.picture_slot() != picture_slot {
         return None;
     }
-    parse_form_owned_picture(raw, &value, schema.picture(), "HeaderPicture", object_refs)
+    Some((raw, value, schema.picture()))
+}
+
+fn parse_form_field_header_picture(
+    wrapper: &str,
+    item_tag: &str,
+    fields: &[&str],
+    top_level_offset: usize,
+    object_refs: &BTreeMap<String, String>,
+) -> Option<FormOwnedPicture> {
+    let (raw, value, schema) =
+        form_field_header_picture_parts(wrapper, item_tag, fields, top_level_offset)?;
+    parse_form_owned_picture(raw, &value, schema, "HeaderPicture", object_refs)
 }
 
 /// `FooterPicture` of a field, read from the slot behind its header picture.
@@ -23382,6 +25998,41 @@ pub(super) fn parse_form_picture_field_nonselected_picture_text(
         .unwrap_or_default()
 }
 
+/// The prefixed 11/36 PictureDecoration's revision-2 option tuple ends
+/// after Events. The native dump reads its hyperlink flag at slot 2 and
+/// emits FileDragMode=AsFile even for flag 0 and an empty picture. Do not
+/// synthesize this mode on malformed tuples or on later revisions.
+fn parse_legacy_picture_decoration_hyperlink(
+    stored_fields: &[&str],
+    prefix_slot: Option<usize>,
+    options: &[&str],
+) -> Option<bool> {
+    if prefix_slot != Some(5)
+        || stored_fields.len() != 36
+        || stored_fields.first()?.trim() != "11"
+        || !is_legacy_form_item_identity(stored_fields)
+    {
+        return None;
+    }
+    let [revision, picture, hyperlink, _size, zoomable, _text, _color, _border, start_drag, drag, _events] =
+        options
+    else {
+        return None;
+    };
+    if revision.trim() != "2" || [zoomable, start_drag, drag].iter().any(|flag| {
+        !matches!(flag.trim(), "0" | "1")
+    }) {
+        return None;
+    }
+    let picture = split_1c_braced_fields(picture.trim(), 0)?;
+    FormPictureValueSchema::from_raw_layout(&picture)?;
+    match hyperlink.trim() {
+        "0" => Some(false),
+        "1" => Some(true),
+        _ => None,
+    }
+}
+
 pub(super) fn parse_form_picture_decoration_file_drag_mode(
     fields: &[&str],
 ) -> Option<&'static str> {
@@ -23401,12 +26052,16 @@ pub(super) fn parse_form_child_item_picture_value(
     )
 }
 
+fn popup_picture_member<'a>(options: &[&'a str]) -> Option<&'a str> {
+    options.get(1).map(|field| field.trim())
+}
+
 pub(super) fn parse_form_popup_picture_value(
     field: &str,
     object_refs: &BTreeMap<String, String>,
 ) -> Option<(String, bool)> {
     let nested = split_1c_braced_fields(field.trim(), 0)?;
-    parse_form_child_item_picture_value(nested.get(1)?.trim(), object_refs)
+    parse_form_child_item_picture_value(popup_picture_member(&nested)?, object_refs)
 }
 
 fn parse_form_schema_backed_child_item_events(
@@ -23420,21 +26075,19 @@ fn parse_form_schema_backed_child_item_events(
     if let Some((special_schema, options)) = special_field_layout
         && let Some(schema) =
             FormChildItemEventCollectionSchema::from_special_field_schema(*special_schema)
-        && let Some(record) = options
-            .get(schema.collection_slot())
-            .and_then(|field| split_1c_braced_fields(field.trim(), 0))
+        && let Some(raw_record) = options.get(schema.collection_slot()).map(|field| field.trim())
+        && let Some(record) = split_1c_braced_fields(raw_record, 0)
     {
-        return parse_form_schema_backed_event_record(schema, &record);
+        return parse_form_schema_backed_event_record(schema, raw_record, &record);
     }
 
     if let Some((field_schema, options)) = field_schema_and_options
         && let Some(schema) =
             FormChildItemEventCollectionSchema::from_field_schema(*field_schema, tag)
-        && let Some(record) = options
-            .get(schema.collection_slot())
-            .and_then(|field| split_1c_braced_fields(field.trim(), 0))
+        && let Some(raw_record) = options.get(schema.collection_slot()).map(|field| field.trim())
+        && let Some(record) = split_1c_braced_fields(raw_record, 0)
     {
-        return parse_form_schema_backed_event_record(schema, &record);
+        return parse_form_schema_backed_event_record(schema, raw_record, &record);
     }
 
     // A `Pages` record that carries the conditional `UserVisible`-common
@@ -23465,11 +26118,12 @@ fn parse_form_schema_backed_child_item_events(
             },
             &container,
         )
-        && let Some(record) = container
+        && let Some(raw_record) = container
             .get(schema.collection_slot())
-            .and_then(|field| split_1c_braced_fields(field.trim(), 0))
+            .map(|field| field.trim())
+        && let Some(record) = split_1c_braced_fields(raw_record, 0)
     {
-        return parse_form_schema_backed_event_record(schema, &record);
+        return parse_form_schema_backed_event_record(schema, raw_record, &record);
     }
 
     Vec::new()
@@ -23477,8 +26131,35 @@ fn parse_form_schema_backed_child_item_events(
 
 fn parse_form_schema_backed_event_record(
     schema: FormChildItemEventCollectionSchema,
+    raw_record: &str,
     fields: &[&str],
 ) -> Vec<FormBodyEvent> {
+    if crate::mssql_dump::extension::active().is_some()
+        && let Some(bindings) = super::form_extension::parse_form_event_block(raw_record)
+    {
+        let mut adopted_events = Vec::with_capacity(bindings.len());
+        let mut valid = true;
+        for binding in bindings {
+            let Some(name) = schema.event_name(&binding.event) else {
+                valid = false;
+                break;
+            };
+            let handler = binding.handler.trim();
+            if !is_probable_form_event_handler(handler) {
+                valid = false;
+                break;
+            }
+            adopted_events.push(FormBodyEvent {
+                name: name.to_string(),
+                handler: handler.to_string(),
+                call_type: None,
+                local_call_type: super::form_extension::call_type_name(binding.code),
+            });
+        }
+        if valid {
+            return adopted_events;
+        }
+    }
     let Some(count) = fields
         .first()
         .and_then(|field| field.trim().parse::<usize>().ok())
@@ -23589,6 +26270,7 @@ fn parse_form_schema_backed_event_record(
                 name: name.to_string(),
                 handler: handler.to_string(),
                 call_type: None,
+                local_call_type: None,
             });
         }
         for extra in extra_handlers {
@@ -23596,6 +26278,7 @@ fn parse_form_schema_backed_event_record(
                 name: name.to_string(),
                 handler: extra,
                 call_type: None,
+                local_call_type: None,
             });
         }
     }
@@ -23620,6 +26303,35 @@ pub(super) fn parse_form_child_item_event_fields(
             })
         {
             continue;
+        }
+        if crate::mssql_dump::extension::active().is_some()
+            && let Some(bindings) = super::form_extension::parse_form_event_block(field)
+        {
+            let mut adopted_events = Vec::with_capacity(bindings.len());
+            let mut valid = true;
+            for binding in bindings {
+                let Some(name) =
+                    parse_form_child_item_event_identifier(&binding.event, names_events)
+                else {
+                    valid = false;
+                    break;
+                };
+                let handler = binding.handler.trim();
+                if !is_probable_form_event_handler(handler) {
+                    valid = false;
+                    break;
+                }
+                adopted_events.push(FormBodyEvent {
+                    name,
+                    handler: handler.to_string(),
+                    call_type: None,
+                    local_call_type: super::form_extension::call_type_name(binding.code),
+                });
+            }
+            if valid {
+                append_unique_form_body_events(&mut events, adopted_events);
+                continue;
+            }
         }
         let Some(nested) = split_1c_braced_fields(field, 0) else {
             continue;
@@ -23803,6 +26515,35 @@ pub(super) fn collect_form_nested_child_item_event_records(
         if !field.starts_with('{') {
             continue;
         }
+        if crate::mssql_dump::extension::active().is_some()
+            && let Some(bindings) = super::form_extension::parse_form_event_block(field)
+        {
+            let mut adopted_events = Vec::with_capacity(bindings.len());
+            let mut valid = true;
+            for binding in bindings {
+                let Some(name) =
+                    parse_form_child_item_event_identifier(&binding.event, NAMES_EVENTS)
+                else {
+                    valid = false;
+                    break;
+                };
+                let handler = binding.handler.trim();
+                if !is_probable_form_event_handler(handler) {
+                    valid = false;
+                    break;
+                }
+                adopted_events.push(FormBodyEvent {
+                    name,
+                    handler: handler.to_string(),
+                    call_type: None,
+                    local_call_type: super::form_extension::call_type_name(binding.code),
+                });
+            }
+            if valid {
+                append_unique_form_body_events(events, adopted_events);
+                continue;
+            }
+        }
         let Some(nested) = split_1c_braced_fields(field, 0) else {
             continue;
         };
@@ -23830,6 +26571,7 @@ pub(super) fn parse_form_child_item_event_pair(
         name: event,
         handler: handler.to_string(),
         call_type: None,
+        local_call_type: None,
     })
 }
 
@@ -23979,6 +26721,24 @@ pub(super) fn parse_form_child_item_data_path(
     // tells the two apart.
     let aggregate_member = parent_data_path.is_none();
     let parse_bound_slot = |field: &str, aggregate: bool| {
+        if crate::mssql_dump::extension::active().is_some()
+            && let Some((item_id, members)) = parse_form_item_rooted_chain(field)
+            && owner_scoped_bindings
+                .empty_binding_table_ids
+                .contains(item_id)
+            && let [member] = members.as_slice()
+            && let [column_id] = member.as_slice()
+            && let Some(column_num) = parse_form_chain_numeric_id(column_id)
+                .and_then(|value| value.parse::<i64>().ok())
+            && column_num > 0
+            && !owner_scoped_bindings
+                .table_additional_columns
+                .contains_key(&(item_id.to_string(), column_num.to_string()))
+        {
+            return FormOwnerScopedDataPath::Resolved(format!(
+                "{item_id}:{FORM_ITEM_TYPE_UUID}/{column_num}"
+            ));
+        }
         // The direct `{2,{attribute},{column}}` record is the field map's own
         // verdict, including both negative facts it carries: column zero on a
         // dynamic list means that no DataPath is written, and an unresolved
@@ -24077,6 +26837,7 @@ pub(super) fn parse_form_child_item_data_path(
                 .or_else(|| {
                     resolve_form_document_register_records_data_path(
                         field,
+                        aggregate,
                         attribute_metadata_owners_by_id,
                         object_refs,
                     )
@@ -24120,6 +26881,15 @@ pub(super) fn parse_form_child_item_data_path(
             }
         });
         scoped
+            .or_else(|| {
+                FormOwnerScopedDataPath::from_option(
+                    resolve_form_item_rooted_tabular_section_standard_attribute_path(
+                        field,
+                        table_name_by_id,
+                        owner_scoped_bindings,
+                    ),
+                )
+            })
             .or_else(|| {
                 FormOwnerScopedDataPath::from_option(resolve_form_item_scoped_current_data_path(
                     field,
@@ -24337,14 +27107,31 @@ pub(super) fn parse_form_child_item_data_path(
             if members.len() != 20 {
                 return None;
             }
-            let attribute_id =
-                parse_form_single_segment_chain_id(fields.get(input_slots[0])?.trim())?;
+            let physical_owner = fields.get(input_slots[0])?.trim();
+            let attribute_id = parse_form_single_segment_chain_id(physical_owner);
             let resolve = |member: usize| {
-                resolve_form_attribute_declared_column_path(
-                    members.get(member)?.trim(),
-                    &attribute_id,
-                    attribute_names_by_id,
-                    owner_scoped_bindings,
+                let bound = members.get(member)?.trim();
+                if let Some(attribute_id) = &attribute_id {
+                    return resolve_form_attribute_declared_column_path(
+                        bound, attribute_id, attribute_names_by_id, owner_scoped_bindings,
+                    );
+                }
+                // A nested editor stores just the UUID-bearing terminal,
+                // relative to the field's own primary chain. Native УАТ
+                // writes this joined path physically when the UUID is absent.
+                let segments = form_bound_chain_segment_fields(bound)?;
+                let [terminal] = segments.as_slice() else { return None };
+                let pair = split_1c_braced_fields(terminal.trim(), 0)?;
+                let [marker, uuid] = pair.as_slice() else { return None };
+                if marker.trim() != "0" || parse_non_zero_uuid(uuid.trim()).is_none() {
+                    return None;
+                }
+                let joined = form_bound_chain_with_extra_segments(physical_owner, &[terminal])?;
+                resolve_form_absent_metadata_physical_data_path(&joined, object_refs).or_else(
+                    || match parse_direct_slot(&joined, true) {
+                        FormOwnerScopedDataPath::Resolved(path) => Some(path),
+                        _ => None,
+                    },
                 )
             };
             Some((resolve(9), resolve(12), resolve(15)))
@@ -24403,6 +27190,9 @@ pub(super) fn parse_form_child_item_data_path(
         // form attribute the platform writes in `<DataPath>`, and none of them
         // falls back to a parent path.
         | "GanttChartField" => resolve_slots(primary_slots, &parse_bound),
+        // The normalized PeriodField has a single measured primary binding
+        // in native slot 11. It does not infer a path from the parent table.
+        "PeriodField" => resolve_slots(&[11], &parse_bound),
         "LabelField" => resolve_slots(primary_slots, &parse_direct_bound),
         "TextDocumentField" => resolve_slots(primary_slots, &parse_bound),
         "Button" => button_data_path_slot
@@ -24922,8 +27712,114 @@ fn resolve_form_owner_scoped_button_data_path(
             // `Items.Продукция.CurrentData.Спецификация`.
             .or_else(|| {
                 resolve_form_item_metadata_column_data_path(field, table_name_by_id, object_refs)
+            })
+            // A button targeting a table's current row field by its dynamic-list
+            // or declared-column id (e.g. `{2,{1,02023637-...},{36}}` for
+            // `Items.Список.CurrentData.Posted` where `Posted` has no visible
+            // column in the table) resolves through the same item-rooted chain
+            // walker that field items already use.
+            .or_else(|| {
+                resolve_form_item_rooted_chain_data_path(
+                    field,
+                    table_name_by_id,
+                    owner_scoped_bindings,
+                    object_refs,
+                )
+            })
+            .or_else(|| {
+                resolve_form_button_inferred_projection_data_path(
+                    field,
+                    table_name_by_id,
+                    owner_scoped_bindings,
+                )
             }),
     )
+}
+
+/// Checks whether a table's own binding is `{2,{attr_id},{0,uuid}}` targeting a
+/// direct `TabularSection` of `attr_id`'s confirmed metadata owner.
+pub(super) fn form_table_binding_is_direct_tabular_section(
+    fields: &[&str],
+    table_schema: Option<FormTableSchema>,
+    attribute_metadata_owners_by_id: &BTreeMap<String, FormAttributeMetadataOwner>,
+    object_refs: &BTreeMap<String, String>,
+) -> bool {
+    let Some(schema) = table_schema else {
+        return false;
+    };
+    let Some(raw_binding) = fields.get(schema.data_path_slot()).map(|f| f.trim()) else {
+        return false;
+    };
+    let Some(outer) = split_1c_braced_fields(raw_binding, 0) else {
+        return false;
+    };
+    let [kind, attr_part, member_part] = outer.as_slice() else {
+        return false;
+    };
+    if kind.trim() != "2" {
+        return false;
+    }
+    let Some(attr_fields) = split_1c_braced_fields(attr_part.trim(), 0) else {
+        return false;
+    };
+    let [attr_id] = attr_fields.as_slice() else {
+        return false;
+    };
+    let Some(member_fields) = split_1c_braced_fields(member_part.trim(), 0) else {
+        return false;
+    };
+    let [member_kind, member_uuid] = member_fields.as_slice() else {
+        return false;
+    };
+    if member_kind.trim() != "0" {
+        return false;
+    }
+    let Some(owner) = attribute_metadata_owners_by_id
+        .get(attr_id.trim())
+        .and_then(|meta| meta.exact_single_type_reference.as_deref())
+        .and_then(form_generated_owner_type_from_type_reference)
+        .map(|owner| owner.owner_reference())
+    else {
+        return false;
+    };
+    let Some(reference) = object_refs.get(&member_uuid.trim().to_ascii_lowercase()) else {
+        return false;
+    };
+    reference
+        .strip_prefix(&format!("{owner}.TabularSection."))
+        .is_some_and(|section| !section.is_empty() && !section.contains('.'))
+}
+
+/// Last-resort button DataPath fallback for `{2,{table,item-uuid},{positive}}`
+/// targeting an unmapped manual-query SELECT projection column inferred from
+/// the table's bound DynamicList.
+fn resolve_form_button_inferred_projection_data_path(
+    field: &str,
+    table_name_by_id: &BTreeMap<String, String>,
+    owner_scoped_bindings: &FormOwnerScopedBindingIndexes,
+) -> Option<String> {
+    let (item_id, members) = parse_form_item_rooted_chain(field)?;
+    let [member] = members.as_slice() else {
+        return None;
+    };
+    let [column_id] = member.as_slice() else {
+        return None;
+    };
+    let column_num = parse_form_chain_numeric_id(column_id)?
+        .parse::<u64>()
+        .ok()?;
+    if column_num == 0 || column_num >= 10_000_000 {
+        return None;
+    }
+    let table_name = table_name_by_id.get(item_id)?;
+    let table_root = owner_scoped_bindings.table_root.get(item_id)?;
+    let column_name = owner_scoped_bindings.inferred_button_columns.get(
+        &FormAttributeColumnKey {
+            attribute_id: table_root.attribute_id.clone(),
+            column_id: column_num.to_string(),
+        },
+    )?;
+    Some(format!("Items.{table_name}.CurrentData.{column_name}"))
 }
 
 fn resolve_form_item_metadata_column_data_path(
@@ -25036,6 +27932,17 @@ fn resolve_form_dynamic_list_chain_data_path(
         column_id: numeric[numeric.len() - 1].to_string(),
     };
     let Some(field_name) = owner_scoped_bindings.attribute_columns.get(&key) else {
+        // When the dynamic list already carries a populated field map and this
+        // multi-segment numeric chain targets a column id absent from it, the
+        // bound field no longer exists; return Ambiguous so the caller omits
+        // `<DataPath>` rather than guessing `Список.<ItemName>` from the item name.
+        if owner_scoped_bindings
+            .attribute_columns
+            .keys()
+            .any(|candidate| candidate.attribute_id == attribute_id)
+        {
+            return FormOwnerScopedDataPath::Ambiguous;
+        }
         return FormOwnerScopedDataPath::Unknown;
     };
     let Some(field_name) = field_name else {
@@ -25116,8 +28023,9 @@ fn form_bound_chain_segment_fields(field: &str) -> Option<Vec<&str>> {
 /// `Объект.RegisterRecords._ДемоОстаткиТоваровВМестахХранения` and, under it,
 /// `Period`, `RecordType`, `LineNumber` and the register's own dimensions and
 /// resources.
-fn resolve_form_document_register_records_data_path(
+pub(super) fn resolve_form_document_register_records_data_path(
     field: &str,
+    aggregate: bool,
     attribute_metadata_owners_by_id: &BTreeMap<String, FormAttributeMetadataOwner>,
     object_refs: &BTreeMap<String, String>,
 ) -> Option<String> {
@@ -25152,6 +28060,18 @@ fn resolve_form_document_register_records_data_path(
     let path = format!("{}.{collection_name}.{register_name}", attribute.name);
     match rest {
         [] => Some(path),
+        // A form field and its command argument use the very same chain.
+        // Match every terminal member, not the last numeric code in isolation.
+        [filter, recorder, value]
+            if collection_name == "RegisterRecords"
+                && register_marker.trim() == "0"
+                && register_family == "AccumulationRegister"
+                && matches!(filter.as_slice(), [n] if n.trim() == "-60001")
+                && matches!(recorder.as_slice(), [n] if n.trim() == "-3")
+                && matches!(value.as_slice(), [n] if n.trim() == "-2") =>
+        {
+            Some(format!("{path}.Filter.Recorder.Value"))
+        }
         [terminal] => {
             let member = match terminal.as_slice() {
                 // A record set is a collection, and the collection's own row
@@ -25193,6 +28113,26 @@ fn resolve_form_document_register_records_data_path(
                         uuid.trim(),
                     ) {
                         name
+                    } else if marker.trim() == FORM_AGGREGATE_MEMBER_MARKER {
+                        // The aggregate marker on a register resource read
+                        // from outside any row of the record set names the
+                        // column total, spelled with the `Total` prefix --
+                        // the same rule the chain walker applies to
+                        // `101000000` on a tabular-section column.
+                        let uuid = parse_non_zero_uuid(uuid.trim())?;
+                        let reference = object_refs.get(&uuid)?;
+                        let parts = reference.split('.').collect::<Vec<_>>();
+                        let [family, name, "Resource", leaf] = parts.as_slice() else {
+                            return None;
+                        };
+                        if format!("{family}.{name}") != *register_reference || leaf.is_empty() {
+                            return None;
+                        }
+                        if aggregate {
+                            format!("Total{leaf}")
+                        } else {
+                            (*leaf).to_string()
+                        }
                     } else {
                         let suffix =
                             form_register_record_set_member_suffix(register_family, marker.trim())?;
@@ -25293,11 +28233,11 @@ const CALCULATION_REGISTER_RECORD_SET_STANDARD_ATTRIBUTES: [(&str, &str); 11] = 
 /// No marker is spelled two ways.
 ///
 /// The numbering is the family's own and cannot be borrowed across families:
-/// `-2` is `Period` here and `Recorder` on a calculation register. `Active` is
-/// a member the family has but no corpus binding names, so it has no evidenced
-/// marker here and the slot stays unresolved rather than being guessed.
-const INFORMATION_REGISTER_RECORD_SET_STANDARD_ATTRIBUTES: [(&str, &str); 3] =
-    [("-4", "LineNumber"), ("-3", "Recorder"), ("-2", "Period")];
+/// `-2` is `Period` here and `Recorder` on a calculation register. A native
+/// table bound to an information register record set also carries `{-5}` for
+/// `Active` in its relative `RowPictureDataPath`.
+const INFORMATION_REGISTER_RECORD_SET_STANDARD_ATTRIBUTES: [(&str, &str); 4] =
+    [("-5", "Active"), ("-4", "LineNumber"), ("-3", "Recorder"), ("-2", "Period")];
 
 /// The register family and metadata reference a `cfg:<Family>RecordSet.<Name>`
 /// form-attribute type names.
@@ -25982,12 +28922,36 @@ fn walk_form_bound_chain_members(
     members: &[Vec<&str>],
     attribute_id: &str,
     root_type: Option<&str>,
+    path: String,
+    key: String,
+    owner_scoped_bindings: &FormOwnerScopedBindingIndexes,
+    object_refs: &BTreeMap<String, String>,
+    aggregate: bool,
+) -> Option<(String, String)> {
+    walk_form_bound_chain_members_with_metadata(
+        members,
+        attribute_id,
+        root_type,
+        path,
+        key,
+        owner_scoped_bindings,
+        object_refs,
+        aggregate,
+    )
+    .map(|(path, key, _)| (path, key))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_form_bound_chain_members_with_metadata(
+    members: &[Vec<&str>],
+    attribute_id: &str,
+    root_type: Option<&str>,
     mut path: String,
     mut key: String,
     owner_scoped_bindings: &FormOwnerScopedBindingIndexes,
     object_refs: &BTreeMap<String, String>,
     aggregate: bool,
-) -> Option<(String, String)> {
+) -> Option<(String, String, Option<String>)> {
     let root_key = key.clone();
     // The only segment kind that states a type is a declared column, so a
     // dereferencing marker is answered only when it follows one directly.
@@ -26002,15 +28966,15 @@ fn walk_form_bound_chain_members(
         let previous_type = reached_type.take();
         let previous_metadata_reference = reached_metadata_reference.take();
         match segment.as_slice() {
-            [index, uuid]
+            [row_index, uuid]
                 if uuid
                     .trim()
                     .eq_ignore_ascii_case(FORM_VALUE_TABLE_INDEX_BINDING_UUID) =>
             {
-                let index = parse_form_chain_numeric_id(index)?;
+                let ordinal = parse_form_chain_numeric_id(row_index)?;
                 for target in [&mut path, &mut key] {
                     target.push('[');
-                    target.push_str(index);
+                    target.push_str(ordinal);
                     target.push(']');
                 }
                 // An index does not reach a new member: it picks one element of
@@ -26026,7 +28990,18 @@ fn walk_form_bound_chain_members(
                 // own `СписокВидовСубконто`, a value list, an index, and the
                 // value list's member `0` -- and the platform writes
                 // `Отчет.СписокВидовСубконто[0].Value`.
-                reached_type = previous_type;
+                // A first index can address the attribute itself rather than
+                // a previously reached member. УАТ and ERP's VAT assistant
+                // store {3,{52},{0|1,e67e2953-…},{2}} on a v8:ValueListType
+                // and native writes КомпоновщикиНастроек[0|1].Check. Do not
+                // let an unrelated column numbered 2 steal the terminal.
+                reached_type = previous_type.or_else(|| {
+                    if index == 0 {
+                        root_type.filter(|reference| form_type_reference_is_value_list(reference))
+                    } else {
+                        None
+                    }
+                });
                 reached_metadata_reference = previous_metadata_reference;
             }
             [column_id, uuid]
@@ -26056,11 +29031,30 @@ fn walk_form_bound_chain_members(
             }
             [marker] if marker.trim().starts_with('-') => {
                 let name = match (previous_type, previous_metadata_reference) {
-                    (Some(reference), _) => {
-                        let name = form_standard_attribute_name_for_type_reference(
-                            reference,
-                            marker.trim(),
-                        )?;
+                    (Some(reference), previous_metadata_reference) => {
+                        let name = form_register_record_set_owner(reference)
+                            .and_then(|(family, _)| {
+                                form_register_record_set_standard_attribute_name(
+                                    family,
+                                    marker.trim(),
+                                )
+                            })
+                            .or_else(|| {
+                                if marker.trim() == "-4"
+                                    && index == 1
+                                    && members.len() == 2
+                                    && previous_metadata_reference.is_none()
+                                    && matches!(members[0].as_slice(), [column] if parse_form_chain_numeric_id(column).is_some())
+                                    && owner_scoped_bindings.catalog_column_parent_types.contains(reference)
+                                {
+                                    Some("Parent")
+                                } else {
+                                    form_standard_attribute_name_for_type_reference(
+                                        reference,
+                                        marker.trim(),
+                                    )
+                                }
+                            })?;
                         // A catalogue's `Owner` reaches its one owner's own
                         // reference, so a further standard member of the
                         // owner can still be named (`….Owner.Owner`).
@@ -26119,6 +29113,20 @@ fn walk_form_bound_chain_members(
                 // `ПериодОтгрузки` attribute of type `v8:StandardPeriod`, and
                 // the platform writes `Объект.ПериодОтгрузки.EndDate`.
                 let name = form_standard_period_member_name(column_id.trim())?;
+                for target in [&mut path, &mut key] {
+                    target.push('.');
+                    target.push_str(name);
+                }
+            }
+            [column_id]
+                if previous_type.is_some_and(|reference| {
+                    form_type_reference_is_standard_beginning_date(reference)
+                }) =>
+            {
+                // The built-in standard beginning date numbers its own two
+                // members (`0` Variant, `1` Date) -- the same table the
+                // attribute-rooted route already reads for this type.
+                let name = form_standard_beginning_date_member_name(column_id.trim())?;
                 for target in [&mut path, &mut key] {
                     target.push('.');
                     target.push_str(name);
@@ -26215,6 +29223,33 @@ fn walk_form_bound_chain_members(
             [_, _] if previous_composite_column => return None,
             [marker, uuid] => {
                 let marker = marker.trim();
+                if let Some((register_family, register_reference)) =
+                    previous_type.and_then(form_register_record_set_owner)
+                {
+                    let member = if let Some(name) = form_register_record_set_ext_dimension_name(
+                        register_family,
+                        marker,
+                        uuid.trim(),
+                    ) {
+                        name
+                    } else {
+                        let suffix =
+                            form_register_record_set_member_suffix(register_family, marker)?;
+                        let uuid = parse_non_zero_uuid(uuid.trim())?;
+                        let reference = object_refs.get(&uuid)?;
+                        let (owner_reference, relative_path) =
+                            form_metadata_data_path_route(reference)?;
+                        if owner_reference != register_reference {
+                            return None;
+                        }
+                        format!("{relative_path}{suffix}")
+                    };
+                    path.push('.');
+                    path.push_str(&member);
+                    key.push('.');
+                    key.push_str(&member);
+                    continue;
+                }
                 marker.parse::<i64>().ok()?;
                 let uuid = parse_non_zero_uuid(uuid.trim())?;
                 let reference = object_refs.get(&uuid)?;
@@ -26246,7 +29281,11 @@ fn walk_form_bound_chain_members(
             _ => return None,
         }
     }
-    Some((path, key))
+    Some((
+        path,
+        key,
+        reached_metadata_reference.map(str::to_string),
+    ))
 }
 
 /// Walks a bound chain whose root is a *form item* rather than a form
@@ -26326,6 +29365,32 @@ fn resolve_form_item_rooted_chain_data_path(
         };
         format!("{marker}{path}")
     })
+}
+
+/// The standard attribute a marker names on one row of a table bound to a
+/// tabular section (e.g. `{-2}` -> `Items.<table>.CurrentData.LineNumber`),
+/// independent of whether a visible line-number column exists in the table.
+pub(super) fn resolve_form_item_rooted_tabular_section_standard_attribute_path(
+    field: &str,
+    table_name_by_id: &BTreeMap<String, String>,
+    owner_scoped_bindings: &FormOwnerScopedBindingIndexes,
+) -> Option<String> {
+    let (item_id, members) = parse_form_item_rooted_chain(field)?;
+    let [terminal] = members.as_slice() else {
+        return None;
+    };
+    let [marker] = terminal.as_slice() else {
+        return None;
+    };
+    let marker = marker.trim();
+    if marker.parse::<i64>().ok()? >= 0 {
+        return None;
+    }
+    let table_name = table_name_by_id.get(item_id)?;
+    let root = owner_scoped_bindings.table_root.get(item_id)?;
+    let reference = root.metadata_reference.as_deref()?;
+    let member = form_tabular_section_standard_attribute_name(reference, marker)?;
+    Some(format!("Items.{table_name}.CurrentData.{member}"))
 }
 
 /// The standard attribute a marker names on one row of a table bound to a
@@ -26487,6 +29552,7 @@ pub(super) enum FormSettingsComposerType {
     Settings,
     Filter,
     Selection,
+    OutputParameters,
     Order,
     ConditionalAppearance,
     UserSettings,
@@ -26594,7 +29660,7 @@ pub(super) fn form_settings_composer_member(
             ("2", "Selection", Some(Selection)),
             ("3", "Order", Some(Order)),
             ("4", "ConditionalAppearance", Some(ConditionalAppearance)),
-            ("5", "OutputParameters", None),
+            ("5", "OutputParameters", Some(OutputParameters)),
             ("6", "UserFields", None),
             ("10000", "Use", None),
             ("10001", "ReportStructure", None),
@@ -26635,12 +29701,14 @@ pub(super) fn form_settings_composer_member(
         // `{3,{286,…},{10009},{10002}}` -> `…CurrentData.ItemGroupFields.Field`).
         Selection => &[
             ("0", "SelectionAvailableFields", Some(AvailableFields)),
+            ("10000", "Use", None),
             ("10001", "TitlePicture", None),
             ("10002", "Title", None),
             ("10003", "Placement", None),
             ("10004", "FieldPicture", None),
             ("10005", "Field", None),
         ],
+        OutputParameters => &[("10000", "Use", None), ("10003", "Value", None)],
         Order => &[
             ("0", "OrderAvailableFields", Some(AvailableFields)),
             ("10000", "Use", None),
@@ -26670,6 +29738,12 @@ pub(super) fn form_settings_composer_member(
             ("10005", "Value", None),
             ("10006", "EditInReportForm", None),
             ("10007", "Filter", Some(Filter)),
+            // A native УАТ form's 37 UseAlways paths include all five
+            // members under the collection itself, not just its CurrentData.
+            ("10008", "Order", Some(Order)),
+            ("10009", "Selection", Some(Selection)),
+            ("10010", "ConditionalAppearance", Some(ConditionalAppearance)),
+            ("10011", "Structure", None),
         ],
         GroupFields => &[
             ("0", "GroupFieldsAvailableFields", Some(AvailableFields)),
@@ -26958,6 +30032,22 @@ fn resolve_form_dynamic_list_member_data_path(
 
 fn form_type_reference_is_standard_period(reference: &str) -> bool {
     matches!(reference, "v8:StandardPeriod" | "StandardPeriod")
+}
+
+fn form_type_reference_is_standard_beginning_date(reference: &str) -> bool {
+    matches!(
+        reference,
+        "v8:StandardBeginningDate" | "StandardBeginningDate"
+    )
+}
+
+/// The two members the built-in standard beginning date declares.
+pub(super) fn form_standard_beginning_date_member_name(column_id: &str) -> Option<&'static str> {
+    match column_id {
+        "0" => Some("Variant"),
+        "1" => Some("Date"),
+        _ => None,
+    }
 }
 
 /// The three members the built-in standard period declares, by the id a bound
@@ -27409,6 +30499,10 @@ fn form_standard_attribute_table_for_type_reference(
             GeneratedMetadataOwnerFamily::ChartOfCharacteristicTypes,
             GeneratedMetadataOwnerRole::Object,
         ) => Some(CHART_OF_CHARACTERISTIC_TYPES_OBJECT_STANDARD_ATTRIBUTES),
+        (
+            GeneratedMetadataOwnerFamily::ChartOfCharacteristicTypes,
+            GeneratedMetadataOwnerRole::Ref,
+        ) => Some(CHART_OF_CHARACTERISTIC_TYPES_REF_STANDARD_ATTRIBUTES),
         (GeneratedMetadataOwnerFamily::ExchangePlan, GeneratedMetadataOwnerRole::Object) => {
             Some(EXCHANGE_PLAN_OBJECT_STANDARD_ATTRIBUTES)
         }
@@ -27451,6 +30545,8 @@ const CATALOG_OBJECT_STANDARD_ATTRIBUTES: &[(&str, &str)] = &[
     ("-4", "Parent"),
     ("-5", "Owner"),
     ("-8", "Ref"),
+    // Native ERP/UAT connection settings use {2,{1},{-13}} for this binding.
+    ("-13", "PredefinedDataName"),
 ];
 /// Reached by dereferencing a value whose declared type is exactly one catalog
 /// reference, whether that value is a form column or a metadata field.
@@ -27476,8 +30572,11 @@ const CATALOG_OBJECT_STANDARD_ATTRIBUTES: &[(&str, &str)] = &[
 const CATALOG_REF_STANDARD_ATTRIBUTES: &[(&str, &str)] = &[
     ("-2", "Code"),
     ("-3", "Description"),
+    ("-4", "Parent"),
     ("-5", "Owner"),
+    ("-6", "IsFolder"),
     ("-7", "DeletionMark"),
+    ("-8", "Ref"),
 ];
 /// Reached by dereferencing a value whose declared type is exactly one chart of
 /// accounts reference — a form attribute, one of its columns, or a metadata
@@ -27559,6 +30658,12 @@ const CHART_OF_CHARACTERISTIC_TYPES_OBJECT_STANDARD_ATTRIBUTES: &[(&str, &str)] 
     ("-9", "Description"),
     ("-11", "ValueType"),
 ];
+/// Native ERP/UAT register form reaches `…ДополнительныйРеквизитИсточника`,
+/// a declared `ChartOfCharacteristicTypesRef`, and publishes its marker -11
+/// as `ValueType`. Other object-role markers remain unmeasured for this role.
+const CHART_OF_CHARACTERISTIC_TYPES_REF_STANDARD_ATTRIBUTES: &[(&str, &str)] =
+    &[("-11", "ValueType")];
+
 /// `-13` is `ThisNode`, the standard attribute an exchange plan carries beside
 /// the five already listed. Evidence: ERP УХ 3.2.12.6
 /// `ExchangePlans/ОбновлениеЧерезКопию/Forms/ФормаУзла`, CheckBoxField
@@ -27631,8 +30736,13 @@ const CHART_OF_CALCULATION_TYPES_OBJECT_STANDARD_ATTRIBUTES: &[(&str, &str)] = &
 // Forms/ФормаСозданияНаОсновании` binds `{4,{1},{1},{-5},{0,<attribute>}}`
 // past a `DocumentRef` column and the platform writes
 // `ТаблицаДокументов.лимсРегистрацияРезультатовКонтроля.Ref.СтатусКонтроля`.
-const DOCUMENT_REF_STANDARD_ATTRIBUTES: &[(&str, &str)] =
-    &[("-2", "Number"), ("-3", "Date"), ("-5", "Ref")];
+const DOCUMENT_REF_STANDARD_ATTRIBUTES: &[(&str, &str)] = &[
+    ("-2", "Number"),
+    ("-3", "Date"),
+    ("-4", "DeletionMark"),
+    ("-5", "Ref"),
+    ("-7", "Posted"),
+];
 
 #[cfg(test)]
 mod document_ref_chain_tests {
@@ -27687,6 +30797,57 @@ mod document_ref_chain_tests {
             .is_none()
         );
     }
+
+    #[test]
+    fn wave3b5b_ref_standards_auto_color_and_dcscor_typelink_children() {
+        assert_eq!(
+            form_standard_attribute_name_for_type_reference("cfg:CatalogRef.Sample", "-4"),
+            Some("Parent")
+        );
+        assert_eq!(
+            form_standard_attribute_name_for_type_reference("cfg:DocumentRef.Sample", "-7"),
+            Some("Posted")
+        );
+        assert_eq!(
+            form_standard_attribute_name_for_type_reference("cfg:DocumentRef.Sample", "-4"),
+            Some("DeletionMark")
+        );
+        assert_eq!(
+            parse_form_font_tuple_xml_tag("{7,3,0,1,100}", &BTreeMap::new(), "TitleFont"),
+            None
+        );
+        assert_eq!(
+            parse_form_font_tuple_xml_tag("{7,3,0,0,100}", &BTreeMap::new(), "TitleFont")
+                .as_deref(),
+            Some("<TitleFont kind=\"AutoFont\"/>")
+        );
+        assert_eq!(
+            parse_form_control_color("{3,4,{0}}", &BTreeMap::new()),
+            None
+        );
+        assert_eq!(
+            parse_form_control_color("{3,4,{-1}}", &BTreeMap::new()).as_deref(),
+            Some("auto")
+        );
+        assert_eq!(
+            parse_form_control_color("{3,4,{10485692}}", &BTreeMap::new()).as_deref(),
+            Some("auto")
+        );
+
+        let mut xml = concat!(
+            "<item xmlns=\"http://v8.1c.ru/8.1/data-composition-system/core\">",
+            "<parameter>СвязьПоТипу</parameter>",
+            "<value xsi:type=\"dcscor:TypeLink\">",
+            "<field>СчетДт</field>",
+            "<linkItem>1</linkItem>",
+            "</value>",
+            "</item>"
+        )
+        .to_string();
+        rewrite_form_server_state_dcs_core_items(&mut xml);
+        assert!(xml.contains("<dcscor:field>СчетДт</dcscor:field>"), "{xml}");
+        assert!(xml.contains("<dcscor:linkItem>1</dcscor:linkItem>"), "{xml}");
+    }
 }
 
 /// Business-process standard attributes reachable through a bound field slot,
@@ -27735,16 +30896,42 @@ fn resolve_form_constants_set_data_path(
 /// So the owner is deliberately not required to match: it is the member's
 /// leaf name that the column carries. A UUID that resolves to no metadata
 /// member, or to a reference with no member name, still fails closed.
-fn resolve_form_table_current_data_metadata_uuid_path(
+fn resolve_form_table_current_data_metadata_uuid_path_scoped(
     table_id: &str,
     uuid: &str,
     table_name_by_id: &BTreeMap<String, String>,
+    attribute_metadata_owners_by_id: &BTreeMap<String, FormAttributeMetadataOwner>,
+    table_roots: Option<&BTreeMap<String, FormTableChainRoot>>,
     object_refs: &BTreeMap<String, String>,
 ) -> Option<String> {
     let table_name = table_name_by_id.get(table_id)?;
     let uuid = parse_non_zero_uuid(uuid)?;
     let reference = object_refs.get(&uuid)?;
-    let (_, relative_path) = form_metadata_data_path_route(reference)?;
+    let (owner_reference, relative_path) = form_metadata_data_path_route(reference)?;
+    if let Some(table_root) = table_roots.and_then(|roots| roots.get(table_id))
+        && let Some(owner) = attribute_metadata_owners_by_id.get(&table_root.attribute_id)
+        && let Some(expected_owner) = owner
+            .exact_single_type_reference
+            .as_deref()
+            .and_then(form_generated_owner_type_from_type_reference)
+            .map(|generated| generated.owner_reference())
+    {
+        let owner_family = owner_reference.split('.').next().unwrap_or_default();
+        if owner_reference != expected_owner
+            && !form_register_family_holds_document_records(owner_family)
+        {
+            return None;
+        }
+        if owner_reference == expected_owner
+            && let Some((_, section)) = table_root.attribute_path.split_once('.')
+            && !section.is_empty()
+            && !section.contains('.')
+            && let Some((ref_section, _)) = relative_path.split_once('.')
+            && ref_section != section
+        {
+            return None;
+        }
+    }
     let member = relative_path.rsplit('.').next()?;
     if member.is_empty() {
         return None;
@@ -27753,6 +30940,22 @@ fn resolve_form_table_current_data_metadata_uuid_path(
         "Items.{table_name}.CurrentData.{}",
         normalize_form_table_column_name(table_name, member)
     ))
+}
+
+fn resolve_form_table_current_data_metadata_uuid_path(
+    table_id: &str,
+    uuid: &str,
+    table_name_by_id: &BTreeMap<String, String>,
+    object_refs: &BTreeMap<String, String>,
+) -> Option<String> {
+    resolve_form_table_current_data_metadata_uuid_path_scoped(
+        table_id,
+        uuid,
+        table_name_by_id,
+        &BTreeMap::new(),
+        None,
+        object_refs,
+    )
 }
 
 /// A task's addressing attributes are members of the task exactly as its
@@ -27949,6 +31152,7 @@ pub(super) fn parse_form_title_data_path(
             .or_else(|| {
                 resolve_form_document_register_records_data_path(
                     binding,
+                    true,
                     attribute_metadata_owners_by_id,
                     object_refs,
                 )
@@ -27963,14 +31167,21 @@ pub(super) fn parse_form_title_data_path(
     // for that same id: on two catalog list forms of UT 11.5.27.75 the column
     // the group's title binds to is named `Description` by the list's own field
     // map, and the global index answered the caption of a label field instead.
-    if let Some(path) = resolve_form_item_scoped_current_data_path(
+    if let Some(path) = resolve_form_item_rooted_tabular_section_standard_attribute_path(
         binding,
         table_name_by_id,
-        table_column_names_by_id,
-        type_link_data_path_by_table_column,
-        object_refs,
         owner_scoped_bindings,
-    ) {
+    )
+    .or_else(|| {
+        resolve_form_item_scoped_current_data_path(
+            binding,
+            table_name_by_id,
+            table_column_names_by_id,
+            type_link_data_path_by_table_column,
+            object_refs,
+            owner_scoped_bindings,
+        )
+    }) {
         return Some(path);
     }
     // A bound title may also name a standard attribute of the type its root
@@ -28201,6 +31412,7 @@ fn resolve_form_table_row_picture_member(
     .or_else(|| {
         resolve_form_document_register_records_data_path(
             &extended,
+            false,
             attribute_metadata_owners_by_id,
             object_refs,
         )
@@ -28235,12 +31447,22 @@ pub(super) fn parse_form_table_row_picture_data_path(
     owner_scoped_bindings: &FormOwnerScopedBindingIndexes,
     object_refs: &BTreeMap<String, String>,
 ) -> Option<String> {
-    let table_name = data_path?;
     let encoded =
         split_1c_braced_fields(fields.get(schema.row_picture_data_path_slot())?.trim(), 0)?;
     let segments = match schema.row_picture_data_path(&encoded)? {
         FormTableRowPictureDataPath::Empty => return None,
         FormTableRowPictureDataPath::Payload(segments) => segments,
+    };
+    let Some(table_name) = data_path else {
+        if crate::mssql_dump::extension::active().is_some()
+            && let [payload] = segments
+            && let Some(payload_fields) = split_1c_braced_fields(payload.trim(), 0)
+            && let [column_id] = payload_fields.as_slice()
+            && column_id.trim() == "10000000"
+        {
+            return Some("10000000".to_string());
+        }
+        return None;
     };
     // A walk of more than one member states nothing the one-member shapes below
     // state: it is a chain, and the chain walker spells it against the table's
@@ -28610,7 +31832,7 @@ pub(super) fn form_child_item_binding_fields<'a>(tag: &str, fields: &'a [&'a str
     .flatten()
     .unwrap_or(0);
     match tag {
-        "Table" => fields.get(11).copied().into_iter().collect(),
+        "Table" | "PeriodField" => fields.get(11).copied().into_iter().collect(),
         "InputField"
         | "LabelField"
         | "CheckBoxField"
@@ -29262,8 +32484,10 @@ pub(super) fn form_extension_owns_standard_command(
 ///
 /// `SetDateInterval` is a form command on a document or document-journal list,
 /// but the same stored UUID stays physical when the main DynamicList is built
-/// over an information register. The root command-set grammar is independent
-/// and deliberately continues to use [`form_extension_owns_standard_command`].
+/// over an information register or is a manual query with no main table.
+/// Native УАТ/ERP PhoneCall and two 8.3.27.2490 native manual-query probes
+/// (DynamicDataRead both false and true) agree on the raw UUID. The root
+/// command-set grammar is independent and deliberately continues to use [`form_extension_owns_standard_command`].
 fn form_button_extension_owns_standard_command(
     command_name: &str,
     main_attribute: &FormMainAttributeExtension,
@@ -29274,16 +32498,21 @@ fn form_button_extension_owns_standard_command(
     let command = command_name
         .strip_prefix("Form.StandardCommand.")
         .unwrap_or(command_name);
-    !matches!(
-        (command, main_attribute),
-        (
-            "SetDateInterval",
-            FormMainAttributeExtension::Declared {
-                main_list_table_family: Some(table_family),
-                ..
-            }
-        ) if table_family == "InformationRegister"
-    )
+    if command != "SetDateInterval" {
+        return true;
+    }
+    match main_attribute {
+        FormMainAttributeExtension::Declared {
+            main_list_table_family,
+            manual_list_without_main_table,
+            ..
+        } => !manual_list_without_main_table
+            // A .1343 same-form pair uses only a different DynamicList
+            // MainTable: Catalog retains the raw UUID, Document names it.
+            // Independent .2490 catalog probes agree for raw and computed queries.
+            && !matches!(main_list_table_family.as_deref(), Some("InformationRegister" | "Catalog")),
+        _ => true,
+    }
 }
 
 /// Whether the form window can carry this command of its main-attribute
@@ -29301,10 +32530,14 @@ pub(super) fn form_window_owns_standard_command(
     command_name: &str,
     main_attribute: &FormMainAttributeExtension,
     window_opening_mode: Option<&str>,
+    customizable: Option<bool>,
 ) -> bool {
     let command = command_name
         .strip_prefix("Form.StandardCommand.")
         .unwrap_or(command_name);
+    if command == "CustomizeForm" && customizable == Some(false) {
+        return false;
+    }
     !matches!(
         (command, main_attribute, window_opening_mode),
         (
@@ -29366,24 +32599,53 @@ fn form_list_owner_declares_standard_command(
     main_table: Option<&str>,
     declarations: Option<&MetadataFieldDeclarationIndex>,
 ) -> bool {
-    let standard_attribute = match command {
-        "HierarchicalList" | "LevelDown" | "LevelUp" | "List" | "MoveItem" | "Tree" => "Parent",
-        "CreateFolder" => "IsFolder",
-        _ => return true,
-    };
     let Some(main_table) = main_table else {
         return true;
     };
-    if !form_main_table_family_can_be_hierarchical(main_table) {
-        return false;
+    let family = main_table.split('.').next();
+    match command {
+        "HierarchicalList" | "LevelDown" | "LevelUp" | "List" | "MoveItem" | "Tree" => {
+            if !form_main_table_family_can_be_hierarchical(main_table) {
+                return false;
+            }
+            declarations
+                .and_then(|d| d.table(main_table))
+                .is_none_or(|table| table.declares("Parent"))
+        }
+        "CreateFolder" => {
+            if !form_main_table_family_can_be_hierarchical(main_table) {
+                return false;
+            }
+            declarations
+                .and_then(|d| d.table(main_table))
+                .is_none_or(|table| table.declares("IsFolder"))
+        }
+        "Post" | "UndoPosting" => match family {
+            Some("Document") => declarations
+                .and_then(|d| d.table(main_table))
+                .is_none_or(|table| table.declares_posting()),
+            Some("DocumentJournal") => {
+                declarations.is_none_or(|d| d.journal_declares_posting(main_table))
+            }
+            _ => false,
+        },
+        "SetDateInterval" => match family {
+            Some(
+                "Document"
+                | "DocumentJournal"
+                | "BusinessProcess"
+                | "Task"
+                | "AccumulationRegister"
+                | "AccountingRegister"
+                | "CalculationRegister",
+            ) => true,
+            Some("InformationRegister") => declarations
+                .and_then(|d| d.table(main_table))
+                .is_none_or(|table| table.declares("Period")),
+            _ => false,
+        },
+        _ => true,
     }
-    let Some(declarations) = declarations else {
-        return true;
-    };
-    let Some(table) = declarations.table(main_table) else {
-        return true;
-    };
-    table.declares(standard_attribute)
 }
 
 /// Whether the family a main table belongs to has a hierarchy at all.
@@ -29431,7 +32693,7 @@ fn form_main_table_family_can_be_hierarchical(main_table: &str) -> bool {
 ///
 /// Only that state refuses. A form whose main attribute is not a dynamic list
 /// has no list to ask about and is left exactly as it was.
-fn form_list_without_main_table_declares_standard_command(
+pub(super) fn form_list_without_main_table_declares_standard_command(
     command: &str,
     main_list_settings: Option<&FormDynamicListSettings>,
 ) -> bool {
@@ -29439,6 +32701,13 @@ fn form_list_without_main_table_declares_standard_command(
         return true;
     };
     if settings.main_table.is_some() {
+        return true;
+    }
+    // Existing corpus counts observed absence, not that the physical
+    // exclusion is forbidden. Native 8.3.27.2490 preserves an explicitly
+    // stored root FindByCurrentValue on a manual query without a main table
+    // under both DynamicDataRead values; other row commands still need it.
+    if command == "FindByCurrentValue" && settings.manual_query {
         return true;
     }
     !FORM_LIST_MAIN_TABLE_ROW_COMMANDS.contains(&command)
@@ -29460,12 +32729,14 @@ fn form_list_without_main_table_declares_standard_command(
 /// commands -- `ListSettings` 39, `CopyToClipboard` 32, the two dynamic-list
 /// settings commands 30 each, `Refresh` 27, `CancelSearch` 26, `Find` 23,
 /// `OutputList` 20 -- so the set is not simply empty there.
-const FORM_LIST_MAIN_TABLE_ROW_COMMANDS: [&str; 12] = [
+const FORM_LIST_MAIN_TABLE_ROW_COMMANDS: [&str; 14] = [
     "Change",
+    "ChangeHistory",
     "Copy",
     "Create",
     "CreateFolder",
     "Delete",
+    "GetURL",
     "LevelDown",
     "LevelUp",
     "MoveItem",
@@ -29531,7 +32802,7 @@ const FORM_ROOT_LIST_MAIN_TABLE_ONLY_COMMANDS: [&str; 4] =
 /// A table over anything but a dynamic list -- a value table, a value tree, an
 /// object's tabular section -- has no list to ask about and is left exactly as
 /// it was.
-fn form_table_list_declares_standard_command(
+pub(super) fn form_table_list_declares_standard_command(
     command: &str,
     settings: &FormDynamicListSettings,
     declarations: Option<&MetadataFieldDeclarationIndex>,
@@ -29539,6 +32810,16 @@ fn form_table_list_declares_standard_command(
     let main_table = settings.main_table.as_deref();
     if main_table.is_none() {
         return !FORM_LIST_MAIN_TABLE_ROW_COMMANDS.contains(&command);
+    }
+    // A table's dynamic list over a document with Posting=Deny cannot name
+    // Post/UndoPosting. Native ERP/УАТ notification table stores both UUIDs
+    // but omits both names. Across УАТ/ERP, all 61 native tables that
+    // name either command use Posting=Allow, and none of the 111 Deny tables
+    // do. This is the table's binding, not the containing form's main list.
+    if matches!(command, "Post" | "UndoPosting")
+        && main_table.and_then(|table| declarations?.document_posting_allowed(table)) == Some(false)
+    {
+        return false;
     }
     form_list_owner_declares_standard_command(command, main_table, declarations)
 }
@@ -29637,8 +32918,13 @@ fn retain_form_table_list_owned_commands(
         if item.tag == "Table" && !item.command_set_excluded_commands.is_empty() {
             let choice_mode = item.table_choice_mode;
             let selection_mode = item.table_selection_mode;
+            let dcs_choose_excluded = item.table_dcs_choose_excluded;
             item.command_set_excluded_commands.retain(|command| {
-                form_table_declares_own_standard_command(command, choice_mode, selection_mode)
+                // UAT's available-fields table publishes this DCS Choose
+                // even without ChoiceMode. Ordinary Choose (8969c93a…) is
+                // still filtered exactly as before.
+                (*command == "Choose" && dcs_choose_excluded)
+                    || form_table_declares_own_standard_command(command, choice_mode, selection_mode)
             });
             if let Some(attribute) =
                 bound_attribute_id_by_table_id
@@ -29668,6 +32954,22 @@ fn retain_form_table_list_owned_commands(
                 if form_attribute_is_flat_value_collection(attribute) {
                     item.command_set_excluded_commands
                         .retain(|command| !FORM_TABLE_HIERARCHY_VIEW_COMMANDS.contains(command));
+                }
+            }
+        }
+        if item.tag == "Table"
+            && let Some(attribute) = bound_attribute_id_by_table_id
+                .get(&item.id)
+                .and_then(|attribute_id| {
+                    attributes
+                        .iter()
+                        .find(|attribute| &attribute.id == attribute_id)
+                })
+            && attribute.settings.is_none()
+        {
+            for event in &mut item.events {
+                if event.name == "OnGetDataAtServer" {
+                    event.name = "97365900-eadf-4dfd-a9aa-fbb9ecabd079".to_string();
                 }
             }
         }
@@ -29702,6 +33004,13 @@ pub(super) struct FormTableCommandOwnership {
     /// this is the structural fact that lets its system-command revision be
     /// interpreted without consulting an object name.
     pub(super) main_table_family: Option<String>,
+    /// The dynamic list's declared `<MainTable>`, when present.
+    pub(super) main_table: Option<String>,
+    /// The table's own `<ChoiceMode>` declaration.
+    pub(super) choice_mode: Option<bool>,
+    /// The table has no data source (`F[11]={0}` / no `<DataPath>` and no
+    /// bound form attribute).
+    pub(super) unbound: bool,
 }
 
 /// Index every `<Table>` of the tree by its item id, which is exactly the
@@ -29735,6 +33044,10 @@ fn collect_form_table_command_ownership(
                         .and_then(|table| {
                             table.split_once('.').map(|(family, _)| family.to_string())
                         }),
+                    main_table: settings.and_then(|settings| settings.main_table.clone()),
+                    choice_mode: item.table_choice_mode,
+                    unbound: item.data_path.is_none()
+                        && !bound_attribute_id_by_table_id.contains_key(&item.id),
                 },
             );
         }
@@ -29792,14 +33105,30 @@ pub(super) fn form_table_owns_button_standard_command(
     command: &str,
     command_uuid: &str,
     ownership: &FormTableCommandOwnership,
+    declarations: Option<&MetadataFieldDeclarationIndex>,
 ) -> bool {
     if ownership.excluded_commands.contains(&command) {
+        return false;
+    }
+    if ownership.unbound && matches!(command, "Add" | "Change" | "Delete" | "EndEdit") {
         return false;
     }
     if ownership.row_set_unchangeable && FORM_TABLE_ROW_SET_EXCLUDED_COMMANDS.contains(&command) {
         return false;
     }
     if ownership.list_without_main_table && FORM_LIST_MAIN_TABLE_ROW_COMMANDS.contains(&command) {
+        return false;
+    }
+    if command == "Choose"
+        && command_uuid == "8969c93a-23e5-4bef-941d-aaef315858d2"
+        && ownership.choice_mode != Some(true)
+    {
+        return false;
+    }
+    if let Some(main_table) = ownership.main_table.as_deref()
+        && matches!(command, "SetDateInterval" | "Post" | "UndoPosting")
+        && !form_list_owner_declares_standard_command(command, Some(main_table), declarations)
+    {
         return false;
     }
     // A table that selects one row at a time has no `SelectAll`: the native
@@ -29825,12 +33154,14 @@ pub(super) fn form_table_owns_button_standard_command(
 }
 
 /// Put back the raw sentinel on every `<Button>` that names a form standard
-/// command the form's own command set excludes: Монитор
-/// `Catalogs/Кластеры/Forms/ФормаВыбора` excludes `Change` and the platform
-/// writes its button's command as `0:6886601d-…`, the way it already writes an
-/// excluded `Help`.
-fn withhold_form_button_commands_the_form_excludes(items: &mut [FormChildItem], excluded: &[&str]) {
-    if excluded.is_empty() {
+/// command the form's own command set excludes or the form window disables
+/// (e.g. `CustomizeForm` when `<Customizable>false</Customizable>`).
+fn withhold_form_button_commands_the_form_excludes(
+    items: &mut [FormChildItem],
+    excluded: &[&str],
+    form_customizable: Option<bool>,
+) {
+    if excluded.is_empty() && form_customizable != Some(false) {
         return;
     }
     for item in items.iter_mut() {
@@ -29839,7 +33170,8 @@ fn withhold_form_button_commands_the_form_excludes(items: &mut [FormChildItem], 
                 .command_name
                 .as_deref()
                 .and_then(|name| name.strip_prefix("Form.StandardCommand."))
-            && excluded.contains(&command)
+            && (excluded.contains(&command)
+                || (command == "CustomizeForm" && form_customizable == Some(false)))
             && let Some(record) = item.command_record.as_deref()
             && let Some(fields) = split_1c_braced_fields(record, 0)
             && let (Some(kind), Some(uuid)) = (
@@ -29851,7 +33183,11 @@ fn withhold_form_button_commands_the_form_excludes(items: &mut [FormChildItem], 
         {
             item.command_name = Some(form_command_record_sentinel(kind, &uuid));
         }
-        withhold_form_button_commands_the_form_excludes(&mut item.child_items, excluded);
+        withhold_form_button_commands_the_form_excludes(
+            &mut item.child_items,
+            excluded,
+            form_customizable,
+        );
     }
 }
 
@@ -29860,6 +33196,7 @@ fn withhold_form_button_commands_the_form_excludes(items: &mut [FormChildItem], 
 fn withhold_form_button_commands_the_table_lacks(
     items: &mut [FormChildItem],
     ownership: &BTreeMap<String, FormTableCommandOwnership>,
+    declarations: Option<&MetadataFieldDeclarationIndex>,
 ) {
     for item in items.iter_mut() {
         if item.tag == "Button"
@@ -29875,11 +33212,15 @@ fn withhold_form_button_commands_the_table_lacks(
                     .and_then(|field| parse_non_zero_uuid(field.trim())),
             )
             && let Some(table) = ownership.get(kind)
-            && !form_table_owns_button_standard_command(command, &uuid, table)
+            && !form_table_owns_button_standard_command(command, &uuid, table, declarations)
         {
             item.command_name = Some(form_command_record_sentinel(kind, &uuid));
         }
-        withhold_form_button_commands_the_table_lacks(&mut item.child_items, ownership);
+        withhold_form_button_commands_the_table_lacks(
+            &mut item.child_items,
+            ownership,
+            declarations,
+        );
     }
 }
 
@@ -29909,6 +33250,74 @@ fn withhold_form_button_commands_the_table_lacks(
 /// platform leaves out, and
 /// `InformationRegisters/УниверсальныеКомментарии/Forms/ФормаСпискаКомментариев`
 /// keeps its `Change` and loses exactly `Copy` and `Create`.
+fn form_has_any_table(items: &[FormChildItem]) -> bool {
+    items
+        .iter()
+        .any(|item| item.tag == "Table" || form_has_any_table(&item.child_items))
+}
+
+fn form_has_table_bound_to_attribute(
+    items: &[FormChildItem],
+    main_attribute_id: &str,
+    bound_attribute_id_by_table_id: &BTreeMap<String, String>,
+) -> bool {
+    items.iter().any(|item| {
+        (item.tag == "Table"
+            && bound_attribute_id_by_table_id
+                .get(&item.id)
+                .is_some_and(|attribute_id| attribute_id == main_attribute_id))
+            || form_has_table_bound_to_attribute(
+                &item.child_items,
+                main_attribute_id,
+                bound_attribute_id_by_table_id,
+            )
+    })
+}
+
+fn form_main_list_is_single_row_only(
+    items: &[FormChildItem],
+    main_attribute_id: &str,
+    bound_attribute_id_by_table_id: &BTreeMap<String, String>,
+) -> bool {
+    fn visit(
+        items: &[FormChildItem],
+        main_attribute_id: &str,
+        bound_attribute_id_by_table_id: &BTreeMap<String, String>,
+        found: &mut bool,
+        all_single: &mut bool,
+    ) {
+        for item in items {
+            if item.tag == "Table"
+                && bound_attribute_id_by_table_id
+                    .get(&item.id)
+                    .is_some_and(|attribute_id| attribute_id == main_attribute_id)
+            {
+                *found = true;
+                if item.table_selection_mode != Some("SingleRow") {
+                    *all_single = false;
+                }
+            }
+            visit(
+                &item.child_items,
+                main_attribute_id,
+                bound_attribute_id_by_table_id,
+                found,
+                all_single,
+            );
+        }
+    }
+    let mut found = false;
+    let mut all_single = true;
+    visit(
+        items,
+        main_attribute_id,
+        bound_attribute_id_by_table_id,
+        &mut found,
+        &mut all_single,
+    );
+    found && all_single
+}
+
 fn form_main_list_row_set_is_unchangeable(
     items: &[FormChildItem],
     main_attribute_id: &str,
@@ -30027,6 +33436,7 @@ pub(super) fn form_pdf_document_standard_command_suffix(uuid: &str) -> Option<&'
 pub(super) fn form_graphical_schema_standard_command_suffix(uuid: &str) -> Option<&'static str> {
     match uuid {
         "e2d6f793-b786-4640-a91b-8d77f73860f1" => Some("Print"),
+        "7b53bef7-3811-4375-810a-672bf817ace4" => Some("PrintImmediately"),
         "1d13f9a3-402a-46cb-9c68-1709356840f2" => Some("Preview"),
         "01db2225-b62d-4112-a4b6-d39d627bf79f" => Some("PageSetup"),
         "abaddb09-44e1-4d85-b473-cd3db79f5fa3" => Some("InsertItemStart"),
@@ -30269,7 +33679,7 @@ pub(super) fn form_table_standard_command_suffix(uuid: &str) -> Option<&'static 
         // `<ExcludedCommand>AddAutoOrderItem`; the group's name set then pins
         // `fc120c02-…` to `Expand` on the other 18 forms, where the two always
         // occur together.
-        "d77e5787-b130-4355-8f8f-01ecec82f843" => Some("Choose"),
+        FORM_DCS_TABLE_CHOOSE_UUID => Some("Choose"),
         "15664824-eedc-4a92-9f6b-c89a2dead157" => Some("ChooseAll"),
         "48e12019-0fd6-46eb-aab6-2acba716a623" => Some("AddAutoOrderItem"),
         "fc120c02-7f39-469b-b357-b2dd8d4b0765" => Some("Expand"),
@@ -30776,6 +34186,7 @@ fn resolve_form_command_interface_attribute_path(
     .or_else(|| {
         resolve_form_document_register_records_data_path(
             field,
+            false,
             context.attribute_metadata_owners_by_id,
             context.object_refs,
         )
@@ -30880,7 +34291,9 @@ pub(super) fn form_command_interface_visibility_schema(
         .get(3..)?
         .chunks_exact(2)
         .filter(|pair| {
-            parse_non_zero_uuid(pair[0].trim()).is_some()
+            let uuid = pair[0].trim();
+            (uuid == crate::metadata_model::brace::NIL_UUID
+                || parse_non_zero_uuid(uuid).is_some())
                 && parse_form_typed_bool(pair[1]).is_some()
         })
         .count();
@@ -30904,6 +34317,12 @@ pub(super) fn parse_form_command_interface_visibility(
     let common = parse_form_typed_bool(scope.get(1)?)?;
     let mut role_values = Vec::with_capacity(schema.role_count());
     for pair in scope.get(3..)?.chunks_exact(2) {
+        // The native form scope writes a nil role as xr:Value name="",
+        // including its explicit Boolean. It is not a missing entry.
+        if pair[0].trim() == crate::metadata_model::brace::NIL_UUID {
+            role_values.push((String::new(), parse_form_typed_bool(pair[1])?));
+            continue;
+        }
         let uuid = parse_non_zero_uuid(pair[0].trim())?;
         // An override's uuid does not always name a role still present in the
         // exported corpus, and the platform neither drops the override nor the
@@ -31051,7 +34470,16 @@ fn form_command_interface_command_named(
                         if is_top_level_reference_of_kind(reference, "FilterCriterion") {
                             format!("{reference}.StandardCommand.OpenByValue")
                         } else {
-                            form_object_reference_command_name(reference)
+                            let command = form_object_reference_command_name(reference);
+                            if command.contains(".StandardCommand.")
+                                && !form_command_interface_target_use_standard_commands(
+                                    &uuid, context,
+                                )
+                            {
+                                format!("0:{uuid}")
+                            } else {
+                                command
+                            }
                         }
                     })
                     .or_else(|| form_standard_command_name(&uuid))
@@ -31612,9 +35040,14 @@ pub(super) fn format_form_body_close_xml(
                 "\t<BaseForm version=\"{}\">\r\n",
                 escape_xml_text(base_form.version)
             ));
+            let mut at_markup = true;
             for line in base_form.children.split_inclusive("\r\n") {
-                xml.push('\t');
+                if at_markup {
+                    xml.push('\t');
+                }
                 xml.push_str(line);
+                let trimmed = line.strip_suffix("\r\n").unwrap_or(line);
+                at_markup = trimmed.ends_with('>');
             }
             xml.push_str("\t</BaseForm>\r\n");
         }
@@ -31713,8 +35146,21 @@ fn format_form_body_open_xml_with_dcs_profiles(
     if let Some(group) = properties.group.filter(|group| *group != "Vertical") {
         xml.push_str(&format!("\t<Group>{}</Group>\r\n", escape_xml_text(group)));
     }
-    // The root's spacing pair sits between `Group` and the `*Align` pair, which
-    // is where both other owners of the property put it. UT 11.5.27.75 native
+    // `ChildrenAlign` shares the run the `*Align` pair opens: on the 5 native
+    // forms that carry it, `AutoTitle` (4), `AutoURL` (3), `Title` (4),
+    // `SaveWindowSettings` (1) and `AutoSaveDataInSettings` (1) lead it and
+    // `CommandBarLocation` (4), `CommandSet` (3), `ShowTitle` (3),
+    // `ShowCloseButton` (3), `AutoCommandBar` (5) and `ChildItems` (5) trail
+    // it.  It never shares a form with `HorizontalAlign` or `VerticalAlign`,
+    // and precedes VerticalSpacing in the native ERP/UAT expanded-question form.
+    if let Some(children_align) = properties.children_align {
+        xml.push_str(&format!(
+            "\t<ChildrenAlign>{}</ChildrenAlign>\r\n",
+            escape_xml_text(children_align)
+        ));
+    }
+    // The root's spacing pair precedes the horizontal and vertical alignment, which
+    // is where the other owners of the property put it. UT 11.5.27.75 native
     // tree: `HorizontalSpacing` trails `AutoTitle` (23), `Title` (22),
     // `AutoSaveDataInSettings` (16) and `WindowOpeningMode` (1), and leads
     // `VerticalSpacing` (24), `CommandBarLocation` (21), `Customizable` (19),
@@ -31733,19 +35179,6 @@ fn format_form_body_open_xml_with_dcs_profiles(
         xml.push_str(&format!(
             "\t<VerticalSpacing>{}</VerticalSpacing>\r\n",
             escape_xml_text(value)
-        ));
-    }
-    // `ChildrenAlign` shares the run the `*Align` pair opens: on the 5 native
-    // forms that carry it, `AutoTitle` (4), `AutoURL` (3), `Title` (4),
-    // `SaveWindowSettings` (1) and `AutoSaveDataInSettings` (1) lead it and
-    // `CommandBarLocation` (4), `CommandSet` (3), `ShowTitle` (3),
-    // `ShowCloseButton` (3), `AutoCommandBar` (5) and `ChildItems` (5) trail
-    // it.  It never shares a form with `HorizontalAlign` or `VerticalAlign`,
-    // so it takes the place `UsualGroup` gives it -- ahead of the pair.
-    if let Some(children_align) = properties.children_align {
-        xml.push_str(&format!(
-            "\t<ChildrenAlign>{}</ChildrenAlign>\r\n",
-            escape_xml_text(children_align)
         ));
     }
     // `HorizontalAlign` precedes `VerticalAlign`, `Customizable`,
@@ -32426,6 +35859,12 @@ fn format_form_spreadsheet_document_properties_xml(item: &FormChildItem, indent:
     if let Some(value) = properties.output {
         xml.push_str(&format!(
             "{tab}<Output>{}</Output>\r\n",
+            escape_xml_text(value)
+        ));
+    }
+    if let Some(value) = properties.pointer_type {
+        xml.push_str(&format!(
+            "{tab}<PointerType>{}</PointerType>\r\n",
             escape_xml_text(value)
         ));
     }
@@ -33219,6 +36658,7 @@ pub(super) fn format_form_child_item_xml(
             | "TrackBarField"
             | "ChartField"
             | "FormattedDocumentField"
+            | "PeriodField"
             // A `PlannerField` writes its `<Title>` ahead of
             // `<TitleLocation>` and its geometry, the way every other field
             // kind of the wrapper-`37` family does: all five native items of
@@ -33475,12 +36915,19 @@ pub(super) fn format_form_child_item_xml(
             | "CheckBoxField"
             | "PictureField"
             | "RadioButtonField"
+            | "TrackBarField"
             | "TextDocumentField"
             | "FormattedDocumentField"
             | "CalendarField"
+            | "PeriodField"
             | "GraphicalSchemaField"
             | "HTMLDocumentField"
             | "SpreadSheetDocumentField"
+            | "ProgressBarField"
+            | "TrackBarField"
+            | "ChartField"
+            | "GanttChartField"
+            | "PeriodField"
             | "CommandBar"
             | "LabelDecoration"
             | "PictureDecoration"
@@ -33684,7 +37131,12 @@ pub(super) fn format_form_child_item_xml(
     }
     if matches!(
         item.tag,
-        "InputField" | "LabelField" | "CheckBoxField" | "PictureField" | "RadioButtonField"
+        "InputField"
+            | "LabelField"
+            | "CheckBoxField"
+            | "PictureField"
+            | "RadioButtonField"
+            | "FormattedDocumentField"
     ) && let Some(title_height) = &item.title_height
     {
         xml.push_str(&format!(
@@ -33699,7 +37151,7 @@ pub(super) fn format_form_child_item_xml(
     ));
     if matches!(
         item.tag,
-        "SpreadSheetDocumentField" | "FormattedDocumentField"
+        "SpreadSheetDocumentField" | "FormattedDocumentField" | "PlannerField"
     ) && !item.command_set_excluded_commands.is_empty()
     {
         xml.push_str(&format!("{tab}\t<CommandSet>\r\n"));
@@ -33867,6 +37319,11 @@ pub(super) fn format_form_child_item_xml(
         xml.push_str(&format!(
             "{tab}\t<EditMode>{}</EditMode>\r\n",
             escape_xml_text(edit_mode)
+        ));
+    }
+    if item.keep_when_main_server_unavailable {
+        xml.push_str(&format!(
+            "{tab}\t<OnMainServerUnavalableBehavior>DontChangeBehavior</OnMainServerUnavalableBehavior>\r\n"
         ));
     }
     if item.tag != "ColumnGroup"
@@ -34116,7 +37573,9 @@ pub(super) fn format_form_child_item_xml(
     // the full native population refutes: three read-only items write no
     // `<Edit>`, and they are exactly the three whose slot 4 holds the
     // unwritten default.
-    if item.graphical_scheme_edit == Some(false) {
+    let graphical_scheme_edit_after_stretch = item.graphical_scheme_edit == Some(false)
+        && (item.horizontal_stretch.is_some() || item.vertical_stretch.is_some());
+    if item.graphical_scheme_edit == Some(false) && !graphical_scheme_edit_after_stretch {
         xml.push_str(&format!("{tab}\t<Edit>false</Edit>\r\n"));
     }
     // A `PlannerField` writes `EnableStartDrag` in the same place, directly
@@ -34125,6 +37584,14 @@ pub(super) fn format_form_child_item_xml(
     // and `Catalogs/Мероприятия/Forms/ФормаСписка` -- put it between
     // `<Height>15</Height>` and `<ContextMenu>`, and the three that do not
     // carry it write nothing there.
+    if item.tag == "PDFDocumentField"
+        && let Some(view_status_location) = item.table_view_status_location
+    {
+        xml.push_str(&format!(
+            "{tab}\t<ViewStatusLocation>{}</ViewStatusLocation>\r\n",
+            view_status_location.xml_value()
+        ));
+    }
     if item.tag == "PlannerField" && item.enable_start_drag == Some(true) {
         xml.push_str(&format!(
             "{tab}\t<EnableStartDrag>true</EnableStartDrag>\r\n"
@@ -34153,7 +37620,7 @@ pub(super) fn format_form_child_item_xml(
     // ahead of its `<Title>`, `<GroupVerticalAlign>`, `<Picture>`,
     // `<FileDragMode>`, `<ContextMenu>` and `<ExtendedTooltip>`, and seed
     // `hg7-c` writes it ahead of `<PictureSize>` too.
-    if matches!(item.tag, "LabelDecoration" | "PictureDecoration")
+    if item.tag == "PictureDecoration"
         && let Some(shortcut) = &item.item_shortcut
     {
         xml.push_str(&format!(
@@ -34238,10 +37705,31 @@ pub(super) fn format_form_child_item_xml(
     if item.tag == "Button"
         && let Some(parameter) = &item.button_parameter
     {
-        xml.push_str(&format!(
-            "{tab}\t<Parameter xsi:type=\"xr:MDObjectRef\">{}</Parameter>\r\n",
-            escape_xml_text(parameter)
-        ));
+        match parameter {
+            FormButtonParameter::MdObjectRef(reference) => {
+                xml.push_str(&format!(
+                    "{tab}\t<Parameter xsi:type=\"xr:MDObjectRef\">{}</Parameter>\r\n",
+                    escape_xml_text(reference)
+                ));
+            }
+            FormButtonParameter::TypeDescription(value_types) => {
+                if value_types.is_empty() {
+                    xml.push_str(&format!(
+                        "{tab}\t<Parameter xsi:type=\"v8:TypeDescription\"/>\r\n"
+                    ));
+                } else {
+                    let inner_indent = format!("{tab}\t\t");
+                    xml.push_str(&format!(
+                        "{tab}\t<Parameter xsi:type=\"v8:TypeDescription\">\r\n"
+                    ));
+                    xml.push_str(&format_type_description_value_types_xml(
+                        value_types,
+                        &inner_indent,
+                    ));
+                    xml.push_str(&format!("{tab}\t</Parameter>\r\n"));
+                }
+            }
+        }
     }
     if item.tag == "Button"
         && let Some(data_path) = &item.data_path
@@ -34321,6 +37809,7 @@ pub(super) fn format_form_child_item_xml(
     // `AutoMaxHeight` (23 native co-occurrences), `HorizontalStretch` (108),
     // `Format` (28) and `Border` (1); the remaining control kinds keep it here.
     if item.tag != "PictureDecoration"
+        && item.search_string_addition_properties.is_none()
         && !matches!(
             item.tag,
             "Button" | "InputField" | "LabelField" | "PictureField" | "RadioButtonField" | "Table"
@@ -34405,6 +37894,10 @@ pub(super) fn format_form_child_item_xml(
             "{tab}\t<VerticalStretch>{}</VerticalStretch>\r\n",
             if vertical_stretch { "true" } else { "false" }
         ));
+    }
+    // All seven native УАТ items that carry stretch and Edit place Edit last.
+    if graphical_scheme_edit_after_stretch {
+        xml.push_str(&format!("{tab}\t<Edit>false</Edit>\r\n"));
     }
     // A calendar field closes its run with the selection pair, its border and
     // the months block, in that order.  Census over the 35 native
@@ -34621,17 +38114,6 @@ pub(super) fn format_form_child_item_xml(
     if item.wrap == Some(false) {
         xml.push_str(&format!("{tab}\t<Wrap>false</Wrap>\r\n"));
     }
-    // `MarkNegatives` trails the geometry block - `Width` (71 native
-    // co-occurrences on `InputField`, 13 on `LabelField`), `HorizontalStretch`,
-    // `VerticalStretch`, `Wrap` and `EditMode` - and precedes `Format` (35),
-    // `EditFormat`, `Font`, `TextColor`, `AutoMarkIncomplete` (11),
-    // `AutoChoiceIncomplete` (3) and `SpinButton` (1), with no counter-example.
-    if let Some(mark_negatives) = item.mark_negatives {
-        xml.push_str(&format!(
-            "{tab}\t<MarkNegatives>{}</MarkNegatives>\r\n",
-            xml_bool(mark_negatives)
-        ));
-    }
     if item.tag != "LabelField"
         && let Some(password_mode) = item.password_mode
     {
@@ -34650,6 +38132,14 @@ pub(super) fn format_form_child_item_xml(
         xml.push_str(&format!(
             "{tab}\t<ExtendedEdit>{}</ExtendedEdit>\r\n",
             if extended_edit { "true" } else { "false" }
+        ));
+    }
+    // Native InputField XML writes the numeric mark after password, line,
+    // and extended edit options, and before the input buttons.
+    if let Some(mark_negatives) = item.mark_negatives {
+        xml.push_str(&format!(
+            "{tab}\t<MarkNegatives>{}</MarkNegatives>\r\n",
+            xml_bool(mark_negatives)
         ));
     }
     if item.mask.is_none() && item.tag != "InputField" {
@@ -34760,11 +38250,11 @@ pub(super) fn format_form_child_item_xml(
             escape_xml_text(&value.text)
         ));
     }
-    if let Some(reference) = &item.choice_button_picture_ref {
+    if item.choice_button_picture_ref.is_some() || item.choice_button_picture_file_name.is_some() {
         xml.push_str(&format_form_picture_element(
             "ChoiceButtonPicture",
-            Some(reference),
-            None,
+            item.choice_button_picture_ref.as_deref(),
+            item.choice_button_picture_file_name.as_deref(),
             item.choice_button_picture_load_transparent,
             item.choice_button_picture_transparent_pixel,
             indent + 1,
@@ -35051,6 +38541,14 @@ pub(super) fn format_form_child_item_xml(
     if item.tag == "ColumnGroup" {
         xml.push_str(&format_form_field_header_picture_xml(item, indent + 1));
     }
+    if item.tag == "ColumnGroup"
+        && let Some(header_data_path) = &item.column_group_header_data_path
+    {
+        xml.push_str(&format!(
+            "{tab}\t<HeaderDataPath>{}</HeaderDataPath>\r\n",
+            escape_xml_text(header_data_path)
+        ));
+    }
     // On a `ColumnGroup` the property is the last one before `ExtendedTooltip`,
     // directly behind `ShowInHeader` (85 native occurrences) or behind `Group`
     // when the group is not shown in the header (5), with no counter-example.
@@ -35060,6 +38558,13 @@ pub(super) fn format_form_child_item_xml(
         xml.push_str(&format!(
             "{tab}\t<HeaderHorizontalAlign>{}</HeaderHorizontalAlign>\r\n",
             escape_xml_text(header_horizontal_align)
+        ));
+    }
+    if item.tag == "ColumnGroup" && !item.column_group_header_format.is_empty() {
+        xml.push_str(&format_form_localized_section(
+            "HeaderFormat",
+            &item.column_group_header_format,
+            indent + 1,
         ));
     }
     // A `ColumnGroup` closes its scalar run with `FixingInTable`, not opens it:
@@ -35084,6 +38589,13 @@ pub(super) fn format_form_child_item_xml(
             &item.format,
             indent + 1,
         ));
+    }
+    // Native styled check boxes publish Font after CheckBoxType and before
+    // EditFormat. The generic font run lives later than their EditFormat.
+    if item.tag == "CheckBoxField"
+        && let Some(font_xml) = &item.font_xml
+    {
+        xml.push_str(&format!("{tab}\t{font_xml}\r\n"));
     }
     if item.tag != "InputField" && !item.edit_format.is_empty() {
         xml.push_str(&format_form_localized_section(
@@ -35208,6 +38720,18 @@ pub(super) fn format_form_child_item_xml(
     // native decorations that carry both, `TextColor` leads, and both trail
     // the geometry (`VerticalStretch` 10/6, `HorizontalStretch` 8/8, `Width`
     // 5/6, `Height` 3/8) and lead `Title` (26/13) and `Picture` (21/8).
+    // The independently isolated pair, plus 23 paired actual occurrences,
+    // puts SkipOnInput immediately before TextColor in both native profiles.
+    // Leave the established no-colour layout at its existing slot.
+    if item.tag == "PictureDecoration"
+        && item.text_color.is_some()
+        && let Some(skip_on_input) = item.skip_on_input
+    {
+        xml.push_str(&format!(
+            "{tab}\t<SkipOnInput>{}</SkipOnInput>\r\n",
+            xml_bool(skip_on_input)
+        ));
+    }
     if item.tag == "PictureDecoration"
         && let Some(text_color) = &item.text_color
     {
@@ -35248,10 +38772,23 @@ pub(super) fn format_form_child_item_xml(
     // A `Button` has already written its `Font` in front of its `Picture`; a
     // `Table` writes it inside its own ordered run, ahead of `CommandSet`; a
     // `LabelField` writes it last, behind `BackColor` (see the tail below).
-    if !matches!(item.tag, "Button" | "Table" | "LabelField")
+    // A structured SearchStringAddition owns both colour and font in its
+    // separate layout below (after Title), never in this generic run.
+    if !matches!(item.tag, "Button" | "Table" | "LabelField" | "CheckBoxField")
+        && item.search_string_addition_properties.is_none()
         && let Some(font_xml) = &item.font_xml
     {
         xml.push_str(&format!("{tab}\t{font_xml}\r\n"));
+    }
+    // Canonical `LabelDecoration` order (`xml_2_21_order.rs`): `TextColor`,
+    // `Font`, `Shortcut`, `Title`.
+    if item.tag == "LabelDecoration"
+        && let Some(shortcut) = &item.item_shortcut
+    {
+        xml.push_str(&format!(
+            "{tab}\t<Shortcut>{}</Shortcut>\r\n",
+            escape_xml_text(shortcut)
+        ));
     }
     // A `RadioButtonField` writes `TextColor` *behind* its `Font`, alone among
     // the control kinds. Census of every native form of all eight stand
@@ -35302,15 +38839,21 @@ pub(super) fn format_form_child_item_xml(
             escape_xml_text(value)
         ));
     }
-    // `AutoCorrectionOnTextInput` sits in the same place: the one native item
-    // that carries it puts it behind `DataPath`, `DropListButton`, `ChooseType`
-    // and `ChoiceList` and ahead of `InputHint`, `ContextMenu`,
-    // `ExtendedTooltip` and `Events`.  It never shares an item with
-    // `SpecialTextInputMode`, so their order relative to each other is
-    // unobserved and they stay adjacent.
-    if item.auto_show_open_button_mode.is_none()
-        && let Some(value) = item.auto_correction_on_text_input
-    {
+    // `AutoShowOpenButtonMode` precedes `AutoCorrectionOnTextInput` and
+    // `InputHint` (as well as `ChoiceHistoryOnInput`,
+    // `SpellCheckingOnTextInput`, `ContextMenu`, `ExtendedTooltip` and
+    // `Events`).
+    if let Some(auto_show_open_button_mode) = item.auto_show_open_button_mode {
+        xml.push_str(&format!(
+            "{tab}\t<AutoShowOpenButtonMode>{}</AutoShowOpenButtonMode>\r\n",
+            escape_xml_text(auto_show_open_button_mode)
+        ));
+    }
+    // `AutoCorrectionOnTextInput` sits immediately behind
+    // `AutoShowOpenButtonMode` and ahead of `InputHint`,
+    // `SpellCheckingOnTextInput`, `ContextMenu`, `ExtendedTooltip` and
+    // `Events`.
+    if let Some(value) = item.auto_correction_on_text_input {
         crate::form_schema::FormScalarXmlProperty::AutoCorrectionOnTextInput.emit(
             &mut xml,
             &format!("{tab}\t"),
@@ -35351,6 +38894,12 @@ pub(super) fn format_form_child_item_xml(
             escape_xml_text(value)
         ));
     }
+    if let Some(height_control_variant) = item.height_control_variant {
+        xml.push_str(&format!(
+            "{tab}\t<HeightControlVariant>{}</HeightControlVariant>\r\n",
+            escape_xml_text(height_control_variant)
+        ));
+    }
     // `InputHint` trails the colour/`Font` block in the native tree
     // (`Font`<`InputHint` 15, `TextColor`<`InputHint` 12, `BackColor` 10,
     // `BorderColor` 7), never precedes it.
@@ -35362,6 +38911,7 @@ pub(super) fn format_form_child_item_xml(
         ));
     }
     if item.tag == "PictureDecoration"
+        && item.text_color.is_none()
         && let Some(skip_on_input) = item.skip_on_input
     {
         xml.push_str(&format!(
@@ -35649,13 +39199,11 @@ pub(super) fn format_form_child_item_xml(
             ));
         }
     }
-    if item.tag == "Popup"
-        && let Some(reference) = &item.picture_ref
-    {
+    if item.tag == "Popup" && (item.picture_ref.is_some() || item.picture_file_name.is_some()) {
         xml.push_str(&format_form_picture_element(
             "Picture",
-            Some(reference),
-            None,
+            item.picture_ref.as_deref(),
+            item.picture_file_name.as_deref(),
             item.picture_load_transparent,
             item.picture_transparent_pixel,
             indent + 1,
@@ -35789,8 +39337,10 @@ pub(super) fn format_form_child_item_xml(
     // counted both ways. The one `GraphicalSchemaField` of the stand that
     // carries the element writes it in the same place -- behind `DataPath` and
     // `TitleLocation`, ahead of `ContextMenu`, `ExtendedTooltip` and `Events`.
-    if matches!(item.tag, "HTMLDocumentField" | "GraphicalSchemaField")
-        && let Some(output) = item.document_field_output
+    if matches!(
+        item.tag,
+        "HTMLDocumentField" | "GraphicalSchemaField" | "TextDocumentField"
+    ) && let Some(output) = item.document_field_output
     {
         xml.push_str(&format!(
             "{tab}\t<Output>{}</Output>\r\n",
@@ -35817,6 +39367,12 @@ pub(super) fn format_form_child_item_xml(
             xml.push_str(&format!(
                 "{tab}\t<BorderColor>{}</BorderColor>\r\n",
                 escape_xml_text(border_color)
+            ));
+        }
+        if item.tag == "CheckBoxField" && let Some(text_color) = &item.text_color {
+            xml.push_str(&format!(
+                "{tab}\t<TextColor>{}</TextColor>\r\n",
+                escape_xml_text(text_color)
             ));
         }
     }
@@ -35853,38 +39409,8 @@ pub(super) fn format_form_child_item_xml(
     if item.tag == "LabelDecoration" {
         xml.push_str(&format_form_control_border_xml(item.control_border, indent + 1));
     }
-    // `AutoShowOpenButtonMode` stands immediately ahead of
-    // `ChoiceHistoryOnInput`: on the ten items UT 11.5.27.75 writes it, the five
-    // that also carry a `ChoiceHistoryOnInput` put it directly after, and the
-    // other five are followed only by `SpellCheckingOnTextInput`, `ContextMenu`
-    // and `ExtendedTooltip`, which all trail that slot too. Its own
-    // predecessors there -- `AutoMarkIncomplete`, `TextEdit`, `QuickChoice`,
-    // `ChoiceButton`, `ChooseType`, `ChoiceParameters`, `CreateButton` -- are
-    // all written ahead of this point already.
-    if let Some(auto_show_open_button_mode) = item.auto_show_open_button_mode {
-        xml.push_str(&format!(
-            "{tab}\t<AutoShowOpenButtonMode>{}</AutoShowOpenButtonMode>\r\n",
-            escape_xml_text(auto_show_open_button_mode)
-        ));
-    }
-    // Beside an `AutoShowOpenButtonMode` the correction switch trails it and
-    // leads `SpellCheckingOnTextInput` (ЛИМС КОРП `Catalogs/ФизическиеЛица/
-    // Forms/Отсутствия` `ОтсутствияРегистратор`).
-    if item.auto_show_open_button_mode.is_some()
-        && let Some(value) = item.auto_correction_on_text_input
-    {
-        crate::form_schema::FormScalarXmlProperty::AutoCorrectionOnTextInput.emit(
-            &mut xml,
-            &format!("{tab}\t"),
-            &escape_xml_text(value),
-        );
-    }
     // `SpellCheckingOnTextInput` stands immediately behind
-    // `AutoShowOpenButtonMode`: the one native item that carries it lists that
-    // property among its predecessors (with `DataPath`, `Title`,
-    // `TitleLocation`, `ToolTip`, `Width`, `ChoiceButton`, `QuickChoice` and
-    // `ChooseType`) and is followed only by `ContextMenu`, `ExtendedTooltip`
-    // and `Events`.
+    // `AutoShowOpenButtonMode` and `AutoCorrectionOnTextInput`.
     if let Some(value) = item.spell_checking_on_text_input {
         xml.push_str(&format!(
             "{tab}\t<SpellCheckingOnTextInput>{}</SpellCheckingOnTextInput>\r\n",
@@ -35897,14 +39423,13 @@ pub(super) fn format_form_child_item_xml(
             escape_xml_text(choice_history_on_input)
         ));
     }
-    // `HeightControlVariant` is the last property an `InputField` writes: it
-    // trails `MultiLine` (16), `AutoMaxHeight` (15), `VerticalStretch` (11),
-    // `TextEdit` (7), `AutoCellHeight` (7), `MaxHeight` (5) and `DropListWidth`,
-    // and precedes only `Events`, `ContextMenu` and `ExtendedTooltip`.
-    if let Some(height_control_variant) = item.height_control_variant {
+    // `HeightControlVariant` is emitted ahead of `InputHint` above.
+    if item.tag == "SearchControlAddition"
+        && let Some(value) = item.group_horizontal_align
+    {
         xml.push_str(&format!(
-            "{tab}\t<HeightControlVariant>{}</HeightControlVariant>\r\n",
-            escape_xml_text(height_control_variant)
+            "{tab}\t<GroupHorizontalAlign>{}</GroupHorizontalAlign>\r\n",
+            escape_xml_text(value),
         ));
     }
     // A `SearchStringAddition` closes its scalar run with the alignment and the
@@ -35921,6 +39446,12 @@ pub(super) fn format_form_child_item_xml(
         if let Some(value) = properties.group_horizontal_align {
             xml.push_str(&format!(
                 "{tab}\t<GroupHorizontalAlign>{}</GroupHorizontalAlign>\r\n",
+                escape_xml_text(value)
+            ));
+        }
+        if let Some(value) = properties.group_vertical_align {
+            xml.push_str(&format!(
+                "{tab}\t<GroupVerticalAlign>{}</GroupVerticalAlign>\r\n",
                 escape_xml_text(value)
             ));
         }
@@ -35948,11 +39479,28 @@ pub(super) fn format_form_child_item_xml(
                 xml_bool(value)
             ));
         }
+        for (tag, color) in [("BackColor", &item.back_color), ("TextColor", &item.text_color)] {
+            if let Some(color) = color {
+                xml.push_str(&format!(
+                    "{tab}\t<{tag}>{}</{tag}>\r\n",
+                    escape_xml_text(color)
+                ));
+            }
+        }
+        if let Some(font) = &item.font_xml {
+            xml.push_str(&format!("{tab}\t{font}\r\n"));
+        }
     }
     if !direct_context_menu_xml.is_empty() {
         xml.push_str(&direct_context_menu_xml);
     }
     if pages_geometry_after_title {
+        if let Some(shortcut) = &item.item_shortcut {
+            xml.push_str(&format!(
+                "{tab}\t<Shortcut>{}</Shortcut>\r\n",
+                escape_xml_text(shortcut)
+            ));
+        }
         if let Some(width) = &item.width {
             xml.push_str(&format!(
                 "{tab}\t<Width>{}</Width>\r\n",
@@ -36016,7 +39564,7 @@ pub(super) fn format_form_child_item_xml(
             &escape_xml_text(value),
         );
     }
-    if matches!(item.tag, "Page" | "UsualGroup")
+    if item.tag == "Page"
         && let Some(title_data_path) = &item.title_data_path
     {
         xml.push_str(&format!(
@@ -36668,6 +40216,14 @@ fn format_form_usual_group_properties_xml(
                     xml.push_str(&format!("{tab}<ReadOnly>true</ReadOnly>\r\n"));
                 }
             }
+            FormUsualGroupXmlProperty::TitleDataPath => {
+                if let Some(value) = item.title_data_path.as_deref() {
+                    xml.push_str(&format!(
+                        "{tab}<TitleDataPath>{}</TitleDataPath>\r\n",
+                        escape_xml_text(value)
+                    ));
+                }
+            }
             FormUsualGroupXmlProperty::Enabled => {
                 if item.usual_group_enabled == Some(false) {
                     xml.push_str(&format!("{tab}<Enabled>false</Enabled>\r\n"));
@@ -36786,6 +40342,14 @@ fn format_form_usual_group_properties_xml(
                     xml.push_str(&format!(
                         "{tab}<ChildItemsWidth>{}</ChildItemsWidth>\r\n",
                         escape_xml_text(value)
+                    ));
+                }
+            }
+            FormUsualGroupXmlProperty::TitleDataPath => {
+                if let Some(path) = &item.title_data_path {
+                    xml.push_str(&format!(
+                        "{tab}<TitleDataPath>{}</TitleDataPath>\r\n",
+                        escape_xml_text(path)
                     ));
                 }
             }
@@ -37655,7 +41219,11 @@ fn format_form_attributes_items_xml_with_dcs_profiles(
                     xml.push_str("\t\t\t\t</Field>\r\n");
                 }
             }
-            if let Some(main_table) = &settings.main_table {
+            if let Some(main_table) = settings
+                .main_table
+                .as_ref()
+                .or(settings.opaque_main_table_xml.as_ref())
+            {
                 xml.push_str(&format!(
                     "\t\t\t\t<MainTable>{}</MainTable>\r\n",
                     escape_xml_text(main_table)
@@ -38466,6 +42034,23 @@ fn parse_form_planner_settings_xml(
     format_form_planner_settings_xml(&record, object_refs, indent)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FormPlannerRecordRevision {
+    Rev2,
+    Rev8,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FormPlannerItemRevision {
+    Rev2,
+    Rev3,
+}
+
+const FORM_PLANNER_REV2_TAIL_FIELDS: usize = 22;
+const FORM_PLANNER_REV2_ITEM_FIELDS: usize = 17;
+const FORM_PLANNER_DEFAULT_BORDER: &str =
+    "{3,0,{0},1,1,0,48312c09-257f-4b29-b280-284dd89efc1e}";
+
 /// Renders the planner design record `parse_form_planner_settings_xml` has
 /// unwrapped.
 #[allow(clippy::too_many_lines)]
@@ -38477,19 +42062,31 @@ fn format_form_planner_settings_xml(
     let tab = "\t".repeat(indent);
     let child = indent + 1;
     let child_tab = "\t".repeat(child);
-    if record.first()?.trim() != "8" {
-        return None;
-    }
+    let revision = match record.first()?.trim() {
+        "2" => FormPlannerRecordRevision::Rev2,
+        "8" => FormPlannerRecordRevision::Rev8,
+        _ => return None,
+    };
     let item_count: usize = record.get(1)?.trim().parse().ok()?;
     if item_count > MAX_FORM_PLANNER_ITEMS {
         return None;
     }
     let tail_start = 2 + item_count;
-    if record.len() != tail_start + FORM_PLANNER_TAIL_FIELDS {
-        return None;
-    }
     let t = |offset: usize| record.get(tail_start + offset);
-    if t(0)?.trim() != "0" || t(17)?.trim() != "1" || t(19)?.trim() != "0" {
+    let expected_tail = match revision {
+        FormPlannerRecordRevision::Rev2 => FORM_PLANNER_REV2_TAIL_FIELDS,
+        FormPlannerRecordRevision::Rev8 => FORM_PLANNER_TAIL_FIELDS,
+    };
+    // The presence bit, not displayCurrentDate, owns the optional period member.
+    let has_period = match (record.len().checked_sub(tail_start)?, t(17)?.trim()) {
+        (len, "1") if len == expected_tail => true,
+        (short, "0") if short + 1 == expected_tail => false,
+        _ => return None,
+    };
+    let trailing_offset = tail_start + if has_period { 19 } else { 18 };
+    let trailing = record.get(trailing_offset..)?;
+    let after_period = |offset: usize| trailing.get(offset);
+    if t(0)?.trim() != "0" || after_period(0)?.trim() != "0" {
         return None;
     }
     let mut xml = format!(
@@ -38541,25 +42138,27 @@ fn format_form_planner_settings_xml(
     scalar!("timeScaleWrapBeginIndent", form_chart_integer(t(14)?)?);
     scalar!("timeScaleWrapEndIndent", form_chart_integer(t(15)?)?);
     xml.push_str(&form_planner_time_scale_xml(t(16)?, object_refs, child)?);
-    let period = split_1c_braced_fields(t(18)?.trim(), 0)?;
-    if period.len() != 4 || period.first()?.trim() != "1" || period.get(3)?.trim() != "0" {
-        return None;
+    if has_period {
+        let period = split_1c_braced_fields(t(18)?.trim(), 0)?;
+        if period.len() != 4 || period.first()?.trim() != "1" || period.get(3)?.trim() != "0" {
+            return None;
+        }
+        xml.push_str(&format!("{child_tab}<pl:period>\r\n"));
+        xml.push_str(&format!(
+            "{child_tab}\t<pl:begin>{}</pl:begin>\r\n",
+            form_planner_date(period.get(1)?.trim())?
+        ));
+        xml.push_str(&format!(
+            "{child_tab}\t<pl:end>{}</pl:end>\r\n",
+            form_planner_date(period.get(2)?.trim())?
+        ));
+        xml.push_str(&format!("{child_tab}</pl:period>\r\n"));
     }
-    xml.push_str(&format!("{child_tab}<pl:period>\r\n"));
-    xml.push_str(&format!(
-        "{child_tab}\t<pl:begin>{}</pl:begin>\r\n",
-        form_planner_date(period.get(1)?.trim())?
-    ));
-    xml.push_str(&format!(
-        "{child_tab}\t<pl:end>{}</pl:end>\r\n",
-        form_planner_date(period.get(2)?.trim())?
-    ));
-    xml.push_str(&format!("{child_tab}</pl:period>\r\n"));
-    scalar!("displayCurrentDate", form_chart_bool(t(20)?)?);
+    scalar!("displayCurrentDate", form_chart_bool(after_period(1)?)?);
     scalar!(
         "itemsTimeRepresentation",
         form_chart_code(
-            t(21)?,
+            after_period(2)?,
             &[
                 ("0", "DontDisplay"),
                 ("1", "BeginTime"),
@@ -38567,29 +42166,63 @@ fn format_form_planner_settings_xml(
             ]
         )?
     );
+    let (
+        items_behavior_raw,
+        auto_min_col_raw,
+        auto_min_row_raw,
+        min_col_raw,
+        min_row_raw,
+        fix_dim_raw,
+        fix_time_raw,
+        border_raw,
+        new_items_text_raw,
+    ) = match revision {
+        FormPlannerRecordRevision::Rev8 => (
+            *after_period(3)?,
+            *after_period(4)?,
+            *after_period(5)?,
+            *after_period(6)?,
+            *after_period(7)?,
+            *after_period(8)?,
+            *after_period(9)?,
+            *after_period(10)?,
+            *after_period(11)?,
+        ),
+        FormPlannerRecordRevision::Rev2 => (
+            "0",
+            "1",
+            "1",
+            "0",
+            "0",
+            "2",
+            "2",
+            FORM_PLANNER_DEFAULT_BORDER,
+            "0",
+        ),
+    };
     scalar!(
         "itemsBehaviorWhenSpaceInsufficient",
-        // The one code the corpus carries, and the only spelling the XDTO
-        // enumeration accepted of the twelve tried; any other ordinal is
-        // refused rather than guessed.
-        form_chart_code(t(22)?, &[("0", "CollapseItems")])?
+        form_chart_code(
+            items_behavior_raw,
+            &[("0", "CollapseItems"), ("1", "ShowAllItems")]
+        )?
     );
-    scalar!("autoMinColumnWidth", form_chart_bool(t(23)?)?);
-    scalar!("autoMinRowHeight", form_chart_bool(t(24)?)?);
-    scalar!("minColumnWidth", form_chart_integer(t(25)?)?);
-    scalar!("minRowHeight", form_chart_integer(t(26)?)?);
+    scalar!("autoMinColumnWidth", form_chart_bool(auto_min_col_raw)?);
+    scalar!("autoMinRowHeight", form_chart_bool(auto_min_row_raw)?);
+    scalar!("minColumnWidth", form_chart_integer(min_col_raw)?);
+    scalar!("minRowHeight", form_chart_integer(min_row_raw)?);
     scalar!(
         "fixDimensionsHeader",
-        form_chart_code(t(27)?, FORM_PLANNER_BWA_VALUES)?
+        form_chart_code(fix_dim_raw, FORM_PLANNER_BWA_VALUES)?
     );
     scalar!(
         "fixTimeScaleHeader",
-        form_chart_code(t(28)?, FORM_PLANNER_BWA_VALUES)?
+        form_chart_code(fix_time_raw, FORM_PLANNER_BWA_VALUES)?
     );
-    xml.push_str(&form_planner_border_xml("border", t(29)?, child)?);
+    xml.push_str(&form_planner_border_xml("border", border_raw, child)?);
     scalar!(
         "newItemsTextType",
-        form_chart_code(t(30)?, &[("0", "String"), ("1", "FormattedString")])?
+        form_chart_code(new_items_text_raw, &[("0", "String"), ("1", "FormattedString")])?
     );
     xml.push_str(&format!("{tab}</Settings>\r\n"));
     Some(xml)
@@ -38605,17 +42238,24 @@ fn format_form_planner_item_xml(
     let inner = indent + 1;
     let inner_tab = "\t".repeat(inner);
     let item = split_1c_braced_fields(field.trim(), 0)?;
-    if item.len() != FORM_PLANNER_ITEM_FIELDS
-        || item.first()?.trim() != "3"
-        || form_chart_compact(item.get(1)?) != r#"{"U"}"#
+    let revision = match (item.first()?.trim(), item.len()) {
+        ("2", FORM_PLANNER_REV2_ITEM_FIELDS) => FormPlannerItemRevision::Rev2,
+        ("3", FORM_PLANNER_ITEM_FIELDS) => FormPlannerItemRevision::Rev3,
+        _ => return None,
+    };
+    if form_chart_compact(item.get(1)?) != r#"{"U"}"#
         || form_chart_compact(item.get(2)?) != r#"{4,0,{0},"",-1,-1,1,0,""}"#
         || form_chart_compact(item.get(12)?) != "{0}"
         || item.get(13)?.trim() != "0"
         || item.get(14)?.trim() != "0"
-        || item.get(18)?.trim() != "0"
+        || (revision == FormPlannerItemRevision::Rev3 && item.get(18)?.trim() != "0")
     {
         return None;
     }
+    let (border_raw, text_formatted_raw, edit_mode_raw) = match revision {
+        FormPlannerItemRevision::Rev3 => (*item.get(17)?, *item.get(19)?, *item.get(20)?),
+        FormPlannerItemRevision::Rev2 => (FORM_PLANNER_DEFAULT_BORDER, "0", "3"),
+    };
     let mut xml = format!("{tab}<pl:item>\r\n");
     xml.push_str(&format!("{inner_tab}<pl:value xsi:nil=\"true\"/>\r\n"));
     xml.push_str(&form_planner_text_xml("text", item.get(5)?, inner)?);
@@ -38658,12 +42298,12 @@ fn format_form_planner_item_xml(
     ));
     xml.push_str(&format!(
         "{inner_tab}<pl:textFormatted>{}</pl:textFormatted>\r\n",
-        form_chart_bool(item.get(19)?)?
+        form_chart_bool(text_formatted_raw)?
     ));
-    xml.push_str(&form_planner_border_xml("border", item.get(17)?, inner)?);
+    xml.push_str(&form_planner_border_xml("border", border_raw, inner)?);
     xml.push_str(&format!(
         "{inner_tab}<pl:editMode>{}</pl:editMode>\r\n",
-        form_chart_code(item.get(20)?, &[("0", "DisableEdit"), ("3", "EnableEdit")])?
+        form_chart_code(edit_mode_raw, &[("0", "DisableEdit"), ("3", "EnableEdit")])?
     ));
     xml.push_str(&format!("{tab}</pl:item>\r\n"));
     Some(xml)
@@ -38764,7 +42404,8 @@ fn form_planner_time_scale_level_xml(
             &[
                 ("1", "MonthDay"),
                 ("2", "WeekDay"),
-                ("3", "MonthDayWeekDay")
+                ("3", "MonthDayWeekDay"),
+                ("4", "WeekDayMonthDay"),
             ]
         )?
     ));
@@ -39049,6 +42690,9 @@ const FORM_PLANNER_CHART_NAMESPACE_ATTR: &str = r#" xmlns="http://v8.1c.ru/8.2/d
 /// members the corpus never varies -- the record's leading `1` and the
 /// holder's trailing `0,0` -- are required to read as observed rather than
 /// ignored, so a record outside the proven shape is refused, not approximated.
+#[path = "form_flowchart_value.rs"]
+mod form_flowchart_value;
+
 fn parse_form_flowchart_settings_xml(
     field: &str,
     value_types: &[ConstantValueType],
@@ -39081,10 +42725,10 @@ fn parse_form_flowchart_settings_xml(
         return None;
     }
     let value = split_1c_braced_fields(holder.get(2)?.trim(), 0)?;
-    if value.len() != 4
+    let count = value.get(2)?.trim().parse::<usize>().ok()?;
+    if value.len() != count.checked_mul(2)?.checked_add(4)?
         || value.first()?.trim() != "5"
-        || value.get(2)?.trim() != "0"
-        || value.get(3)?.trim() != "0"
+        || value.last()?.trim() != "0"
     {
         return None;
     }
@@ -39093,7 +42737,12 @@ fn parse_form_flowchart_settings_xml(
         return None;
     }
     let record = split_1c_braced_fields(wrapped.first()?.trim(), 0)?;
-    format_form_flowchart_settings_xml(&record, object_refs, indent)
+    format_form_flowchart_settings_xml(
+        &record,
+        value.get(3..value.len() - 1)?,
+        object_refs,
+        indent,
+    )
 }
 
 /// Renders the graphical-scheme design record `parse_form_flowchart_settings_xml`
@@ -39101,6 +42750,7 @@ fn parse_form_flowchart_settings_xml(
 /// record straight through the writer, the way the chart family already is.
 fn format_form_flowchart_settings_xml(
     record: &[&str],
+    items: &[&str],
     object_refs: &BTreeMap<String, String>,
     indent: usize,
 ) -> Option<String> {
@@ -39164,6 +42814,14 @@ fn format_form_flowchart_settings_xml(
         xml.push_str(&format!("{item_tab}<d4p1:key>{key}</d4p1:key>\r\n"));
         xml.push_str(&format!("{item_tab}<d4p1:val>{value}</d4p1:val>\r\n"));
         xml.push_str(&format!("{child_tab}</d4p1:printPropItem>\r\n"));
+    }
+    for item in items.chunks_exact(2) {
+        xml.push_str(&form_flowchart_value::item_xml(
+            item[0],
+            item[1],
+            object_refs,
+            indent + 1,
+        )?);
     }
     xml.push_str(&format!("{tab}</Settings>\r\n"));
     Some(xml)
@@ -39559,16 +43217,8 @@ fn form_gantt_chart_series_like_xml(
     Some(xml)
 }
 
-/// The `Minute`/`Hour`/`Day`/`Month` ladder the Gantt chart's
-/// `fixedVariantMeasure`, `noneVariantMeasure` and `timeScale.level.measure`
-/// share. The form corpus observes two of the four codes -- `30`/`Day` on all
-/// 19 `noneVariantMeasure` slots and on 18 of the 19 first levels, `50`/`Month`
-/// on all 19 `fixedVariantMeasure` slots and on the one two-level record's
-/// first level -- and agrees on both with the same ladder the
-/// spreadsheet-document Gantt chart reads. The two codes the form corpus does
-/// not observe are carried over from that reader rather than re-derived, and
-/// the rungs it never observed either (`Second`, `Week`, `Quarter`, `Year`)
-/// stay unguessed.
+/// Form time measures; 8.3.27 and 8.5.1 both store Year as 70 on a
+/// scale level. Do not infer the remaining codes from a spreadsheet.
 fn form_gantt_time_measure(code: &str) -> Option<&'static str> {
     match code.trim() {
         // Монитор `Catalogs/Блокировки/Forms/ФормаЭлемента`: `5` on the level
@@ -39578,6 +43228,7 @@ fn form_gantt_time_measure(code: &str) -> Option<&'static str> {
         "20" => Some("Hour"),
         "30" => Some("Day"),
         "50" => Some("Month"),
+        "70" => Some("Year"),
         _ => None,
     }
 }
@@ -39595,9 +43246,8 @@ fn form_gantt_time_measure(code: &str) -> Option<&'static str> {
 /// `backColor` and `textColor` are real reads: 17 records store
 /// `style:FieldBackColor`/`style:FormTextColor`, and ERP УХ
 /// `Reports/МониторБюджетныхПроцессов/Forms/ФормаОтчета` stores `#FFFFFF` and
-/// `#333333` and publishes both. `placement`, `transparent` and `currentLevel`
-/// hold one value each over the whole corpus and are validated rather than
-/// read.
+/// #333333 and publishes both. The last field is the stored current
+/// level number, not a length: native forms also keep 9 on two levels.
 ///
 /// The level record is `{8,<measure>,<interval>,<show>,<line>,<scaleColor>,
 /// <dayFormatRule>,<format>,<labels>,<backColor>,<textColor>,
@@ -39615,15 +43265,15 @@ fn form_gantt_chart_time_scale_xml(
     let leaf = "\t".repeat(indent + 2);
     let fields = split_1c_braced_fields(field.trim(), 0)?;
     let level_count: usize = fields.get(2)?.trim().parse().ok()?;
-    if fields.len() != 7 + level_count
+    if fields.len() != level_count.checked_add(7)?
         || level_count == 0
         || fields.first()?.trim() != "3"
         || fields.get(1)?.trim() != "0"
         || fields.get(3 + level_count)?.trim() != "0"
-        || fields.get(6 + level_count)?.trim() != "0"
     {
         return None;
     }
+    let current = fields.last()?.trim().parse::<u32>().ok()?;
     let mut xml =
         format!("{tab}<d4p1:timeScale>\r\n{inner}<d4p1:placement>Top</d4p1:placement>\r\n");
     for offset in 0..level_count {
@@ -39631,7 +43281,6 @@ fn form_gantt_chart_time_scale_xml(
         if level.len() != 12
             || level.first()?.trim() != "8"
             || level.get(2)?.trim() != "1"
-            || form_chart_compact(level.get(5)?) != "{3,0,{12632256}}"
             || level.get(6)?.trim() != "3"
             || form_chart_compact(level.get(7)?) != "{1,0}"
             || form_chart_compact(level.get(8)?) != "{0,{1,0,0}}"
@@ -39642,6 +43291,7 @@ fn form_gantt_chart_time_scale_xml(
             return None;
         }
         let measure = form_gantt_time_measure(level.get(1)?)?;
+        let scale_color = form_chart_color(level.get(5)?, object_refs)?;
         xml.push_str(&format!(
             "{inner}<d4p1:level>\r\n\
 {leaf}<d4p1:measure>{measure}</d4p1:measure>\r\n\
@@ -39650,7 +43300,7 @@ fn form_gantt_chart_time_scale_xml(
         ));
         xml.push_str(&form_chart_line_xml("line", level.get(4)?, indent + 2)?);
         xml.push_str(&format!(
-            "{leaf}<d4p1:scaleColor>#C0C0C0</d4p1:scaleColor>\r\n\
+            "{leaf}<d4p1:scaleColor>{scale_color}</d4p1:scaleColor>\r\n\
 {leaf}<d4p1:dayFormatRule>MonthDayWeekDay</d4p1:dayFormatRule>\r\n\
 {leaf}<d4p1:format/>\r\n\
 {leaf}<d4p1:labels>\r\n{leaf}\t<d4p1:ticks>0</d4p1:ticks>\r\n{leaf}</d4p1:labels>\r\n\
@@ -39666,7 +43316,7 @@ fn form_gantt_chart_time_scale_xml(
         "{inner}<d4p1:transparent>false</d4p1:transparent>\r\n\
 {inner}<d4p1:backColor>{back_color}</d4p1:backColor>\r\n\
 {inner}<d4p1:textColor>{text_color}</d4p1:textColor>\r\n\
-{inner}<d4p1:currentLevel>0</d4p1:currentLevel>\r\n\
+{inner}<d4p1:currentLevel>{current}</d4p1:currentLevel>\r\n\
 {tab}</d4p1:timeScale>\r\n"
     ));
     Some(xml)
@@ -39745,7 +43395,6 @@ fn format_form_gantt_chart_settings_xml(
     // any of them to published content.
     if wrapper.get(4)?.trim() != "0"
         || wrapper.get(5)?.trim() != "0"
-        || form_chart_compact(wrapper.get(21)?) != "{1,0}"
         || form_chart_compact(wrapper.get(23)?) != "{3,{0,{1,0,0},0},{0,0}}"
         || wrapper.get(24)?.trim() != "0"
         || form_chart_compact(wrapper.get(27)?) != "{0,0,0}"
@@ -39794,7 +43443,10 @@ fn format_form_gantt_chart_settings_xml(
     // Пооперационное/Forms/ДиспетчированиеПроизводства`).
     scalar!(
         "keepScaleVariant",
-        form_chart_code(wrapper.get(8)?, &[("2", "AllData"), ("3", "Auto")])?
+        form_chart_code(
+            wrapper.get(8)?,
+            &[("1", "Period"), ("2", "AllData"), ("3", "Auto")]
+        )?
     );
     scalar!(
         "fixedVariantMeasure",
@@ -39835,7 +43487,7 @@ fn format_form_gantt_chart_settings_xml(
         "showValueText",
         form_chart_code(wrapper.get(20)?, &[("0", "None"), ("1", "Right")])?
     );
-    xml.push_str(&format!("{child_tab}<d4p1:extTitle/>\r\n"));
+    xml.push_str(&form_chart_localized_xml("extTitle", wrapper.get(21)?, child)?);
     scalar!(
         "outboundColor",
         form_chart_color(wrapper.get(22)?, object_refs)?
@@ -39861,7 +43513,7 @@ fn format_form_gantt_chart_settings_xml(
     );
     scalar!(
         "showData",
-        form_chart_code(wrapper.get(29)?, &[("0", "Auto")])?
+        form_chart_code(wrapper.get(29)?, &[("0", "Auto"), ("1", "Show")])?
     );
     // Members 31 and 32 exist only in revision 19; `textPlacement` reads `Auto`
     // where the record carries no member at all. `0` on the 17 revision-`19`
@@ -39937,7 +43589,7 @@ fn t_count_declared(field: &str) -> Option<usize> {
 /// corpus and are not carried over: member 2 is required to be the "no start
 /// colour" shape so a gradient palette is refused rather than published
 /// without it.
-fn form_chart_palette_name(field: &str) -> Option<Option<&'static str>> {
+fn form_chart_palette_name(field: &str, main: bool) -> Option<Option<&'static str>> {
     let fields = split_1c_braced_fields(field.trim(), 0)?;
     if fields.len() != 6
         || fields.first()?.trim() != "0"
@@ -39952,6 +43604,7 @@ fn form_chart_palette_name(field: &str) -> Option<Option<&'static str>> {
         "0" => Some(Some("Palette8")),
         "1" => Some(Some("Palette32")),
         "14" => Some(None),
+        "15" if main => Some(Some("SoftAdaptive")),
         _ => None,
     }
 }
@@ -40431,11 +44084,12 @@ fn form_chart_series_xml(
 /// reader: text, changed flag, id, cached colour, line, marker, two flags,
 /// two undefined placeholders and colour priority. Its published colour is
 /// the resolved one-member entry from the chart's legend list.
-fn form_chart_point_xml(
+pub(super) fn form_chart_point_xml(
     fields: &[&str],
     color: &str,
     object_refs: &BTreeMap<String, String>,
     indent: usize,
+    resolve_auto_marker_as_rect: bool,
 ) -> Option<String> {
     let tab = "\t".repeat(indent);
     let inner = indent + 1;
@@ -40456,10 +44110,13 @@ fn form_chart_point_xml(
     ));
     xml.push_str(&format!("{inner_tab}<d4p1:color>{color}</d4p1:color>\r\n"));
     xml.push_str(&form_chart_line_xml("line", fields.get(4)?, inner)?);
-    xml.push_str(&format!(
-        "{inner_tab}<d4p1:marker>{}</d4p1:marker>\r\n",
-        form_chart_marker(fields.get(5)?)?
-    ));
+    let marker = form_chart_marker(fields.get(5)?)?;
+    let marker = if resolve_auto_marker_as_rect && marker == "Auto" {
+        "Rect"
+    } else {
+        marker
+    };
+    xml.push_str(&format!("{inner_tab}<d4p1:marker>{marker}</d4p1:marker>\r\n"));
     xml.push_str(&form_chart_localized_xml("text", fields.first()?, inner)?);
     for (name, slot) in [
         ("strIsChanged", 1usize),
@@ -40581,13 +44238,20 @@ fn format_form_chart_settings_body_xml(
     object_refs: &BTreeMap<String, String>,
     child: usize,
 ) -> Option<String> {
+    if matches!(data.first().map(|value| value.trim()), Some("47" | "54")) {
+        let chart = super::moxel::parse_moxel_chart_legacy_47_54(data, object_refs)?;
+        let mut xml = String::new();
+        super::moxel::push_moxel_chart_body_xml(&mut xml, &chart, "d4p1", child);
+        return Some(xml);
+    }
     // Revision 75 is revision 74 plus eight trailing colours, all automatic
     // wherever the platform prints nothing for them -- the relation
     // `moxel.rs` records for a template's chart, and the shape the 21 charts
     // of one 8.3.27 corpus stored by 8.5 carry (`DataProcessors/
     // ДиспетчированиеГрафикаПроизводства/Forms/ДиагностикаФормированияГрафика`).
+    let raw_revision = data.first().map(|value| value.trim());
     let mut owned = Vec::new();
-    let data = if data.first().map(|value| value.trim()) == Some("75") {
+    let data = if raw_revision == Some("75") {
         let cut =
             crate::form_schema::FormChartColorTailLayout::payload_end(data, form_chart_compact)?;
         // The eight colours are any colour: 8.3.27 has no element for them
@@ -40758,8 +44422,15 @@ fn format_form_chart_settings_body_xml(
     // the same list, in the same order, that the spreadsheet-document chart
     // reads at `axes_position + 20`. `point_count` is zero on every
     // form-chart record of the stand, so the list has no point prefix here.
-    let color_palette = form_chart_palette_name(t.get(tidx(179))?)?;
-    let reference_bands_palette = form_chart_palette_name(t.get(tidx(180))?)?;
+    let color_palette = form_chart_palette_name(t.get(tidx(179))?, true)?;
+    let reference_bands_palette = form_chart_palette_name(t.get(tidx(180))?, false)?;
+    // The final axis is preceded by one radius slot, after any per-cell tail.
+    let radius_at = tidx(187).checked_add(series_count.checked_mul(point_count)?)?;
+    let donut_radius = if t.get(2)?.trim() == "45" {
+        t.get(radius_at)?.trim().parse::<u32>().ok()?
+    } else {
+        60
+    };
     let legend_start = tidx(147);
     let mut point_colors = Vec::with_capacity(point_count);
     for offset in 0..point_count {
@@ -40801,17 +44472,22 @@ fn format_form_chart_settings_body_xml(
         marker,
         child,
     )?);
-    scalar!(
-        "isPointsDesign",
-        form_chart_bool(data.get(ex_series_start + FORM_CHART_SERIES_FIELDS)?)?
-    );
+    let is_points_design =
+        form_chart_bool(data.get(ex_series_start + FORM_CHART_SERIES_FIELDS)?)?;
+    scalar!("isPointsDesign", is_points_design);
     scalar!("realPointCount", point_count);
+    let resolve_auto_point_marker_as_rect = raw_revision == Some("74")
+        && t.get(2).map(|value| value.trim()) == Some("45")
+        && series_count == 0
+        && is_points_design == "true"
+        && point_count == 1;
     for (index, chunk) in real_points.chunks(FORM_CHART_POINT_FIELDS).enumerate() {
         xml.push_str(&form_chart_point_xml(
             chunk,
             point_colors.get(index)?,
             object_refs,
             child,
+            resolve_auto_point_marker_as_rect,
         )?);
     }
     scalar!("curSeries", form_chart_integer(t.first()?)?);
@@ -40832,10 +44508,12 @@ fn format_form_chart_settings_body_xml(
                 ("0", "Line"),
                 // Монитор `Catalogs/Запросы/Forms/ФормаАнализа`.
                 ("2", "Area"),
+                ("4", "Column"),
                 ("6", "Column3D"),
                 ("12", "Pie"),
                 ("38", "Gauge"),
-                ("44", "Bubble")
+                ("44", "Bubble"),
+                ("45", "Donut")
             ]
         )?
     );
@@ -40843,7 +44521,13 @@ fn format_form_chart_settings_body_xml(
         "circleLabelType",
         form_chart_code(
             t.get(3)?,
-            &[("0", "None"), ("1", "Series"), ("7", "ValuePercent")]
+            &[
+                ("0", "None"),
+                ("1", "Series"),
+                ("4", "SeriesPercent"),
+                ("7", "ValuePercent"),
+                ("17", "SeriesSize"),
+            ]
         )?
     );
     scalar!(
@@ -40858,7 +44542,12 @@ fn format_form_chart_settings_body_xml(
         // 18 `GanttChart` attributes store `0` and publish `Edge`.
         form_chart_code(
             t.get(5)?,
-            &[("0", "Edge"), ("3", "EdgeAuto"), ("4", "Auto")]
+            &[
+                ("0", "Edge"),
+                ("2", "EdgeInside"),
+                ("3", "EdgeAuto"),
+                ("4", "Auto")
+            ]
         )?
     );
     xml.push_str(&form_chart_localized_xml("lbFormat", t.get(6)?, child)?);
@@ -40867,9 +44556,16 @@ fn format_form_chart_settings_body_xml(
     if t.get(9)?.trim() != "0" || t.get(10)?.trim() != "0" {
         return None;
     }
-    xml.push_str(&format!(
-        "{child_tab}<d4p1:labelsFont kind=\"AutoFont\"/>\r\n"
-    ));
+    let labels_font = t.get(tidx(102))?;
+    if form_chart_compact(labels_font) == "{7,3,0,1,100}" {
+        xml.push_str(&format!(
+            "{child_tab}<d4p1:labelsFont kind=\"AutoFont\"/>\r\n"
+        ));
+    } else {
+        let rendered =
+            parse_form_font_tuple_xml_tag(labels_font.trim(), object_refs, "d4p1:labelsFont")?;
+        xml.push_str(&format!("{child_tab}{rendered}\r\n"));
+    }
     scalar!("transparentLabelsBkg", "true");
     color!("labelsBkgColor", tidx(104));
     xml.push_str(&form_chart_border_xml(
@@ -41516,5 +45212,55 @@ fn format_form_chart_settings_body_xml(
 {child_tab}</d4p1:referenceBandsColorPaletteDescription>\r\n"
         ));
     }
+    if donut_radius != 60 {
+        scalar!("innerRadiusDonutChart", donut_radius);
+    }
     Some(xml)
+}
+
+#[cfg(test)]
+mod dynamic_list_auto_std_tests {
+    use super::*;
+
+    #[test]
+    fn manual_query_main_table_std_ref_outside_projection_distinguishes_where_from_unused() {
+        let with_where = "\
+ВЫБРАТЬ СправочникОбъекты.Ссылка КАК Ссылка, СправочникОбъекты.Наименование КАК Наименование
+ИЗ Справочник.бит_ОбъектыСистемы КАК СправочникОбъекты
+ГДЕ НЕ СправочникОбъекты.ЭтоГруппа";
+        assert!(
+            form_dynamic_list_query_references_main_table_field_outside_projection(
+                with_where,
+                "Catalog.бит_ОбъектыСистемы",
+                "ЭтоГруппа",
+            )
+        );
+
+        let without_ref = "\
+ВЫБРАТЬ СправочникГостиницы.Ссылка КАК Ссылка, СправочникГостиницы.Наименование КАК Наименование
+ИЗ Справочник.Гостиницы КАК СправочникГостиницы
+// СправочникГостиницы.ЭтоГруппа
+ГДЕ СправочникГостиницы.Наименование <> \"СправочникГостиницы.ЭтоГруппа\"";
+        assert!(
+            !form_dynamic_list_query_references_main_table_field_outside_projection(
+                without_ref,
+                "Catalog.Гостиницы",
+                "ЭтоГруппа",
+            )
+        );
+
+        let only_other_table_or_subquery = "\
+ВЫБРАТЬ СправочникГостиницы.Ссылка КАК Ссылка
+ИЗ Справочник.Гостиницы КАК СправочникГостиницы
+    ЛЕВОЕ СОЕДИНЕНИЕ Справочник.Другой КАК Другой
+    ПО Другой.ЭтоГруппа = ЛОЖЬ
+ГДЕ СправочникГостиницы.Ссылка В (ВЫБРАТЬ Т.Ссылка ИЗ Справочник.Гостиницы КАК Т ГДЕ НЕ Т.ЭтоГруппа)";
+        assert!(
+            !form_dynamic_list_query_references_main_table_field_outside_projection(
+                only_other_table_or_subquery,
+                "Catalog.Гостиницы",
+                "ЭтоГруппа",
+            )
+        );
+    }
 }

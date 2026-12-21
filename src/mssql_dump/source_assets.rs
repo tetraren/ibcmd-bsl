@@ -1395,9 +1395,8 @@ pub(super) fn form_body_asset_paths(
 /// "<version>","<vendor>","<name>",...}`, and the configuration root keeps
 /// each one's `.cf` in the row suffixed by that first uuid. 8.5.1.1150 BSP
 /// 3.2.1.356: one entry, `БиблиотекаСтандартныхПодсистемДемо`, whose row
-/// inflates to the native file byte for byte. A record naming more than one
-/// vendor configuration is left alone: where the next entry starts is not on
-/// record.
+/// inflates to the native file byte for byte. БИТ.Строительство
+/// 8.3.27.2490 carries three parents in this same version 6 list.
 pub(super) fn insert_parent_configuration_assets(
     paths: &mut BTreeMap<String, SourceAsset>,
     list_texts: &BTreeMap<String, String>,
@@ -1410,43 +1409,28 @@ pub(super) fn insert_parent_configuration_assets(
         {
             continue;
         }
-        let text = text.trim_start_matches('\u{feff}');
-        let Some(fields) = split_1c_braced_fields(text, 0) else {
+        let Ok(parents) = crate::mssql::parse_parent_configuration_list(text.as_bytes()) else {
             continue;
         };
-        if fields.first().map(|field| field.trim()) != Some("6")
-            || fields.get(2).map(|field| field.trim()) != Some("1")
-        {
-            continue;
+        for (uuid, name) in parents {
+            let suffix = format!(".{uuid}");
+            let mut bodies = file_names
+                .iter()
+                .filter(|file_name| file_name.ends_with(suffix.as_str()));
+            let Some(body) = bodies.next() else {
+                continue;
+            };
+            if bodies.next().is_some() {
+                continue;
+            }
+            paths.insert(
+                (*body).to_string(),
+                SourceAsset {
+                    primary_path: PathBuf::from("Ext/ParentConfigurations").join(format!("{name}.cf")),
+                    kind: SourceAssetKind::ParentConfigurationFile,
+                },
+            );
         }
-        let (Some(uuid), Some(name)) = (
-            fields
-                .get(3)
-                .and_then(|field| parse_uuid_field(field.trim())),
-            fields
-                .get(8)
-                .and_then(|field| parse_1c_quoted_string(field.trim())),
-        ) else {
-            continue;
-        };
-        if name.is_empty() || name.contains(['/', '\\']) {
-            continue;
-        }
-        let suffix = format!(".{uuid}");
-        let bodies = file_names
-            .iter()
-            .filter(|file_name| file_name.ends_with(suffix.as_str()))
-            .collect::<Vec<_>>();
-        let [body] = bodies.as_slice() else {
-            continue;
-        };
-        paths.insert(
-            (*body).to_string(),
-            SourceAsset {
-                primary_path: PathBuf::from("Ext/ParentConfigurations").join(format!("{name}.cf")),
-                kind: SourceAssetKind::ParentConfigurationFile,
-            },
-        );
     }
 }
 
@@ -1693,10 +1677,12 @@ pub(super) fn source_assets_from_metadata_text_inner(
                 primary_path: object_path.join("Ext").join("WSDefinition.xml"),
                 kind: SourceAssetKind::WsDefinition,
             }),
-            "Interface" => Some(SourceAsset {
-                primary_path: object_path.join("Ext").join("Interface.bin"),
-                kind: SourceAssetKind::InflatedBinary,
-            }),
+            "Interface" => registry
+                .route("Interface", crate::compiler::families::assets::SourceAssetRole::LegacyInterface)
+                .map(|route| SourceAsset {
+                    primary_path: object_path.join(route.relative_path()),
+                    kind: SourceAssetKind::InflatedBinary,
+                }),
             _ => None,
         };
         if let Some(asset) = asset {
@@ -2024,6 +2010,137 @@ pub(super) fn normalize_ws_definition_own_namespace_prefixes(wsdl: &[u8]) -> Opt
     Some(out)
 }
 
+/// Normalizes root `xmlns:xsd1..xsdN` namespace declarations when 1C storage
+/// kept them in an unsorted URI order.
+///
+/// On export, 1C sorts the root `xsd1..xsdN` namespace URIs lexicographically
+/// and, when that reorders them, re-declares the original `xsd1..xsdN`
+/// bindings on direct `<xsd:schema>` children inside `<types>` so nested
+/// schema scopes keep their original prefix bindings. When the root `xsd1..N`
+/// URIs are already sorted (or fewer than two exist), this is a no-op.
+pub(super) fn normalize_ws_definition_xsd_namespace_order(wsdl: &[u8]) -> Option<Vec<u8>> {
+    let text = std::str::from_utf8(wsdl).ok()?;
+    let mut depth = 0usize;
+    let mut types_depth: Option<usize> = None;
+    let mut root_xsd_attrs: Vec<(usize, &str, &str, std::ops::Range<usize>)> = Vec::new();
+    let mut edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+    let mut at = 0usize;
+    let mut sorted_uris: Vec<&str> = Vec::new();
+    let mut needs_reorder = false;
+
+    while let Some(offset) = text.get(at..)?.find('<') {
+        let start = at + offset;
+        let rest = text.get(start..)?;
+        if let Some(skip) = ws_definition_skipped_markup_end(rest) {
+            at = start + skip;
+            continue;
+        }
+        let tag = parse_ws_definition_tag(text, start)?;
+        at = tag.end;
+        if tag.closing {
+            depth = depth.checked_sub(1)?;
+            if types_depth.is_some_and(|types| depth <= types) {
+                types_depth = None;
+            }
+            continue;
+        }
+        let local_name = tag.name.rsplit(':').next()?;
+        if depth == 0 && local_name == "definitions" {
+            for (name, value, range) in &tag.attributes {
+                if let Some(num) = name
+                    .strip_prefix("xmlns:xsd")
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .filter(|&n| n >= 1)
+                {
+                    root_xsd_attrs.push((num, *name, *value, range.clone()));
+                }
+            }
+            let sequential = root_xsd_attrs.len() >= 2
+                && root_xsd_attrs
+                    .iter()
+                    .enumerate()
+                    .all(|(i, (num, _, _, _))| *num == i + 1);
+            if sequential {
+                let uris: Vec<&str> = root_xsd_attrs.iter().map(|(_, _, u, _)| *u).collect();
+                if uris.windows(2).any(|w| w[0] > w[1]) {
+                    needs_reorder = true;
+                    sorted_uris = uris;
+                    sorted_uris.sort_unstable();
+                    for ((_, _, _, range), sorted_uri) in
+                        root_xsd_attrs.iter().zip(sorted_uris.iter())
+                    {
+                        edits.push((range.clone(), (*sorted_uri).to_string()));
+                    }
+                }
+            }
+            if !needs_reorder {
+                return None;
+            }
+        }
+        if local_name == "types" && types_depth.is_none() {
+            types_depth = Some(depth);
+        }
+        if needs_reorder
+            && types_depth.is_some_and(|td| depth == td + 1)
+            && local_name == "schema"
+            && !tag
+                .attributes
+                .iter()
+                .any(|(name, _, _)| name.starts_with("xmlns:xsd"))
+        {
+            // Find the last `xmlns:` attribute on `<xsd:schema>` and copy its
+            // leading whitespace separator to insert the original `xsd1..N`.
+            let xmlns_indices: Vec<usize> = tag
+                .attributes
+                .iter()
+                .enumerate()
+                .filter_map(|(i, (name, _, _))| name.starts_with("xmlns:").then_some(i))
+                .collect();
+            if let Some(&last_xmlns_idx) = xmlns_indices.last() {
+                let last_val_end = tag.attributes[last_xmlns_idx].2.end;
+                // Closing quote sits right at `last_val_end`.
+                let insert_at = last_val_end + 1;
+                let separator = if let Some(next_attr) = tag.attributes.get(last_xmlns_idx + 1) {
+                    let next_name_start = text[insert_at..next_attr.2.start]
+                        .rfind(next_attr.0)
+                        .map(|rel| insert_at + rel)?;
+                    text.get(insert_at..next_name_start)?
+                } else {
+                    " "
+                };
+                let mut insertion = String::new();
+                for (_, attr_name, orig_uri, _) in &root_xsd_attrs {
+                    insertion.push_str(separator);
+                    insertion.push_str(attr_name);
+                    insertion.push_str("=\"");
+                    insertion.push_str(orig_uri);
+                    insertion.push('"');
+                }
+                edits.push((insert_at..insert_at, insertion));
+            }
+        }
+        if !tag.self_closing {
+            depth += 1;
+        }
+    }
+    if edits.is_empty() {
+        return None;
+    }
+    edits.sort_by_key(|(range, _)| range.start);
+    let mut out = Vec::with_capacity(wsdl.len() + 256);
+    let mut copied = 0usize;
+    for (range, replacement) in edits {
+        if range.start < copied {
+            return None;
+        }
+        out.extend_from_slice(text.get(copied..range.start)?.as_bytes());
+        out.extend_from_slice(replacement.as_bytes());
+        copied = range.end;
+    }
+    out.extend_from_slice(text.get(copied..)?.as_bytes());
+    Some(out)
+}
+
 /// The length of the markup at `rest` that carries no start tag - a processing
 /// instruction, a comment, a CDATA section or a declaration - or `None` when
 /// `rest` opens an element.
@@ -2156,6 +2273,8 @@ pub(super) fn ws_reference_definition_members(
             }
             let member = normalize_ws_definition_own_namespace_prefixes(&element.data)
                 .unwrap_or(element.data);
+            let member =
+                normalize_ws_definition_xsd_namespace_order(&member).unwrap_or(member);
             let mut content = Vec::with_capacity(3 + member.len());
             content.extend_from_slice(b"\xEF\xBB\xBF");
             content.extend_from_slice(&member);
@@ -2491,6 +2610,8 @@ fn write_source_asset_inner(
             };
             // A platform 8.5 body is read through its 8.3.27 down-conversion;
             // what its appended members say is applied to the written XML.
+            let raw_root_revision =
+                super::form_extension::parse_layout_root_revision(&body.layout);
             let converted_8_5_1;
             let mut facts_8_5_1 = None;
             let body = if super::form::layout_8_5_1::is_form_body_8_5_1(body) {
@@ -2542,6 +2663,7 @@ fn write_source_asset_inner(
             // the same writer in the same dialect.
             let adoption = super::form_extension::form_adoption(
                 body,
+                raw_root_revision,
                 &form_context,
                 context.source_version,
                 context.object_refs,
@@ -3809,6 +3931,10 @@ pub(crate) fn rewrite_help_links(content: &[u8], refs: &BTreeMap<String, String>
     let Ok(text) = std::str::from_utf8(content) else {
         return content.to_vec();
     };
+    let normalized_legacy = normalize_legacy_mshtml_help_page(text);
+    let text = normalized_legacy.as_deref().unwrap_or(text);
+    let normalized_root_ns = normalize_html_root_namespace_order(text);
+    let text = normalized_root_ns.as_ref();
     let text = rewrite_help_picture_refs(text, refs);
     let text = rewrite_help_attachment_folder_refs(&text);
     let pattern = "../id";
@@ -3876,6 +4002,337 @@ pub(crate) fn rewrite_help_links(content: &[u8], refs: &BTreeMap<String, String>
     output.replace("\r\n", "\n").into_bytes()
 }
 
+/// Legacy MSHTML help pages stored without a `<!DOCTYPE ...>` declaration
+/// (beginning with uppercase `<HTML>`) are normalized by the platform on
+/// export through its HTML 4.0 Transitional DOM serializer:
+/// - prepends `<!DOCTYPE html PUBLIC "-//W3C//DTD HTML 4.0 Transitional//EN">`,
+/// - lowercases element and attribute names and double-quotes unquoted
+///   attribute values,
+/// - emits paired closing tags for HTML4 void elements (`<meta></meta>`,
+///   `<link></link>`),
+/// - auto-closes unclosed `<li>` and `<p>` elements and drops unmatched
+///   closing tags,
+/// - omits structural whitespace inside `<html>`/`<head>`/list containers and
+///   immediately after a closed list container,
+/// - decodes `&nbsp;` to U+00A0.
+///
+/// Modern pages that already carry `<!DOCTYPE` or fragments without a leading
+/// `<HTML>` tag return `None` and pass through untouched.
+fn normalize_legacy_mshtml_help_page(input: &str) -> Option<String> {
+    let (has_bom, without_bom) = match input.strip_prefix('\u{feff}') {
+        Some(rest) => (true, rest),
+        None => (false, input),
+    };
+    let normalized_lf = without_bom.replace("\r\n", "\n");
+    let trimmed = normalized_lf.trim_start();
+    if !trimmed.starts_with("<HTML")
+        || !matches!(
+            trimmed.as_bytes().get(5),
+            Some(b'>' | b' ' | b'\t' | b'\r' | b'\n')
+        )
+    {
+        return None;
+    }
+
+    #[derive(Debug)]
+    enum HtmlNode {
+        Text(String),
+        Comment(String),
+        Element(HtmlElement),
+    }
+
+    #[derive(Debug)]
+    struct HtmlElement {
+        tag: String,
+        attrs: Vec<(String, Option<String>)>,
+        children: Vec<HtmlNode>,
+    }
+
+    fn is_void_html4_tag(tag: &str) -> bool {
+        matches!(
+            tag,
+            "area"
+                | "base"
+                | "basefont"
+                | "br"
+                | "col"
+                | "frame"
+                | "hr"
+                | "img"
+                | "input"
+                | "isindex"
+                | "link"
+                | "meta"
+                | "param"
+        )
+    }
+
+    fn is_list_container(tag: &str) -> bool {
+        matches!(tag, "ul" | "ol" | "menu" | "dir")
+    }
+
+    fn closes_open_paragraph(tag: &str) -> bool {
+        matches!(
+            tag,
+            "p" | "h1"
+                | "h2"
+                | "h3"
+                | "h4"
+                | "h5"
+                | "h6"
+                | "div"
+                | "ul"
+                | "ol"
+                | "menu"
+                | "dir"
+                | "table"
+                | "blockquote"
+                | "pre"
+                | "hr"
+                | "form"
+                | "dl"
+                | "address"
+                | "center"
+        )
+    }
+
+    fn pop_top(stack: &mut Vec<HtmlElement>, roots: &mut Vec<HtmlNode>) {
+        if let Some(done) = stack.pop() {
+            if let Some(parent) = stack.last_mut() {
+                parent.children.push(HtmlNode::Element(done));
+            } else {
+                roots.push(HtmlNode::Element(done));
+            }
+        }
+    }
+
+    fn push_text(stack: &mut [HtmlElement], roots: &mut Vec<HtmlNode>, raw: &str) {
+        if raw.is_empty() {
+            return;
+        }
+        let is_ascii_ws = raw.bytes().all(|b| b.is_ascii_whitespace());
+        if let Some(parent) = stack.last_mut() {
+            if is_ascii_ws {
+                if parent.tag == "html"
+                    || parent.tag == "head"
+                    || is_list_container(&parent.tag)
+                {
+                    return;
+                }
+                if parent.tag == "body"
+                    && matches!(
+                        parent.children.last(),
+                        Some(HtmlNode::Element(el)) if is_list_container(&el.tag)
+                    )
+                {
+                    return;
+                }
+            }
+            parent
+                .children
+                .push(HtmlNode::Text(raw.replace("&nbsp;", "\u{00a0}")));
+        } else if !is_ascii_ws {
+            roots.push(HtmlNode::Text(raw.replace("&nbsp;", "\u{00a0}")));
+        }
+    }
+
+    fn parse_attrs(mut rest: &str) -> Vec<(String, Option<String>)> {
+        let mut attrs = Vec::new();
+        loop {
+            rest = rest.trim_start();
+            if rest.is_empty() || rest == "/" {
+                break;
+            }
+            let name_end = rest
+                .find(|c: char| c.is_ascii_whitespace() || c == '=' || c == '/')
+                .unwrap_or(rest.len());
+            if name_end == 0 {
+                break;
+            }
+            let name = rest[..name_end].to_ascii_lowercase();
+            rest = rest[name_end..].trim_start();
+            if let Some(after_eq) = rest.strip_prefix('=') {
+                let val_src = after_eq.trim_start();
+                if let Some(after_q) = val_src.strip_prefix('"') {
+                    let end = after_q.find('"').unwrap_or(after_q.len());
+                    attrs.push((name, Some(after_q[..end].to_string())));
+                    rest = after_q.get(end + 1..).unwrap_or("");
+                } else if let Some(after_q) = val_src.strip_prefix('\'') {
+                    let end = after_q.find('\'').unwrap_or(after_q.len());
+                    attrs.push((name, Some(after_q[..end].to_string())));
+                    rest = after_q.get(end + 1..).unwrap_or("");
+                } else {
+                    let end = val_src
+                        .find(|c: char| c.is_ascii_whitespace())
+                        .unwrap_or(val_src.len());
+                    attrs.push((name, Some(val_src[..end].to_string())));
+                    rest = &val_src[end..];
+                }
+            } else {
+                attrs.push((name, None));
+            }
+        }
+        attrs
+    }
+
+    fn find_tag_end(src: &str, start: usize) -> Option<usize> {
+        let bytes = src.as_bytes();
+        let mut i = start + 1;
+        let mut quote: Option<u8> = None;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if let Some(q) = quote {
+                if b == q {
+                    quote = None;
+                }
+            } else if b == b'"' || b == b'\'' {
+                quote = Some(b);
+            } else if b == b'>' {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    fn write_node(out: &mut String, node: &HtmlNode) {
+        match node {
+            HtmlNode::Text(t) => out.push_str(t),
+            HtmlNode::Comment(c) => out.push_str(c),
+            HtmlNode::Element(el) => {
+                out.push('<');
+                out.push_str(&el.tag);
+                for (name, value) in &el.attrs {
+                    out.push(' ');
+                    out.push_str(name);
+                    if let Some(v) = value {
+                        out.push_str("=\"");
+                        out.push_str(v);
+                        out.push('"');
+                    }
+                }
+                out.push('>');
+                for child in &el.children {
+                    write_node(out, child);
+                }
+                out.push_str("</");
+                out.push_str(&el.tag);
+                out.push('>');
+            }
+        }
+    }
+
+    let mut stack: Vec<HtmlElement> = Vec::new();
+    let mut roots: Vec<HtmlNode> = Vec::new();
+    let mut pos = 0usize;
+    while pos < trimmed.len() {
+        let Some(rel_lt) = trimmed[pos..].find('<') else {
+            push_text(&mut stack, &mut roots, &trimmed[pos..]);
+            break;
+        };
+        let lt = pos + rel_lt;
+        if lt > pos {
+            push_text(&mut stack, &mut roots, &trimmed[pos..lt]);
+        }
+        if trimmed[lt..].starts_with("<!--") {
+            let end = trimmed[lt + 4..].find("-->")?;
+            let comment_end = lt + 4 + end + 3;
+            let comment = HtmlNode::Comment(trimmed[lt..comment_end].to_string());
+            if let Some(parent) = stack.last_mut() {
+                parent.children.push(comment);
+            } else {
+                roots.push(comment);
+            }
+            pos = comment_end;
+            continue;
+        }
+        let gt = find_tag_end(trimmed, lt)?;
+        let inside = trimmed[lt + 1..gt].trim();
+        pos = gt + 1;
+        if inside.is_empty() {
+            continue;
+        }
+        if let Some(closing_body) = inside.strip_prefix('/') {
+            let tag = closing_body
+                .split_ascii_whitespace()
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if let Some(idx) = stack.iter().rposition(|el| el.tag == tag) {
+                while stack.len() > idx {
+                    pop_top(&mut stack, &mut roots);
+                }
+            }
+            continue;
+        }
+        let self_closing = inside.ends_with('/');
+        let inner = inside.strip_suffix('/').unwrap_or(inside).trim_end();
+        let name_end = inner
+            .find(|c: char| c.is_ascii_whitespace())
+            .unwrap_or(inner.len());
+        let tag = inner[..name_end].to_ascii_lowercase();
+        let attrs = parse_attrs(&inner[name_end..]);
+
+        // HTML 4.0 implicit closing rules
+        if tag == "body" && stack.last().is_some_and(|el| el.tag == "head") {
+            pop_top(&mut stack, &mut roots);
+        } else if tag == "li" {
+            let mut close_li = None;
+            for (i, el) in stack.iter().enumerate().rev() {
+                if el.tag == "li" {
+                    close_li = Some(i);
+                    break;
+                }
+                if is_list_container(&el.tag) {
+                    break;
+                }
+            }
+            if let Some(idx) = close_li {
+                while stack.len() > idx {
+                    pop_top(&mut stack, &mut roots);
+                }
+            }
+        } else if closes_open_paragraph(&tag)
+            && stack.last().is_some_and(|el| el.tag == "p")
+        {
+            pop_top(&mut stack, &mut roots);
+        }
+
+        let elem = HtmlElement {
+            tag: tag.clone(),
+            attrs,
+            children: Vec::new(),
+        };
+        if self_closing || is_void_html4_tag(&tag) {
+            if let Some(parent) = stack.last_mut() {
+                parent.children.push(HtmlNode::Element(elem));
+            } else {
+                roots.push(HtmlNode::Element(elem));
+            }
+        } else {
+            stack.push(elem);
+        }
+    }
+
+    while !stack.is_empty() {
+        pop_top(&mut stack, &mut roots);
+    }
+
+    if roots.len() != 1 || !matches!(&roots[0], HtmlNode::Element(el) if el.tag == "html") {
+        return None;
+    }
+
+    let mut out = String::with_capacity(trimmed.len() + 128);
+    if has_bom {
+        out.push('\u{feff}');
+    }
+    out.push_str("<!DOCTYPE html PUBLIC \"-//W3C//DTD HTML 4.0 Transitional//EN\">");
+    for root in &roots {
+        write_node(&mut out, root);
+    }
+    Some(out)
+}
+
 /// Whether a stored `../id…` marker sits inside an `<a …>` start tag.
 ///
 /// The platform requalifies a stored help link to `<Reference>/Help` only on an
@@ -3891,21 +4348,280 @@ pub(crate) fn rewrite_help_links(content: &[u8], refs: &BTreeMap<String, String>
 ///
 /// The loader asks the same question of a readable `<Reference>/Help` before it
 /// stores it back as a link.
-pub(crate) fn help_link_marker_is_anchor(text: &str, marker_start: usize) -> bool {
-    let Some(tag_start) = text[..marker_start].rfind('<') else {
-        return false;
-    };
-    // A `>` between the tag's own `<` and the marker means the marker is in
-    // element content, not in that start tag's attributes.
-    if text[tag_start..marker_start].contains('>') {
-        return false;
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum HtmlLexTokenKind {
+    Comment,
+    Declaration,
+    EndTag,
+    RawText,
+    StartTag { name_end: usize },
+    Text,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct HtmlLexToken {
+    kind: HtmlLexTokenKind,
+    start: usize,
+    end: usize,
+}
+
+fn scan_html_tag_end_quoted(text: &str, lt: usize) -> usize {
+    let bytes = text.as_bytes();
+    let mut i = lt + 1;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = Some(b);
+        } else if b == b'>' {
+            return i + 1;
+        }
+        i += 1;
     }
-    let mut name = text[tag_start + 1..marker_start].chars();
-    name.next()
-        .is_some_and(|first| first.eq_ignore_ascii_case(&'a'))
-        && name
-            .next()
-            .is_some_and(|second| second.is_whitespace() || second == '>' || second == '/')
+    bytes.len()
+}
+
+fn find_html_raw_text_end(text: &str, start: usize, tag_name: &str) -> usize {
+    let bytes = text.as_bytes();
+    let mut i = start;
+    while i < bytes.len() {
+        let Some(rel) = text[i..].find("</") else {
+            return bytes.len();
+        };
+        let close = i + rel;
+        let name_start = close + 2;
+        let name_end = name_start + tag_name.len();
+        if let Some(candidate) = text.get(name_start..name_end)
+            && candidate.eq_ignore_ascii_case(tag_name)
+            && matches!(
+                bytes.get(name_end).copied(),
+                None | Some(b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n')
+            )
+        {
+            return close;
+        }
+        i = close + 2;
+    }
+    bytes.len()
+}
+
+fn tokenize_html_lossless(text: &str) -> Vec<HtmlLexToken> {
+    let bytes = text.as_bytes();
+    let mut tokens = Vec::new();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        if bytes[pos] != b'<' {
+            let end = text[pos..]
+                .find('<')
+                .map_or(bytes.len(), |rel| pos + rel);
+            tokens.push(HtmlLexToken {
+                kind: HtmlLexTokenKind::Text,
+                start: pos,
+                end,
+            });
+            pos = end;
+            continue;
+        }
+        if text[pos..].starts_with("<!--") {
+            let end = text[pos + 4..]
+                .find("-->")
+                .map_or(bytes.len(), |rel| pos + 4 + rel + 3);
+            tokens.push(HtmlLexToken {
+                kind: HtmlLexTokenKind::Comment,
+                start: pos,
+                end,
+            });
+            pos = end;
+            continue;
+        }
+        if text[pos..].starts_with("<!") || text[pos..].starts_with("<?") {
+            let end = scan_html_tag_end_quoted(text, pos);
+            tokens.push(HtmlLexToken {
+                kind: HtmlLexTokenKind::Declaration,
+                start: pos,
+                end,
+            });
+            pos = end;
+            continue;
+        }
+        if text[pos..].starts_with("</") {
+            let end = scan_html_tag_end_quoted(text, pos);
+            tokens.push(HtmlLexToken {
+                kind: HtmlLexTokenKind::EndTag,
+                start: pos,
+                end,
+            });
+            pos = end;
+            continue;
+        }
+        if bytes.get(pos + 1).is_some_and(u8::is_ascii_alphabetic) {
+            let mut name_end = pos + 2;
+            while name_end < bytes.len()
+                && (bytes[name_end].is_ascii_alphanumeric()
+                    || matches!(bytes[name_end], b'-' | b':' | b'_'))
+            {
+                name_end += 1;
+            }
+            let end = scan_html_tag_end_quoted(text, pos);
+            let tag_name = &text[pos + 1..name_end];
+            tokens.push(HtmlLexToken {
+                kind: HtmlLexTokenKind::StartTag { name_end },
+                start: pos,
+                end,
+            });
+            let self_closing = text[pos..end]
+                .trim_end_matches(|c: char| c == '>' || c.is_ascii_whitespace())
+                .ends_with('/');
+            pos = end;
+            if !self_closing
+                && (tag_name.eq_ignore_ascii_case("script")
+                    || tag_name.eq_ignore_ascii_case("style"))
+                && pos < bytes.len()
+            {
+                let raw_end = find_html_raw_text_end(text, pos, tag_name);
+                if raw_end > pos {
+                    tokens.push(HtmlLexToken {
+                        kind: HtmlLexTokenKind::RawText,
+                        start: pos,
+                        end: raw_end,
+                    });
+                    pos = raw_end;
+                }
+            }
+            continue;
+        }
+        let end = text[pos + 1..]
+            .find('<')
+            .map_or(bytes.len(), |rel| pos + 1 + rel);
+        tokens.push(HtmlLexToken {
+            kind: HtmlLexTokenKind::Text,
+            start: pos,
+            end,
+        });
+        pos = end;
+    }
+    tokens
+}
+
+/// Normalizes a root `<html xmlns:a=... xmlns:b=...>` tag whose attribute list
+/// consists solely of two or more distinct prefixed `xmlns:` declarations into
+/// ordinal ASCII prefix order, preserving exact attribute quotes/values and
+/// every byte outside that attribute list. Already-ordered roots, mixed
+/// attributes, duplicates, and non-root tags pass through untouched.
+fn normalize_html_root_namespace_order(text: &str) -> std::borrow::Cow<'_, str> {
+    let tokens = tokenize_html_lossless(text);
+    let Some(root_tag) = tokens.into_iter().find(|token| {
+        matches!(token.kind, HtmlLexTokenKind::StartTag { .. })
+    }) else {
+        return std::borrow::Cow::Borrowed(text);
+    };
+    let HtmlLexTokenKind::StartTag { name_end } = root_tag.kind else {
+        return std::borrow::Cow::Borrowed(text);
+    };
+    if !text[root_tag.start + 1..name_end].eq_ignore_ascii_case("html")
+        || !text[root_tag.start..root_tag.end].ends_with('>')
+    {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let attr_region_start = name_end;
+    let attr_region_end = root_tag.end - 1;
+    let attr_region = &text[attr_region_start..attr_region_end];
+    let bytes = attr_region.as_bytes();
+    let mut pos = 0usize;
+    let mut seps: Vec<&str> = Vec::new();
+    let mut decls: Vec<(&str, &str)> = Vec::new();
+    let mut seen_prefixes: BTreeSet<&str> = BTreeSet::new();
+
+    let mut trailing_ws = "";
+    while pos < bytes.len() {
+        let ws_start = pos;
+        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos == bytes.len() {
+            trailing_ws = &attr_region[ws_start..];
+            break;
+        }
+        if pos == ws_start {
+            return std::borrow::Cow::Borrowed(text);
+        }
+        let sep = &attr_region[ws_start..pos];
+        let attr_start = pos;
+        while pos < bytes.len()
+            && !bytes[pos].is_ascii_whitespace()
+            && bytes[pos] != b'='
+            && bytes[pos] != b'/'
+        {
+            pos += 1;
+        }
+        let name = &attr_region[attr_start..pos];
+        let Some(prefix) = name.strip_prefix("xmlns:") else {
+            return std::borrow::Cow::Borrowed(text);
+        };
+        if prefix.is_empty() || !seen_prefixes.insert(prefix) {
+            return std::borrow::Cow::Borrowed(text);
+        }
+        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if bytes.get(pos).copied() != Some(b'=') {
+            return std::borrow::Cow::Borrowed(text);
+        }
+        pos += 1;
+        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        let Some(&quote @ (b'"' | b'\'')) = bytes.get(pos) else {
+            return std::borrow::Cow::Borrowed(text);
+        };
+        pos += 1;
+        while pos < bytes.len() && bytes[pos] != quote {
+            pos += 1;
+        }
+        if bytes.get(pos).copied() != Some(quote) {
+            return std::borrow::Cow::Borrowed(text);
+        }
+        pos += 1;
+        seps.push(sep);
+        decls.push((prefix, &attr_region[attr_start..pos]));
+    }
+
+    if decls.len() < 2 || decls.windows(2).all(|w| w[0].0 < w[1].0) {
+        return std::borrow::Cow::Borrowed(text);
+    }
+
+    decls.sort_by(|left, right| left.0.cmp(right.0));
+    let mut out = String::with_capacity(text.len());
+    out.push_str(&text[..attr_region_start]);
+    for (sep, (_, raw_decl)) in seps.into_iter().zip(decls) {
+        out.push_str(sep);
+        out.push_str(raw_decl);
+    }
+    out.push_str(trailing_ws);
+    out.push_str(&text[attr_region_end..]);
+    std::borrow::Cow::Owned(out)
+}
+
+pub(crate) fn help_link_marker_is_anchor(text: &str, marker_start: usize) -> bool {
+    for token in tokenize_html_lossless(text) {
+        if marker_start < token.start {
+            return false;
+        }
+        if marker_start < token.end {
+            return match token.kind {
+                HtmlLexTokenKind::StartTag { name_end } => {
+                    marker_start > name_end
+                        && text[token.start + 1..name_end].eq_ignore_ascii_case("a")
+                }
+                _ => false,
+            };
+        }
+    }
+    false
 }
 
 pub(super) fn rewrite_help_picture_refs(text: &str, refs: &BTreeMap<String, String>) -> String {
@@ -3995,6 +4711,7 @@ const HELP_STANDARD_PICTURE_INDEXES: &[(&str, &str)] = &[
     ("3", "StdPicture.MoveUp"),
     ("4", "StdPicture.MoveDown"),
     ("5", "StdPicture.InputFieldCalendar"),
+    ("6", "StdPicture.InputFieldCalculator"), // Native УАТ Documents/уатПутевойЛист Help.
     ("7", "StdPicture.InputFieldOpen"),
     ("8", "StdPicture.MoveLeft"),
     ("9", "StdPicture.MoveRight"),
@@ -4392,13 +5109,48 @@ fn parse_predefined_rowset_schema<'a>(
 
 #[cfg(test)]
 mod predefined_rowset_schema_tests {
-    use super::parse_predefined_rowset_schema;
+    use super::{normalize_legacy_mshtml_help_page, parse_predefined_rowset_schema};
 
     #[test]
     fn column_count_overflow_fails_closed() {
         let schema = format!("{{{}}}", usize::MAX);
 
         assert!(parse_predefined_rowset_schema(&schema, "{2,0,{0}}").is_none());
+    }
+
+    #[test]
+    fn legacy_mshtml_help_normalizes_dom_and_leaves_modern_pages_untouched() {
+        let modern = "<!DOCTYPE html PUBLIC \"-//W3C//DTD HTML 4.0 Transitional//EN\"><html><head></head><body>\n<p>Ok</p></body></html>";
+        assert!(normalize_legacy_mshtml_help_page(modern).is_none());
+        assert!(normalize_legacy_mshtml_help_page("<p>fragment</p>").is_none());
+
+        let legacy = "<HTML><HEAD>\r\n\
+<META http-equiv=Content-Type content=\"text/html; charset=utf-8\"><LINK href=\"v8help://service_book/service_style\" type=text/css rel=stylesheet>\r\n\
+<META content=\"MSHTML 6.00.2900.3603\" name=GENERATOR></HEAD>\r\n\
+<BODY>\r\n\
+<H1 class=\"\">Header&nbsp;1</H1>\r\n\
+<P class=Usual>First</FONT>\r\n\
+<P class=Usual>Second</P>\r\n\
+<UL>\r\n\
+<LI>\r\n\
+<DIV class=\"\">Item 1</DIV>\r\n\
+<LI>\r\n\
+<DIV class=\"\">Item 2</DIV></LI></UL>\r\n\
+<P class=\"\">After list</P></BODY></HTML>";
+
+        let expected = "<!DOCTYPE html PUBLIC \"-//W3C//DTD HTML 4.0 Transitional//EN\"><html><head><meta http-equiv=\"Content-Type\" content=\"text/html; charset=utf-8\"></meta><link href=\"v8help://service_book/service_style\" type=\"text/css\" rel=\"stylesheet\"></link><meta content=\"MSHTML 6.00.2900.3603\" name=\"GENERATOR\"></meta></head><body>\n\
+<h1 class=\"\">Header\u{00a0}1</h1>\n\
+<p class=\"Usual\">First\n\
+</p><p class=\"Usual\">Second</p>\n\
+<ul><li>\n\
+<div class=\"\">Item 1</div>\n\
+</li><li>\n\
+<div class=\"\">Item 2</div></li></ul><p class=\"\">After list</p></body></html>";
+
+        assert_eq!(
+            normalize_legacy_mshtml_help_page(legacy).as_deref(),
+            Some(expected)
+        );
     }
 }
 
@@ -5372,6 +6124,14 @@ pub(super) fn push_predefined_item_xml(
                 accounting_flags,
                 indent + 1,
             )?;
+            // A chart with no characteristic-plan owner has no dimension list
+            // to serialize. Native УАТ/ERP write the empty flags block in
+            // this case even when the owner declares no flags (19 items each).
+            if chart_names.ext_dimension_types_owner.is_none()
+                && chart_names.accounting_flags.is_empty()
+            {
+                xml.push_str(&format!("{tab}\t<AccountingFlags/>\r\n"));
+            }
             push_predefined_ext_dimension_types_xml(
                 xml,
                 ext_dimension_types,
@@ -5522,7 +6282,9 @@ fn push_predefined_ext_dimension_types_xml(
 ) -> Result<()> {
     let tab = "\t".repeat(indent);
     if ext_dimension_types.is_empty() {
-        xml.push_str(&format!("{tab}<ExtDimensionTypes/>\r\n"));
+        if chart_names.ext_dimension_types_owner.is_some() {
+            xml.push_str(&format!("{tab}<ExtDimensionTypes/>\r\n"));
+        }
         return Ok(());
     }
 

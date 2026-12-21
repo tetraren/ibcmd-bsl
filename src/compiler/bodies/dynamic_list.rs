@@ -504,6 +504,8 @@ impl Scope {
 
 /// What the re-spelling needs from the configuration.
 pub(crate) struct ListConfiguration<'a> {
+    /// A reproduction setting, not a default of the .2490 fresh-import plan.
+    pub(crate) reconstruct_hidden_parameters: bool,
     /// The `<xr:TypeId>` of a generated type (`CatalogRef.X`), or the id of a
     /// type set when the flag says it is one.
     pub(crate) type_id: &'a dyn Fn(&str, bool) -> Result<String>,
@@ -902,6 +904,16 @@ fn settings_inner<'a>(form: &'a str, attribute: &str) -> Result<&'a str> {
     Ok(&form[start..end])
 }
 
+/// Keep the original line indentation, but never include an inline sibling.
+fn with_line_indent(inner: &str, start: usize) -> usize {
+    let line = inner[..start].rfind('\n').map_or(0, |at| at + 1);
+    if inner.as_bytes()[line..start].iter().all(u8::is_ascii_whitespace) {
+        line
+    } else {
+        start
+    }
+}
+
 /// The depth-0 elements of a fragment: name and raw text, with the leading
 /// indentation of their line.
 fn direct_children(inner: &str) -> Result<Vec<(String, String)>> {
@@ -915,14 +927,14 @@ fn direct_children(inner: &str) -> Result<Vec<(String, String)>> {
             if depth == 0
                 && let Some((name, start)) = current.take()
             {
-                let line = inner[..start].rfind('\n').map_or(0, |at| at + 1);
+                let line = with_line_indent(inner, start);
                 out.push((name, inner[line..tag.end].to_string()));
             }
             continue;
         }
         if depth == 0 {
             if tag.self_closing {
-                let line = inner[..tag.start].rfind('\n').map_or(0, |at| at + 1);
+                let line = with_line_indent(inner, tag.start);
                 out.push((tag.name.clone(), inner[line..tag.end].to_string()));
                 continue;
             }
@@ -1148,6 +1160,22 @@ fn localized_pairs(raw: &str) -> Vec<(String, String)> {
     out
 }
 
+/// Raw category 1 retains a native MainTable UUID even when the XML source
+/// contains no matching named object. Native V63 controls and the live БИТ.Строительство
+/// record corroborate this typed UUID pair; other raw categories remain unimplemented.
+fn raw_main_table_category1(table: &str) -> Result<String> {
+    let raw = table
+        .strip_prefix("1:")
+        .filter(|value| value.len() == 36)
+        .ok_or_else(|| anyhow!("invalid raw category-1 MainTable {table}"))?;
+    let uuid = uuid::Uuid::parse_str(raw)
+        .map_err(|_| anyhow!("invalid raw category-1 MainTable UUID {raw}"))?;
+    if uuid.is_nil() || !uuid.hyphenated().to_string().eq_ignore_ascii_case(raw) {
+        return Err(anyhow!("invalid raw category-1 MainTable UUID {raw}"));
+    }
+    Ok(uuid.to_string())
+}
+
 /// The whole bag of one dynamic list, `{0,<pairs>,"Key",<value>,…}`.
 pub(crate) fn dynamic_list_bag(
     form: &str,
@@ -1176,6 +1204,7 @@ pub(crate) fn dynamic_list_bag(
     pairs.push(("QueryText".into(), format!("{{\"S\",{}}}", quoted(&query))));
 
     let (main_table, category) = match scalar("MainTable") {
+        Some(table) if table.trim().starts_with("1:") => (raw_main_table_category1(table.trim())?, 1),
         Some(table) if !table.trim().is_empty() => {
             let parts = table.trim().split('.').collect::<Vec<_>>();
             if parts.len() < 2 {
@@ -1205,6 +1234,7 @@ pub(crate) fn dynamic_list_bag(
         None => 0,
         Some("FieldValue") => 1,
         Some("RowKey") => 2,
+        Some("RowNumber") => 3,
         Some(other) => return Err(anyhow!("a dynamic list's <KeyType>{other} is not measured")),
     };
     pairs.push(("KeyType".into(), format!("{{\"N\",{key_type}}}")));
@@ -1418,7 +1448,7 @@ pub(crate) fn dynamic_list_bag(
     // ФормаВыбораИзмеряемойВеличиныПоМетоду` stores `Метод` that way and
     // publishes `<dcsset:dataParameters/>`. Put such items back, in the
     // schema's parameter order, when the element is there at all.
-    if part("dcsset:dataParameters").is_some() {
+    if configuration.reconstruct_hidden_parameters && part("dcsset:dataParameters").is_some() {
         let tag_text = |raw: &str, tag: &str| -> Option<String> {
             let open = format!("<{tag}>");
             let start = raw.find(&open)? + open.len();
@@ -1489,7 +1519,35 @@ pub(crate) fn dynamic_list_bag(
 }
 
 #[cfg(test)]
+#[test]
+fn raw_main_table_category_one_preserves_opaque_uuid() {
+    let id = "3cbcaca6-1680-4b89-a288-1a0af5ea2837";
+    assert_eq!(raw_main_table_category1(&format!("1:{id}")).unwrap(), id);
+    for bad in [
+        format!("9:{id}"),
+        format!("1:{{{id}}}"),
+        "1:not-a-uuid".into(),
+        format!("1:{ZERO_UUID}"),
+    ] {
+        assert!(raw_main_table_category1(&bad).is_err(), "{bad}");
+    }
+}
+
+#[cfg(test)]
 mod tests {
+
+    #[test]
+    fn inline_dynamic_list_sibling_does_not_enter_query_text() {
+        let tags = direct_children(
+            "\n\t<DynamicDataRead>false</DynamicDataRead><QueryText>A &lt; B</QueryText><MainTable/>",
+        )
+        .unwrap();
+        assert_eq!(tags.len(), 3);
+        assert_eq!(tags[0].1, "\t<DynamicDataRead>false</DynamicDataRead>");
+        assert_eq!(tags[1].0, "QueryText");
+        assert_eq!(text_of(&tags[1].1), "A < B");
+        assert_eq!(tags[2].1, "<MainTable/>");
+    }
     use super::*;
 
     fn list_path(text: &str) -> ListPath {

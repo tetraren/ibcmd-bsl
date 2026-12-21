@@ -75,19 +75,20 @@ fn header_blocks_spelled_two_are_read() {
 }
 
 #[test]
-fn a_constant_stored_as_14_is_refused_not_stubbed() {
-    // `{14,…}` keeps no ValueKey type ids; the platform derives them on load
-    // (the same ids on every load, by a rule not known here), so the file
-    // cannot be written. Before, a header-only stub was.
+fn a_constant_stored_as_14_is_upgraded_not_stubbed() {
+    // `{14,…}` omits the ValueKey type/value UUIDs; `upgrade_constant_row`
+    // derives them deterministically (SHA-1 UUIDv5 over the constant UUID)
+    // and emits the full Constant XML rather than a header-only stub.
     let dir = common::fixture("upgrade").join("exchange_plan");
     let out = common::temp_dir("upgrade-constant-v14");
     let run = common::export(&dir.join("constant_v14.cf"), &out);
     let report = String::from_utf8_lossy(&run.stdout);
     assert!(run.status.success(), "{report}");
-    assert!(!out.join("Constants/КонстантаУзел.xml").exists());
+    let constant_xml = std::fs::read_to_string(out.join("Constants/КонстантаУзел.xml")).unwrap();
     assert!(
-        report.contains("Constants/КонстантаУзел.xml not written"),
-        "{report}"
+        constant_xml.contains("ConstantValueKey.КонстантаУзел")
+            && constant_xml.contains("<UseStandardCommands>"),
+        "{constant_xml}"
     );
     let expected = common::files(&dir.join("expected"));
     let actual = common::files(&out);

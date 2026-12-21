@@ -13,3 +13,4 @@ _onecdec/corpora.local.json
 .claude/worktrees/
 __pycache__/
 *.pyc
+AGENTS.md

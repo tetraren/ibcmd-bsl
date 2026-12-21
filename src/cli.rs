@@ -422,6 +422,8 @@ pub struct CfArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum CfCommands {
+    /// Resolve CF storage or an XML project's build plan without converting it.
+    Resolve(CfResolveArgs),
     /// Print a bounded JSON inventory of a CF archive.
     Inspect(CfInspectArgs),
     /// Verify CF structure, selected payloads, and optional SHA-256 expectations.
@@ -436,6 +438,13 @@ pub enum CfCommands {
     Bootstrap(CfBootstrapArgs),
     /// Overlay the module and form edits of an exported tree onto the file it came from.
     Load(CfLoadArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct CfResolveArgs {
+    pub input: PathBuf,
+    #[arg(long, value_parser = crate::platform::parse_flag)]
+    pub platform: Option<crate::platform::PlatformSpec>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -530,12 +539,17 @@ pub struct CfExportArgs {
         long,
         value_name = "VERSION",
         value_parser = crate::platform::parse_flag,
-        conflicts_with = "source_version"
+        conflicts_with = "requested_version"
     )]
     pub platform: Option<crate::platform::PlatformSpec>,
     /// Target source XML dialect.
-    #[arg(long, value_enum, default_value_t = InfobaseConfigSourceVersion::V2_20, hide = true)]
+    #[arg(long = "source-version", value_enum, hide = true)]
+    pub requested_version: Option<InfobaseConfigSourceVersion>,
+    #[arg(skip = InfobaseConfigSourceVersion::V2_20)]
     pub source_version: InfobaseConfigSourceVersion,
+    /// Keep a revision manifest for rebuilding this CF from the exported tree.
+    #[arg(long, conflicts_with_all = ["stream_stdout", "only_files", "update"])]
+    pub write_format: bool,
     /// Replace files under the output directory.
     #[arg(long, alias = "force")]
     pub overwrite: bool,
@@ -650,12 +664,14 @@ pub struct CfBootstrapArgs {
         long,
         value_name = "VERSION",
         value_parser = crate::platform::parse_flag,
-        conflicts_with = "source_version"
+        conflicts_with = "requested_version"
     )]
     pub platform: Option<crate::platform::PlatformSpec>,
     /// The source XML dialect itself (`--platform` names it through the
     /// platform); independent from the container revision.
-    #[arg(long, value_enum, default_value_t = InfobaseConfigSourceVersion::V2_20, hide = true)]
+    #[arg(long = "source-version", value_enum, hide = true)]
+    pub requested_version: Option<InfobaseConfigSourceVersion>,
+    #[arg(skip = InfobaseConfigSourceVersion::V2_20)]
     pub source_version: InfobaseConfigSourceVersion,
     /// Exact target platform profile selecting native family layouts. When
     /// omitted, CFE uses the source dialect's platform; --platform selects
@@ -6491,7 +6507,10 @@ mod tests {
         };
         assert_eq!(args.source_dir, PathBuf::from("source-tree"));
         assert_eq!(args.output, PathBuf::from("configuration.cf"));
-        assert_eq!(args.source_version, InfobaseConfigSourceVersion::V2_21);
+        assert_eq!(
+            args.requested_version,
+            Some(InfobaseConfigSourceVersion::V2_21)
+        );
         assert_eq!(args.target_profile, "platform-next");
         assert_eq!(args.profile_dir, Some(PathBuf::from("profiles-local")));
         assert_eq!(args.revision, CfRevision::Format15);

@@ -26,11 +26,9 @@
 //! platform stores when it loads the XML, which is exactly what a load has to
 //! write; the three native records agree with them member for member.
 //!
-//! Two spellings the decoder accepts and the seeds do not store are not
-//! written: a border whose style id is the nil uuid (Документооборот's
-//! planner forms carry one, the platform writes `48312c09-…` on load) and a
-//! `<pl:itemsBehaviorWhenSpaceInsufficient>` other than `CollapseItems`,
-//! the one ordinal the XDTO enumeration names.
+//! The nil style UUID in a border is not generated; on load the platform
+//! writes its ordinary border UUID. Native УАТ planner records also establish
+//! ShowAllItems as the distinct value 1 for itemsBehaviorWhenSpaceInsufficient.
 //!
 //! Every value this writer returns is checked by running it back through the
 //! exporter's own decoder: a planner that does not export back to the XML it
@@ -127,7 +125,12 @@ fn planner_record(root: &XmlNode) -> Result<String> {
     let begin_indent = integer(c.required("timeScaleWrapBeginIndent")?)?;
     let end_indent = integer(c.required("timeScaleWrapEndIndent")?)?;
     let scale = time_scale(c.required("timeScale")?)?;
-    let period = period(c.required("period")?)?;
+    // With no XML period, both stock builds use presence flag 0 and
+    // omit the payload member rather than writing a zero-date period.
+    let period = match c.optional("period") {
+        Some(node) => format!("1,{}", period(node)?),
+        None => "0".to_string(),
+    };
     let display_current_date = boolean(c.required("displayCurrentDate")?)?;
     let items_time = code(
         c.required("itemsTimeRepresentation")?,
@@ -139,7 +142,7 @@ fn planner_record(root: &XmlNode) -> Result<String> {
     )?;
     let behaviour = code(
         c.required("itemsBehaviorWhenSpaceInsufficient")?,
-        &[("CollapseItems", "0")],
+        &[("CollapseItems", "0"), ("ShowAllItems", "1")],
     )?;
     let auto_min_column = boolean(c.required("autoMinColumnWidth")?)?;
     let auto_min_row = boolean(c.required("autoMinRowHeight")?)?;
@@ -162,7 +165,7 @@ fn planner_record(root: &XmlNode) -> Result<String> {
     record.push_str(&format!(
         ",0,{border_color},{text_color},{back_color},{line_color},{planner_font},{begin},{end},\
          {align},{display_scale_wrap},{display_wrap},{wrap_format},{unit},{repetition},\
-         {begin_indent},{end_indent},{scale},1,{period},0,{display_current_date},{items_time},\
+         {begin_indent},{end_indent},{scale},{period},0,{display_current_date},{items_time},\
          {behaviour},{auto_min_column},{auto_min_row},{min_column},{min_row},{fix_dimensions},\
          {fix_scale},{border},{new_items_text}}}"
     ));
@@ -257,6 +260,7 @@ fn time_scale_level(node: &XmlNode) -> Result<String> {
             ("MonthDay", "1"),
             ("WeekDay", "2"),
             ("MonthDayWeekDay", "3"),
+            ("WeekDayMonthDay", "4"),
         ],
     )?;
     let format = localized(c.required("format")?)?;
@@ -610,6 +614,31 @@ mod tests {
     }
 
     /// An element the decoder would not have written is refused, not guessed.
+    #[test]
+    fn stock_planner_without_period_keeps_the_independent_today_flag() {
+        let control = include_str!(concat!(
+            "../../../tests/fixtures/native-evidence/8.3.27.2214/",
+            "form-planner-settings/native/control-settings.xml"
+        ));
+        let begin = control.find("<pl:period>").expect("measured period");
+        let end = control.find("</pl:period>").expect("measured period end") + "</pl:period>".len();
+        let without = format!("{}{}", &control[..begin], &control[end..]);
+        let on = format_form_embedded_planner(without.trim()).expect("stock absent period");
+        let off = without.replace(
+            "<pl:displayCurrentDate>true</pl:displayCurrentDate>",
+            "<pl:displayCurrentDate>false</pl:displayCurrentDate>",
+        );
+        let off_value = format_form_embedded_planner(off.trim()).expect("separate boolean slot");
+        assert_ne!(on, off_value);
+        for (value, wanted) in [(on, "true"), (off_value, "false")] {
+            let xml = crate::mssql_dump::render_form_planner_settings_value(&value).expect("reader");
+            assert!(!xml.contains("<pl:period>"));
+            assert!(xml.contains(&format!("<pl:displayCurrentDate>{wanted}</pl:displayCurrentDate>")));
+        }
+        let invalid = off.replace("<pl:displayCurrentDate>false", "<pl:displayCurrentDate>Unknown");
+        assert!(format_form_embedded_planner(invalid.trim()).is_err());
+    }
+
     #[test]
     fn refuses_what_the_decoder_does_not_publish() {
         let (_, native) = FIXTURES[0];

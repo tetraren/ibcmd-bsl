@@ -153,6 +153,7 @@ pub(crate) const PLATFORM_STYLE_COLOR_CODES: &[(&str, &str)] = &[
     ("ReportLineColor", "-28"),
     ("SpecialTextColor", "-16"),
     ("TableFooterBackColor", "-37"),
+    ("TableFooterTextColor", "-38"), // Native УАТ terminal header decorations.
     ("TableHeaderBackColor", "-35"),
     ("TableHeaderTextColor", "-36"),
     ("ToolTipBackColor", "-23"),
@@ -164,7 +165,8 @@ pub(crate) const PLATFORM_STYLE_COLOR_CODES: &[(&str, &str)] = &[
 /// measured on 2 451 ERP УХ and 148 BSP command records and 112 item records:
 /// letters and digits are their upper-case ASCII, `F1`..`F12` 112..123,
 /// `Num 0`..`Num 9` 96..105, `Num *` 106, `Num +` 107, `Num -` 109, `Num .`
-/// 110, `Num /` 111, `BackSpace` 8, `Enter` 13, `Esc` 27. Any other key is
+/// 110, `Num /` 111, `BackSpace` 8, `Enter` 13, `Esc` 27, `Space` 32.
+/// Any other key is
 /// refused.
 pub(crate) fn format_native_shortcut(text: &str) -> Option<String> {
     let text = text.trim();
@@ -181,6 +183,7 @@ pub(crate) fn format_native_shortcut(text: &str) -> Option<String> {
         "BackSpace" => 8,
         "Enter" => 13,
         "Esc" => 27,
+        "Space" => 32, // Native ERP/УАТ CommonCommands store {0,32,8|12}.
         "Num *" => 106,
         "Num +" => 107,
         "Num -" => 109,
@@ -228,10 +231,20 @@ pub(crate) fn format_native_shortcut(text: &str) -> Option<String> {
 /// The web colours, with the index a body stores: the ones measured on form
 /// items, and the rest of the table the exporter reads the index back with.
 pub(crate) const WEB_COLOR_CODES: &[(&str, &str)] = &[
+    // Native 8.3.27.2490 StyleItem colour primitives: two independently
+    // named items carry 88 and two carry 138. The MXL codec measures the
+    // same ordinals independently; the namespace is part of the value.
+    ("Azure", "5"),
+    ("MediumGreen", "88"),
+    ("Tomato", "138"),
+    ("SandyBrown", "124"),
     ("AliceBlue", "1"),
     ("Beige", "6"),
     ("Black", "8"),
+    // Native .2490/.1343 independent form colour controls.
+    ("BlanchedAlmond", "9"),
     ("Blue", "10"),
+    ("Brown", "12"), // Native УАТ label НадписьВнимание.
     ("CadetBlue", "14"),
     ("Cream", "20"),
     ("Crimson", "21"),
@@ -241,6 +254,8 @@ pub(crate) const WEB_COLOR_CODES: &[(&str, &str)] = &[
     ("DarkOliveGreen", "30"),
     ("DarkOrange", "31"),
     ("DarkRed", "33"),
+    ("DarkSalmon", "34"),
+    ("DarkSlateBlue", "36"), // Native УАТ terminal signature button border.
     ("DarkSlateGray", "37"),
     ("DeepSkyBlue", "41"),
     ("DimGray", "42"),
@@ -256,6 +271,7 @@ pub(crate) const WEB_COLOR_CODES: &[(&str, &str)] = &[
     ("Green", "53"),
     ("HoneyDew", "55"),
     ("IndianRed", "57"),
+    ("Ivory", "59"), // Native ERP/УАТ loader/editor input backgrounds.
     ("Lavender", "61"),
     ("LavenderBlush", "62"),
     ("LemonChiffon", "64"),
@@ -278,9 +294,10 @@ pub(crate) const WEB_COLOR_CODES: &[(&str, &str)] = &[
     ("MediumBlue", "86"),
     ("MediumGray", "87"),
     ("MediumSeaGreen", "91"),
+    ("MidnightBlue", "96"),
     ("MintCream", "97"),
     ("MistyRose", "98"),
-    ("Moccasin", "96"),
+    ("Moccasin", "99"),
     ("NavajoWhite", "100"),
     ("Olive", "103"),
     ("Orange", "105"),
@@ -311,6 +328,7 @@ pub(crate) const WEB_COLOR_CODES: &[(&str, &str)] = &[
     ("White", "143"),
     ("WhiteSmoke", "144"),
     ("Yellow", "145"),
+    ("YellowGreen", "146"), // 241 embedded native УАТ connectors.
 ];
 
 /// The Windows system colours the corpus names, with the index a body stores
@@ -408,6 +426,16 @@ fn form_event_uuid<'a>(
     if is_uuid(name) {
         return Some(name);
     }
+    if owner_tag == "Form" {
+        if let Some(class) = main_attribute_class.strip_prefix("cfg:") {
+            if let Some((_, uuid, _)) = crate::form_schema::FORM_SCOPED_ROOT_EVENTS
+                .iter()
+                .find(|(candidate, _, classes)| *candidate == name && classes.contains(&class))
+            {
+                return Some(*uuid);
+            }
+        }
+    }
     // The main attribute narrows a form-level event first; every other event,
     // and every form whose main attribute the table does not single out, reads
     // the entry that leaves the class open.
@@ -438,8 +466,9 @@ fn is_uuid(value: &str) -> bool {
 }
 
 /// `(owner tag, main attribute class, event name, uuid)`, read off the corpus.
-/// An empty class matches any form; only `BeforeWrite` and `BeforeWriteAtServer`
-/// of a form need the class, and only a document form parts company there.
+/// An empty class matches any owner of that item tag. The legacy write-cycle
+/// identifiers below are class scoped; other measured form-root names share
+/// their scope with the XML reader.
 const FORM_EVENT_UUIDS: &[(&str, &str, &str, &str)] = &[
     (
         "CalendarField",
@@ -478,6 +507,12 @@ const FORM_EVENT_UUIDS: &[(&str, &str, &str, &str)] = &[
         "",
         "Selection",
         "2feb1ee9-b750-4352-bb4c-67ba1c608dc6",
+    ),
+    (
+        "ChartField",
+        "",
+        "OnActivate",
+        crate::form_schema::FORM_CHART_ON_ACTIVATE_EVENT_UUID,
     ),
     (
         "ChartField",
@@ -622,6 +657,12 @@ const FORM_EVENT_UUIDS: &[(&str, &str, &str, &str)] = &[
         "",
         "OnChangeDisplaySettings",
         "b98da5a8-349c-4159-a6a8-17a34ceb10ec",
+    ),
+    (
+        "Form",
+        "",
+        "OnClientApplicationResume",
+        "8edde14c-57d9-480d-8119-8eb26ed7dde2",
     ),
     (
         "Form",
@@ -819,6 +860,12 @@ const FORM_EVENT_UUIDS: &[(&str, &str, &str, &str)] = &[
     (
         "PlannerField",
         "",
+        "Drag",
+        "8ad48496-8d0b-4f6c-ae48-99d95227884b",
+    ),
+    (
+        "PlannerField",
+        "",
         "DragCheck",
         "0d644ff6-443b-4390-86fa-7f9105e42711",
     ),
@@ -863,6 +910,12 @@ const FORM_EVENT_UUIDS: &[(&str, &str, &str, &str)] = &[
         "",
         "OnActivate",
         "be7d3bef-f900-44da-a5e9-88da3c0a9a8a",
+    ),
+    (
+        "PlannerField",
+        "",
+        "CommandGenerateProcessing",
+        crate::form_schema::FORM_PLANNER_COMMAND_GENERATE_EVENT_UUID,
     ),
     (
         "PlannerField",
@@ -1032,6 +1085,18 @@ const FORM_EVENT_UUIDS: &[(&str, &str, &str, &str)] = &[
         "",
         "DragCheck",
         "0d644ff6-443b-4390-86fa-7f9105e42711",
+    ),
+    (
+        "PictureDecoration",
+        "",
+        "DragStart",
+        "6d4d6747-a823-4f61-ab31-a426572f2c6c",
+    ),
+    (
+        "PictureDecoration",
+        "",
+        "DragEnd",
+        "cb286ab3-3a1c-40d2-a232-6e64f624ccec",
     ),
     (
         "PictureField",
@@ -1500,6 +1565,12 @@ const FORM_EVENT_UUIDS: &[(&str, &str, &str, &str)] = &[
     (
         "Form",
         "cfg:TaskObject",
+        "BeforeWrite",
+        "9cc34712-da5f-4faa-a653-343d2085fbe8",
+    ),
+    (
+        "Form",
+        "cfg:TaskObject",
         "BeforeWriteAtServer",
         "bf0ac0e1-bcbb-4dfe-8fc4-0b1923b461a6",
     ),
@@ -1547,6 +1618,9 @@ pub(crate) fn format_native_font(
         ("3", None) => None,
         ("1", Some("sys:DefaultGUIFont")) => Some("{0}".to_string()),
         ("1", Some("sys:ANSIFixedFont")) => Some("{2}".to_string()),
+        // The zero style slot is distinct from the known platform and
+        // configuration style refs (independent .2490/.1343 native forms).
+        ("2", Some("0")) => Some("{0}".to_string()),
         ("2", Some(reference)) => {
             let name = reference.strip_prefix("style:")?;
             match PLATFORM_STYLE_FONT_CODES
@@ -1567,7 +1641,7 @@ pub(crate) fn format_native_font(
     // tail rather than the value list.
     if let Some(height) = attributes.get("height") {
         mask |= 1 << 1;
-        values.push((1u32, (height.trim().parse::<i64>().ok()? * 10).to_string()));
+        values.push((1u32, parse_native_mask_font_height(height)?.to_string()));
     }
     if let Some(bold) = attributes.get("bold") {
         mask |= 1 << 2;
@@ -1628,6 +1702,27 @@ pub(crate) fn format_native_font(
     }
     out.push_str(&format!(",1,{scale}}}"));
     Some(out)
+}
+
+/// Form XML round-trips the native tenth of a point. Use integer arithmetic:
+/// .2490/.1343 store 9.5 as 95, 10.1 as 101, and export 9.25 as 9.2.
+/// Source from a native dump already has at most one decimal place; do not
+/// invent a rounding rule for a higher-precision non-native spelling.
+fn parse_native_mask_font_height(value: &str) -> Option<i64> {
+    let value = value.trim();
+    if let Some((whole, fraction)) = value.split_once('.') {
+        let [digit @ b'0'..=b'9'] = fraction.as_bytes() else {
+            return None;
+        };
+        let whole_tenths = whole.parse::<i64>().ok()?.checked_mul(10)?;
+        let fraction = i64::from(*digit - b'0');
+        return if whole.starts_with('-') {
+            whole_tenths.checked_sub(fraction)
+        } else {
+            whole_tenths.checked_add(fraction)
+        };
+    }
+    value.parse::<i64>().ok()?.checked_mul(10)
 }
 
 /// A `kind="Absolute"` font, which is a fixed nineteen-member LOGFONT rather
@@ -1848,6 +1943,8 @@ pub(crate) struct NativeFieldItem<'a> {
     pub(crate) group_vertical_align: Option<&'a str>,
     /// Member 55, see [`native_display_importance`].
     pub(crate) display_importance: &'a str,
+    /// Native InputField slot 56 (before optional prefix offsets).
+    pub(crate) keep_when_main_server_unavailable: bool,
     /// The additions a field carries in its tail, `<n>` then the records:
     /// `0` for every field but a PDF document's, whose `<ViewStatusAddition>`
     /// is `1,{…}` (8 of 8).
@@ -1929,6 +2026,7 @@ impl Default for NativeFieldItem<'_> {
             group_horizontal_align: None,
             group_vertical_align: None,
             display_importance: "0",
+            keep_when_main_server_unavailable: false,
             additions: "0",
             nested_items: "0",
         }
@@ -1956,6 +2054,7 @@ pub(crate) fn native_field_kind(tag: &str) -> Option<u8> {
         "GraphicalSchemaField" => 14,
         "HTMLDocumentField" => 15,
         "FormattedDocumentField" => 17,
+        "PeriodField" => 18,
         "PlannerField" => 19,
         "PDFDocumentField" => 20,
         _ => return None,
@@ -2063,7 +2162,7 @@ pub(crate) fn format_field_item(item: &NativeFieldItem<'_>) -> Option<String> {
          {footer_picture},{a0},{a1},{a2},{a3},{a4},{a5},{picture_index},1,{payload},{events},1,\
          {context_menu},{visible},{format_one},{format_two},{string_one},{string_two},\
          {appearance_tail},{fixing},{tooltip_representation},1,{extended_tooltip},\
-         {group_horizontal},{group_vertical},{display_importance},0,{additions},{nested_items}}}",
+         {group_horizontal},{group_vertical},{display_importance},{server_unavailable},{additions},{nested_items}}}",
         id = item.id,
         ns = FORM_ITEM_NAMESPACE_UUID,
         kind = item.kind,
@@ -2103,6 +2202,7 @@ pub(crate) fn format_field_item(item: &NativeFieldItem<'_>) -> Option<String> {
         string_two = item.format_strings[1],
         extended_tooltip = item.extended_tooltip,
         display_importance = item.display_importance,
+        server_unavailable = if item.keep_when_main_server_unavailable { 2 } else { 0 },
         additions = item.additions,
         nested_items = item.nested_items,
     ))
@@ -2256,13 +2356,15 @@ pub(crate) fn format_input_drop_list_settings(
 /// 11): width and height default 50 and 10, `<Output>` absent 0 and `Enable`
 /// 1, `<Edit>` 1 unless `false`, then the events, `<AutoMaxWidth>` (slot 7 of
 /// the exporter's `FORM_DOCUMENT_FIELD_GEOMETRY` row for the kind: `1`
-/// unless the field says `false`) and the constants.
+/// unless the field says `false`). Two independent native samples pin
+/// HorizontalStretch and VerticalStretch to members 12 and 13.
 pub(crate) fn format_graphical_schema_payload(
     width: &str,
     height: &str,
     output: Option<&str>,
     edit: bool,
     auto_max_width: bool,
+    stretch: (bool, bool),
     events: &str,
 ) -> Option<String> {
     let output = match output {
@@ -2271,9 +2373,11 @@ pub(crate) fn format_graphical_schema_payload(
         Some(_) => return None,
     };
     Some(format!(
-        "{{3,{width},{height},{output},{edit},{{3,4,{{0}}}},{events},{auto_max_width},0,0,1,0,1,1}}",
+        "{{3,{width},{height},{output},{edit},{{3,4,{{0}}}},{events},{auto_max_width},0,0,1,0,{horizontal},{vertical}}}",
         edit = u8::from(edit),
         auto_max_width = u8::from(auto_max_width),
+        horizontal = u8::from(stretch.0),
+        vertical = u8::from(stretch.1),
     ))
 }
 
@@ -2303,12 +2407,15 @@ pub(crate) fn format_chart_payload(
     horizontal_stretch: bool,
     vertical_stretch: bool,
     events: &str,
-    max_height: &str,
+    (auto_max_width, max_width): (bool, &str),
+    (auto_max_height, max_height): (bool, &str),
 ) -> String {
     format!(
-        "{{1,{width},{height},{horizontal},{vertical},{events},1,0,0,1,{max_height}}}",
+        "{{1,{width},{height},{horizontal},{vertical},{events},{auto_width},{max_width},0,{auto_height},{max_height}}}",
         horizontal = u8::from(horizontal_stretch),
         vertical = u8::from(vertical_stretch),
+        auto_width = u8::from(auto_max_width),
+        auto_height = u8::from(auto_max_height),
     )
 }
 
@@ -2324,12 +2431,13 @@ pub(crate) fn format_gantt_chart_payload(
     horizontal_stretch: bool,
     vertical_stretch: bool,
     auto_max_width: bool,
-    auto_max_height: bool,
+    (auto_max_height, max_height): (bool, &str),
     events: &str,
 ) -> String {
-    // Member 9 is `<AutoMaxHeight>` (the exporter's Gantt option slot 9).
+    // Independent stock .2490/.1343 controls keep the revision-3 option
+    // bag and move only member 10 for MaxHeight, or member 9 for its flag.
     format!(
-        "{{3,{width},{height},{horizontal},{vertical},{events},{auto_max_width},0,0,{auto_max_height},0,0,0,0,2,2}}",
+        "{{3,{width},{height},{horizontal},{vertical},{events},{auto_max_width},0,0,{auto_max_height},{max_height},0,0,0,2,2}}",
         horizontal = u8::from(horizontal_stretch),
         vertical = u8::from(vertical_stretch),
         auto_max_width = u8::from(auto_max_width),
@@ -2656,13 +2764,13 @@ pub(crate) struct NativeCheckBoxPayload<'a> {
     pub(crate) three_state: bool,
     /// Slots 4 and 12.
     pub(crate) check_box_type: Option<&'a str>,
-    /// Slot 2, the text colour.
+    /// Slot 6, the text colour.
     pub(crate) text_color: &'a str,
     /// Slot 3, the background colour.
     pub(crate) back_color: &'a str,
     /// Slot 5, the format.
     pub(crate) format: &'a str,
-    /// Slot 6, the border.
+    /// Slot 2, the border.
     pub(crate) border_color: &'a str,
     /// Slot 7, the font.
     pub(crate) font: &'a str,
@@ -2720,7 +2828,7 @@ pub(crate) fn format_check_box_payload(payload: &NativeCheckBoxPayload<'_>) -> O
         "2",
     )?;
     Some(format!(
-        "{{11,{three_state},{text_color},{back_color},{kind},{format},{border_color},{font},{item_title_height},{item_width},{item_height},{equal},{tail}}}",
+        "{{11,{three_state},{border_color},{back_color},{kind},{format},{text_color},{font},{item_title_height},{item_width},{item_height},{equal},{tail}}}",
         three_state = u8::from(payload.three_state),
         text_color = payload.text_color,
         back_color = payload.back_color,
@@ -3053,6 +3161,8 @@ pub(crate) struct NativeSpreadsheetPayload<'a> {
     /// Slots 25 and 26, `<ShowCellNames>` and `<ShowRowAndColumnNames>`.
     pub(crate) show_cell_names: bool,
     pub(crate) show_row_and_column_names: bool,
+    /// Slot 27, `<PointerType>`: `Regular` = 1 in the 8.3.27 records.
+    pub(crate) pointer_type: Option<&'a str>,
     /// Slot 31, `<DrawingSelectionShowMode>`: absent 2, `Show` 0 (1 of 1).
     pub(crate) drawing_selection_show_mode: Option<&'a str>,
 }
@@ -3084,6 +3194,7 @@ impl NativeSpreadsheetPayload<'_> {
             max_height: "0",
             show_cell_names: false,
             show_row_and_column_names: false,
+            pointer_type: None,
             drawing_selection_show_mode: None,
         }
     }
@@ -3120,9 +3231,10 @@ pub(crate) fn format_spreadsheet_payload(payload: &NativeSpreadsheetPayload<'_>)
         &[("Normal", "1"), ("Large", "2")],
         "0",
     )?;
+    let pointer_type = root_code(payload.pointer_type, &[("Regular", "1")], "0")?;
     let drawing_selection = root_code(payload.drawing_selection_show_mode, &[("Show", "0")], "2")?;
     Some(format!(
-        "{{13,{width},{height},{horizontal_stretch},{vertical_stretch},{show_grid},{show_headers},{vertical},{horizontal},0,{protection},{selection},{output},{edit},{show_groups},{border_color},{enable_start_drag},{enable_drag},{events},{scaling},{auto_max_width},{max_width},0,{auto_max_height},{max_height},{show_cell_names},{show_row_and_column_names},0,{vertical_tail},{horizontal_tail},{selection_tail},{drawing_selection}}}",
+        "{{13,{width},{height},{horizontal_stretch},{vertical_stretch},{show_grid},{show_headers},{vertical},{horizontal},0,{protection},{selection},{output},{edit},{show_groups},{border_color},{enable_start_drag},{enable_drag},{events},{scaling},{auto_max_width},{max_width},0,{auto_max_height},{max_height},{show_cell_names},{show_row_and_column_names},{pointer_type},{vertical_tail},{horizontal_tail},{selection_tail},{drawing_selection}}}",
         width = payload.width,
         height = payload.height,
         horizontal_stretch = u8::from(payload.horizontal_stretch),
@@ -3165,12 +3277,6 @@ pub(crate) fn format_document_payload(
 /// by the target item's tag, whether it is bound to a dynamic list, and the
 /// command's name. Measured over every item button of ERP УХ.
 const ITEM_STANDARD_COMMAND_UUIDS: &[(&str, bool, &str, &str)] = &[
-    (
-        "PlannerField",
-        false,
-        "Preview",
-        "2c75e90f-36f0-48c8-913d-0d92afdb4b93",
-    ),
     (
         "FormattedDocumentField",
         false,
@@ -4818,6 +4924,11 @@ const FORM_STANDARD_COMMAND_UUIDS: &[(&str, &str, &str)] = &[
     ),
     (
         "cfg:BusinessProcessObject",
+        "Activate",
+        "6f959e83-23ec-4991-901d-575d7ea98868",
+    ),
+    (
+        "cfg:BusinessProcessObject",
         "Copy",
         "68baa1bc-edd1-4d9b-ad80-1d53fb8a7988",
     ),
@@ -4944,6 +5055,11 @@ const FORM_STANDARD_COMMAND_UUIDS: &[(&str, &str, &str)] = &[
         "cfg:ChartOfCalculationTypesObject",
         "Help",
         "39bb0fe9-771d-4dd5-8a6e-2d16984523af",
+    ),
+    (
+        "cfg:ChartOfCharacteristicTypesObject",
+        "Copy",
+        "68baa1bc-edd1-4d9b-ad80-1d53fb8a7988",
     ),
     (
         "cfg:ChartOfCharacteristicTypesObject",
@@ -5524,6 +5640,11 @@ const FORM_STANDARD_COMMAND_UUIDS: &[(&str, &str, &str)] = &[
     ),
     (
         "cfg:TaskObject",
+        "Execute",
+        "2cacadf7-8fb3-4ec6-ae2b-0ca3fd311c9e",
+    ),
+    (
+        "cfg:TaskObject",
         "Copy",
         "68baa1bc-edd1-4d9b-ad80-1d53fb8a7988",
     ),
@@ -5616,6 +5737,9 @@ pub(crate) fn item_standard_command_uuid(
     dynamic_list: bool,
     name: &str,
 ) -> Option<&'static str> {
+    if tag == "PlannerField" && !dynamic_list {
+        return crate::form_schema::form_planner_standard_command_uuid(name);
+    }
     ITEM_STANDARD_COMMAND_UUIDS
         .iter()
         .find_map(|(candidate, dynamic, command, uuid)| {
@@ -5705,6 +5829,11 @@ pub(crate) fn form_standard_command_uuid(
         })
     {
         return Some(uuid);
+    }
+    // A native import rejects the swapped business-process/task buttons,
+    // even though each name has only one known UUID. Never infer the class.
+    if matches!(name, "Activate" | "Execute") {
+        return None;
     }
     let mut uuids = FORM_STANDARD_COMMAND_UUIDS
         .iter()
@@ -6342,6 +6471,8 @@ pub(crate) struct NativeTableAddition<'a> {
     pub(crate) children: &'a str,
     /// Member 21, `<GroupHorizontalAlign>`: `Left` 0, `Right` 2, absent 3.
     pub(crate) group_horizontal_align: Option<&'a str>,
+    /// Member 22, `<GroupVerticalAlign>` on an 8.3.27 search string: `Top` 0, absent 3.
+    pub(crate) group_vertical_align: Option<&'a str>,
     /// Member 23, the `DisplayImportance` **attribute** -- not a child
     /// element, which is why no census of children finds it.
     pub(crate) display_importance: Option<&'a str>,
@@ -6370,6 +6501,7 @@ pub(crate) fn format_table_addition(addition: &NativeTableAddition<'_>) -> Optio
         &[("Left", "0"), ("Right", "2")],
         "3",
     )?;
+    let vertical_align = root_code(addition.group_vertical_align, &[("Top", "0")], "3")?;
     let importance = root_code(
         addition.display_importance,
         &[
@@ -6384,7 +6516,7 @@ pub(crate) fn format_table_addition(addition: &NativeTableAddition<'_>) -> Optio
     Some(format!(
         "{{5,{{{id},{ns}}},0,0,0,{kind},{name},{title},{tooltip_title},{visible},{enabled},\
          {tooltip_representation},1,{payload},1,{context_menu},1,{extended_tooltip},2,\
-         {source_member},{children},{align},3,{importance}}}",
+         {source_member},{children},{align},{vertical_align},{importance}}}",
         id = addition.id,
         ns = FORM_ITEM_NAMESPACE_UUID,
         kind = addition.kind,
@@ -6407,15 +6539,18 @@ pub(crate) fn format_table_addition(addition: &NativeTableAddition<'_>) -> Optio
     ))
 }
 
-/// Member 13 of a `<SearchStringAddition>` -- eleven slots, four of them read.
+/// Member 13 of a search string; native positions 3 and 4 are back/text colour.
 pub(crate) fn format_search_string_addition_payload(
     width: &str,
     horizontal_stretch: Option<bool>,
     auto_max_width: bool,
     max_width: &str,
+    back_color: &str,
+    text_color: &str,
+    font: &str,
 ) -> String {
     format!(
-        "{{1,{width},{stretch},{{3,4,{{0}}}},{{3,4,{{0}}}},{{3,4,{{0}}}},{{7,3,0,1,100}},\
+        "{{1,{width},{stretch},{back_color},{text_color},{{3,4,{{0}}}},{font},\
          {{0,1,0}},{auto_max_width},{max_width},0}}",
         stretch = native_tristate(horizontal_stretch),
         auto_max_width = u8::from(auto_max_width),
@@ -6648,19 +6783,12 @@ pub(crate) fn format_decoration_item(decoration: &NativeDecorationItem<'_>) -> O
 /// and stores `{3,1,{-18},1,1,0}` -- a six-member tuple of a different shape
 /// entirely -- are refused by the caller rather than written with width 1.
 pub(crate) fn format_native_control_border(style: Option<&str>, width: &str) -> Option<String> {
-    let code = root_code(
-        style,
-        &[
-            ("WithoutBorder", "0"),
-            ("Single", "1"),
-            ("Embossed", "2"),
-            ("Indented", "3"),
-            ("Underline", "4"),
-            ("Overline", "7"),
-            ("Double", "200"),
-        ],
-        "0",
-    )?;
+    use crate::form_schema::FormControlBorderStyle;
+    let style = match style {
+        None => FormControlBorderStyle::WithoutBorder,
+        Some(value) => FormControlBorderStyle::from_xml_value(value)?,
+    };
+    let code = style.raw_code();
     Some(format!(
         "{{3,0,{{0}},{code},{width},0,{DEFAULT_APPEARANCE_UUID}}}"
     ))
@@ -7963,9 +8091,9 @@ pub(crate) struct NativeFormattedDocumentPayload<'a> {
     pub(crate) events: &'a str,
     pub(crate) auto_max_width: bool,
     pub(crate) auto_max_height: bool,
-    /// Member 6 (`<TextColor>`) and member 15 (`<MaxHeight>`, `0` when absent);
-    /// slots from the exporter's FormattedDocumentField schema and geometry rows.
+    /// Member 6 (`<TextColor>`), member 12 (`<MaxWidth>`) and member 15 (`<MaxHeight>`).
     pub(crate) text_color: &'a str,
+    pub(crate) max_width: &'a str,
     pub(crate) max_height: &'a str,
 }
 
@@ -7974,8 +8102,9 @@ pub(crate) fn format_formatted_document_payload(
 ) -> String {
     format!(
         "{{1,{width},{height},{horizontal},{vertical},0,{text_color},{back_color},\
-         {border_color},{font},{events},{auto_width},0,0,{auto_height},{max_height}}}",
+         {border_color},{font},{events},{auto_width},{max_width},0,{auto_height},{max_height}}}",
         width = payload.width,
+        max_width = payload.max_width,
         height = payload.height,
         horizontal = u8::from(payload.horizontal_stretch),
         vertical = u8::from(payload.vertical_stretch),
@@ -8005,6 +8134,9 @@ pub(crate) struct NativeTextDocumentPayload<'a> {
     pub(crate) horizontal_stretch: bool,
     pub(crate) vertical_stretch: bool,
     pub(crate) back_color: &'a str,
+    /// Members 5 and 6: explicit output and text colour, measured in 8.3.27.
+    pub(crate) output: Option<&'a str>,
+    pub(crate) text_color: &'a str,
     pub(crate) font: &'a str,
     pub(crate) auto_max_width: bool,
     pub(crate) max_width: &'a str,
@@ -8013,22 +8145,24 @@ pub(crate) struct NativeTextDocumentPayload<'a> {
     pub(crate) events: &'a str,
 }
 
-pub(crate) fn format_text_document_payload(payload: &NativeTextDocumentPayload<'_>) -> String {
-    format!(
-        "{{5,{width},{height},{horizontal},{vertical},0,{{3,4,{{0}}}},{back_color},{{3,4,{{0}}}},{font},\
+pub(crate) fn format_text_document_payload(payload: &NativeTextDocumentPayload<'_>) -> Option<String> {
+    let output = root_code(payload.output, &[("Enable", "1")], "0")?;
+    Some(format!(
+        "{{5,{width},{height},{horizontal},{vertical},{output},{text_color},{back_color},{{3,4,{{0}}}},{font},\
          {auto_width},{max_width},0,{auto_height},{max_height},{events}}}",
         width = payload.width,
         height = payload.height,
         horizontal = u8::from(payload.horizontal_stretch),
         vertical = u8::from(payload.vertical_stretch),
         back_color = payload.back_color,
+        text_color = payload.text_color,
         font = payload.font,
         auto_width = u8::from(payload.auto_max_width),
         max_width = payload.max_width,
         auto_height = u8::from(payload.auto_max_height),
         max_height = payload.max_height,
         events = payload.events,
-    )
+    ))
 }
 
 pub(crate) fn format_popup_payload(payload: &NativePopupPayload<'_>) -> Option<String> {
@@ -8060,6 +8194,8 @@ pub(crate) fn format_popup_payload(payload: &NativePopupPayload<'_>) -> Option<S
 /// `<HeaderHorizontalAlign>`, the title background and `<FixingInTable>`. All
 /// 7 076 of the corpus are reproduced exactly.
 pub(crate) struct NativeColumnGroupPayload<'a> {
+    pub(crate) header_data_path: &'a str,
+    pub(crate) header_format: &'a str,
     pub(crate) group: Option<&'a str>,
     pub(crate) show_title: bool,
     pub(crate) show_in_header: bool,
@@ -8072,6 +8208,8 @@ pub(crate) struct NativeColumnGroupPayload<'a> {
 impl NativeColumnGroupPayload<'_> {
     pub(crate) const fn plain() -> Self {
         Self {
+            header_data_path: "{0}",
+            header_format: "{1,0}",
             group: None,
             show_title: true,
             show_in_header: false,
@@ -8098,7 +8236,9 @@ pub(crate) fn format_column_group_payload(
         "0",
     )?;
     Some(format!(
-        "{{2,{group},{show_title},{show_in_header},{header_align},{picture},{title_back_color},{{0}},{{\"Pattern\"}},\"\",{{1,0}},{fixing}}}",
+        "{{2,{group},{show_title},{show_in_header},{header_align},{picture},{title_back_color},{header_data_path},{{\"Pattern\"}},\"\",{header_format},{fixing}}}",
+        header_data_path = payload.header_data_path,
+        header_format = payload.header_format,
         show_title = u8::from(payload.show_title),
         show_in_header = u8::from(payload.show_in_header),
         picture = payload.picture,
@@ -8667,6 +8807,7 @@ fn root_code(value: Option<&str>, table: &[(&str, &str)], absent: &'static str) 
 const ROOT_SPACING: &[(&str, &str)] = &[
     ("None", "1"),
     ("Half", "2"),
+    ("Single", "3"),
     ("OneAndHalf", "4"),
     ("Double", "5"),
 ];
@@ -8722,7 +8863,11 @@ pub(crate) fn format_root_tail(tail: &NativeRootTail<'_>) -> Option<String> {
             &[("Top", "0"), ("Center", "1"), ("Bottom", "2")],
             "3",
         )?,
-        root_code(tail.children_align, &[("None", "1")], "0")?,
+        root_code(
+            tail.children_align,
+            &[("None", "1"), ("ItemsLeftTitlesLeft", "2")],
+            "0",
+        )?,
         group,
         scroll_again,
         // `<Scale>`, 100 when unwritten (the exporter's `extract_form_scale`).
@@ -9024,7 +9169,21 @@ const DATA_PATH_DCS_SETTINGS: &[(&str, &str)] = &[
     ("ItemUserFields", "10014"),
     ("ReportStructurePicture", "10015"),
 ];
-const DATA_PATH_DCS_SELECTION: &[(&str, &str)] = &[("SelectionAvailableFields", "0")];
+// Both compact native profiles distinguish the meaning of 10003 by
+// collection: Placement belongs to Selection, Value to OutputParameters.
+const DATA_PATH_DCS_SELECTION: &[(&str, &str)] = &[
+    ("SelectionAvailableFields", "0"),
+    ("Use", "10000"),
+    ("TitlePicture", "10001"),
+    ("Title", "10002"),
+    ("Placement", "10003"),
+    ("FieldPicture", "10004"),
+    ("Field", "10005"),
+];
+const DATA_PATH_DCS_OUTPUT_PARAMETERS: &[(&str, &str)] = &[
+    ("Use", "10000"),
+    ("Value", "10003"),
+];
 const DATA_PATH_DCS_GROUP_FIELDS: &[(&str, &str)] = &[("GroupFieldsAvailableFields", "0")];
 const DATA_PATH_DCS_FILTER: &[(&str, &str)] = &[
     ("FilterAvailableFields", "0"),
@@ -9064,6 +9223,9 @@ const DATA_PATH_DCS_USER_SETTINGS: &[(&str, &str)] = &[
     ("EditInReportForm", "10006"),
     ("Filter", "10007"),
     ("Order", "10008"),
+    // The DCS attribute's UseAlways record contains {{1},{10009}};
+    // native УАТ names UserSettings.Selection in all four reports.
+    ("Selection", "10009"),
     ("ConditionalAppearance", "10010"),
     ("Structure", "10011"),
 ];
@@ -9108,7 +9270,11 @@ const DATA_PATH_STANDARD_ATTRIBUTES: &[(&str, &str, &str)] = &[
     ("AccountingRegister", "PeriodAdjustment", "-30"),
     ("AccountingRegister", "Filter", "-60001"),
     ("AccumulationRegister", "Period", "-2"),
+    // Native .2490/.1343 compact record-set controls: Recorder -3,
+    // LineNumber -4 and Active -5; the path's record-set family is essential.
+    ("AccumulationRegister", "Recorder", "-3"),
     ("AccumulationRegister", "LineNumber", "-4"),
+    ("AccumulationRegister", "Active", "-5"),
     ("AccumulationRegister", "RecordType", "-9"),
     // Calculation-register record-set markers are shared by direct record-set
     // attributes and Document.RegisterRecords. Native BSP demo forms and the
@@ -9153,6 +9319,7 @@ const DATA_PATH_STANDARD_ATTRIBUTES: &[(&str, &str, &str)] = &[
         "ExtDimensionType",
         "-13",
     ),
+    ("ChartOfAccounts/ExtDimensionTypes", "LineNumber", "-12"),
     ("ChartOfAccounts/ExtDimensionTypes", "TurnoversOnly", "-15"),
     ("ChartOfCalculationTypes", "Code", "-2"),
     ("ChartOfCalculationTypes", "Description", "-3"),
@@ -9345,6 +9512,8 @@ enum DataPathContext {
     },
     /// `<Object>.RegisterRecords`: the next part names a register.
     Registers,
+    /// The recorder filter reached through a document's accumulation register.
+    AccumulationFilter,
 }
 
 /// One part of a `<DataPath>`: its name and the `[<i>]` subscript it carried.
@@ -9396,6 +9565,7 @@ fn data_path_dcs_members(parent: &str) -> &'static [(&'static str, &'static str)
         "SettingsComposer" => DATA_PATH_COMPOSER_MEMBERS,
         "Settings" | "FixedSettings" => DATA_PATH_DCS_SETTINGS,
         "Selection" | "ItemSelection" => DATA_PATH_DCS_SELECTION,
+        "OutputParameters" => DATA_PATH_DCS_OUTPUT_PARAMETERS,
         "GroupFields" | "ItemGroupFields" => DATA_PATH_DCS_GROUP_FIELDS,
         "Filter" | "ItemFilter" => DATA_PATH_DCS_FILTER,
         "ConditionalAppearance" | "ItemConditionalAppearance" => {
@@ -9587,7 +9757,7 @@ fn walk_data_path_context<'a>(
                         section: Some(name.clone()),
                     }
                 } else {
-                    data_path_context_for_types(&found.types)
+                    data_path_context_expanding(Some(source), &found.types)
                 })
             }
             _ => None,
@@ -9874,12 +10044,44 @@ fn resolve_data_path_tokens<'a>(
                             section: None,
                         };
                     }
+                    DataPathContext::AccumulationFilter => {
+                        if name != "Recorder" {
+                            return None;
+                        }
+                        emitted.push("{-3}".to_string());
+                        context = DataPathContext::Builtin {
+                            members: &[("Value", "-2")],
+                            composer: false,
+                        };
+                    }
                     DataPathContext::Meta { keys, section } => {
                         let source = configuration?;
                         let object = keys.iter().find_map(|key| source.object(key))?;
-                        let (segment, next) = resolve_metadata_data_path_part(
-                            source, &object, &keys, &section, name, extra,
-                        )?;
+                        // These are record-set members, not DCS members.
+                        // Leave declared fields and additional columns to the ordinary walk.
+                        let standard = section.is_none()
+                            && extra.is_none() && !object.fields.contains_key(name);
+                        let direct_information_set = standard
+                            && object.class == "InformationRegister"
+                            && prefix.len() == 1
+                            && attribute.is_some_and(|entry| matches!(
+                                entry.types.as_slice(), [t] if t.starts_with("cfg:InformationRegisterRecordSet.")
+                            ));
+                        let (segment, next) = if direct_information_set && name == "Filter" {
+                            ("{-60001}".to_owned(), DataPathContext::Stop)
+                        } else if direct_information_set && name == "Active" {
+                            // Typed Info record-set RowPictureDataPath: the native table
+                            // keeps only this last marker, not the form attribute ID.
+                            ("{-5}".to_owned(), DataPathContext::Stop)
+                        } else if standard && name == "Filter" && object.class == "AccumulationRegister"
+                            && matches!(prefix.as_slice(), [_, member, _] if member == "RegisterRecords")
+                        {
+                            ("{-60001}".to_owned(), DataPathContext::AccumulationFilter)
+                        } else {
+                            resolve_metadata_data_path_part(
+                                source, &object, &keys, &section, name, extra,
+                            )?
+                        };
                         emitted.push(segment);
                         context = next;
                     }
@@ -9949,7 +10151,7 @@ fn resolve_metadata_data_path_part(
                 section: Some(name.to_string()),
             }
         } else {
-            data_path_context_for_types(&pick.types)
+            data_path_context_expanding(Some(configuration), &pick.types)
         };
         return Some((format!("{{0,{}}}", pick.uuid), context));
     }
@@ -9985,7 +10187,7 @@ fn resolve_metadata_data_path_part(
         && (section.is_some()
             || matches!(
                 object.class.as_str(),
-                "InformationRegister" | "AccountingRegister"
+                "InformationRegister" | "AccountingRegister" | "AccumulationRegister"
             ))
     {
         return Some((
@@ -10053,6 +10255,25 @@ fn resolve_metadata_data_path_part(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stock_standard_button_commands_require_their_owner_class() {
+        for (class, name, uuid) in [
+            ("cfg:TaskObject", "Execute", "2cacadf7-8fb3-4ec6-ae2b-0ca3fd311c9e"),
+            ("cfg:BusinessProcessObject", "Activate", "6f959e83-23ec-4991-901d-575d7ea98868"),
+        ] {
+            assert_eq!(form_standard_command_uuid(class, name), Some(uuid));
+            for other in ["", "cfg:TaskObject", "cfg:BusinessProcessObject", "cfg:DocumentObject"] {
+                if other != class {
+                    assert_eq!(form_standard_command_uuid(other, name), None);
+                }
+            }
+        }
+        assert_eq!(
+            form_standard_command_uuid("cfg:ConstantsSet", "Help"),
+            Some("39bb0fe9-771d-4dd5-8a6e-2d16984523af")
+        );
+    }
 
     #[test]
     fn root_scale_rejects_non_numeric_and_extra_member_input() {
@@ -12066,6 +12287,142 @@ mod tests {
         );
     }
 
+    #[test]
+    fn measured_dcs_members_are_scoped_to_the_parent_collection() {
+        let selection = data_path_dcs_members("Selection");
+        let output = data_path_dcs_members("OutputParameters");
+        assert_eq!(data_path_member(selection, "Use"), Some("10000"));
+        assert_eq!(data_path_member(selection, "Placement"), Some("10003"));
+        assert_eq!(data_path_member(selection, "Value"), None);
+        assert_eq!(data_path_member(output, "Use"), Some("10000"));
+        assert_eq!(data_path_member(output, "Value"), Some("10003"));
+        assert_eq!(data_path_member(output, "Placement"), None);
+    }
+
+    #[test]
+    fn measured_gantt_max_height_is_independent_of_its_auto_flag() {
+        let options = format_gantt_chart_payload("50", "10", true, true, true, (true, "31"), "{0,1,0}");
+        assert_eq!(options, "{3,50,10,1,1,{0,1,0},1,0,0,1,31,0,0,0,2,2}");
+        let options = [
+            "3", "50", "10", "1", "1", "{0,1,0}", "1", "0", "0", "1", "31", "0", "0", "0", "2", "2",
+        ];
+        let schema = crate::form_schema::FormSpecialFieldSchema::from_raw_layout(
+            "37", 59, Some("12"), 0, &options, Some("0"),
+        )
+        .unwrap();
+        assert_eq!(schema.auto_max_height(&options), None);
+        assert_eq!(schema.max_height(&options).as_deref(), Some("31"));
+    }
+
+    #[test]
+    fn measured_accumulation_recordset_attributes_are_scoped_by_family() {
+        assert_eq!(data_path_standard_attribute("AccumulationRegister", "Recorder"), Some("-3"));
+        assert_eq!(data_path_standard_attribute("AccumulationRegister", "Active"), Some("-5"));
+        assert_eq!(data_path_standard_attribute("AccumulationRegister", "LineNumber"), Some("-4"));
+        assert_eq!(data_path_standard_attribute("CalculationRegister", "Recorder"), Some("-2"));
+        assert_eq!(data_path_standard_attribute("Catalog", "Recorder"), None);
+        assert_eq!(data_path_standard_attribute("Catalog", "Description"), Some("-3"));
+    }
+
+    #[test]
+    fn measured_visual_form_values_keep_tenths_and_zero_font_reference() {
+        assert_eq!(parse_native_mask_font_height("9"), Some(90));
+        assert_eq!(parse_native_mask_font_height("9.5"), Some(95));
+        assert_eq!(parse_native_mask_font_height("10.1"), Some(101));
+        assert_eq!(parse_native_mask_font_height("9.25"), None);
+        assert_eq!(parse_native_mask_font_height("9.x"), None);
+        let font = BTreeMap::from([
+            ("kind".to_string(), "StyleItem".to_string()),
+            ("ref".to_string(), "0".to_string()),
+            ("height".to_string(), "10".to_string()),
+        ]);
+        assert_eq!(format_native_font(&font, |_| None).as_deref(), Some("{7,2,2,{0},100,1,100}"));
+        assert_eq!(format_native_color(Some("web:BlanchedAlmond"), |_| None).as_deref(), Some("{3,2,{9}}"));
+        assert_eq!(format_native_color(Some("web:DarkSalmon"), |_| None).as_deref(), Some("{3,2,{34}}"));
+    }
+
+    #[test]
+    fn measured_double_underline_is_not_double_or_single_underline() {
+        use crate::form_schema::FormControlBorderStyle;
+        let style = FormControlBorderStyle::from_raw_code("5").unwrap();
+        assert_eq!(style.xml_value(), "DoubleUnderline");
+        assert_ne!(style, FormControlBorderStyle::Double);
+        assert_ne!(style, FormControlBorderStyle::Underline);
+        assert_eq!(format_native_control_border(Some("DoubleUnderline"), "1").as_deref(),
+                   Some("{3,0,{0},5,1,0,48312c09-257f-4b29-b280-284dd89efc1e}"));
+    }
+
+    #[test]
+    fn measured_chart_extent_keeps_the_auto_flags_independent_from_the_caps() {
+        let options = format_chart_payload(
+            "50",
+            "10",
+            true,
+            true,
+            "{0,1,0}",
+            (true, "37"),
+            (false, "19"),
+        );
+        assert_eq!(options, "{1,50,10,1,1,{0,1,0},1,37,0,0,19}");
+        let options = [
+            "1", "50", "10", "1", "1", "{0,1,0}", "1", "37", "0", "0", "19",
+        ];
+        let schema = crate::form_schema::FormSpecialFieldSchema::from_raw_layout(
+            "37", 59, Some("11"), 0, &options, None,
+        )
+        .unwrap();
+        assert_eq!(schema.auto_max_width(&options), None);
+        assert_eq!(schema.max_width(&options).as_deref(), Some("37"));
+        assert_eq!(schema.auto_max_height(&options), Some(false));
+    }
+
+    #[test]
+    fn measured_event_identity_is_owned_by_the_form_extension_or_widget() {
+        let before_start = "36205ca4-af87-4708-b594-00ffb647b887";
+        let value_choice = "0bf5cb1e-85d7-4344-8e8e-e8e131006339";
+        assert_eq!(
+            form_event_uuid("Form", "cfg:BusinessProcessObject", "BeforeStart"),
+            Some(before_start)
+        );
+        assert_eq!(
+            form_event_uuid("Form", "cfg:DocumentObject", "BeforeStart"),
+            None
+        );
+        assert_eq!(form_event_uuid("Form", "", "ValueChoice"), None);
+        for class in [
+            "cfg:BusinessProcessObject",
+            "cfg:CatalogObject",
+            "cfg:DocumentObject",
+            "cfg:TaskObject",
+        ] {
+            assert_eq!(form_event_uuid("Form", class, "ValueChoice"), Some(value_choice));
+        }
+        assert_eq!(
+            form_event_uuid("Form", "cfg:TaskObject", "BeforeWrite"),
+            Some("9cc34712-da5f-4faa-a653-343d2085fbe8")
+        );
+        assert_eq!(
+            form_event_uuid("Form", "cfg:DocumentObject", "BeforeWrite"),
+            Some("8a5894c9-d2ff-4c1d-b433-89cc352bbfbc")
+        );
+        assert_eq!(
+            form_event_uuid("PlannerField", "", "CommandGenerateProcessing"),
+            Some("b34abb58-ee89-4119-945c-6432e9ef04a9")
+        );
+        assert_eq!(
+            form_event_uuid("ChartField", "", "OnActivate"),
+            Some("97b47b15-7987-4fb4-915f-3ed53d69adfa")
+        );
+        assert_eq!(
+            form_event_uuid("PlannerField", "", "OnActivate"),
+            Some("be7d3bef-f900-44da-a5e9-88da3c0a9a8a")
+        );
+        assert_eq!(
+            form_event_uuid("ChartField", "", "CommandGenerateProcessing"),
+            None
+        );
+    }
+
     /// The tuple, over the kinds and the attribute combinations the corpora
     /// spell, and the refusal of the one shape they do not decide.
     #[test]
@@ -12252,6 +12609,62 @@ mod tests {
         }
     }
 
+    #[test]
+    fn stock_form_metadata_paths_are_typed_and_owner_scoped() {
+        let reg = "c72750b2-392c-550d-89d0-8c2ab485357f";
+        let obj = |class: &str| ConfigurationObject {
+            class: class.into(),
+            uuid: reg.into(),
+            ..ConfigurationObject::default()
+        };
+        let source = TestConfiguration::new(vec![
+            ("ChartOfAccounts.Ledger", obj("ChartOfAccounts")),
+            ("InformationRegister.Info", obj("InformationRegister")),
+            ("AccumulationRegister.Movements", obj("AccumulationRegister")),
+            ("Document.Note", obj("Document")),
+            ("Report.A", obj("Report")),
+        ]);
+        let form = form_with(vec![
+            ("Book", attribute("1", &["cfg:ChartOfAccountsObject.Ledger"])),
+            ("Info", attribute("2", &["cfg:InformationRegisterRecordSet.Info"])),
+            ("Key", attribute("3", &["cfg:InformationRegisterRecordKey.Info"])),
+            ("Bag", attribute("4", &["cfg:AccumulationRegisterRecordSet.Movements"])),
+            ("Item", attribute("5", &["cfg:DocumentObject.Note"])),
+            ("Result", attribute("6", &["cfg:ReportObject.A"])),
+        ]);
+        let bind = |path| resolve_form_data_path(&form, Some(&source), path);
+        for (path, expected) in [
+            ("Book.ExtDimensionTypes.LineNumber", "{3,{1},{-12},{-12}}"),
+            ("Bag.RowsCount", "{2,{4},{100000000}}"),
+            ("Info.Filter", "{2,{2},{-60001}}"),
+            ("Info.Active", "{2,{2},{-5}}"),
+            ("Item.RegisterRecords.Movements.Filter.Recorder.Value",
+             "{6,{5},{-8},{0,c72750b2-392c-550d-89d0-8c2ab485357f},{-60001},{-3},{-2}}"),
+            ("Result.SettingsComposer.Settings.Selection.TitlePicture",
+             "{5,{6},{0,b9754f01-29e9-11d6-a3c7-0050bae0a776},{0},{2},{10001}}"),
+            ("Result.SettingsComposer.Settings.Selection.Title",
+             "{5,{6},{0,b9754f01-29e9-11d6-a3c7-0050bae0a776},{0},{2},{10002}}"),
+            ("Result.SettingsComposer.Settings.Selection.FieldPicture",
+             "{5,{6},{0,b9754f01-29e9-11d6-a3c7-0050bae0a776},{0},{2},{10004}}"),
+            ("Result.SettingsComposer.Settings.Selection.Field",
+             "{5,{6},{0,b9754f01-29e9-11d6-a3c7-0050bae0a776},{0},{2},{10005}}"),
+        ] {
+            assert_eq!(bind(path).as_deref(), Some(expected), "{path}");
+        }
+        for path in [
+            "Key.Filter",
+            "Key.Active",
+            "Info.Active.Value",
+            "Book.ExtDimensionTypes.Nonexistent",
+            "Item.RegisterRecords.Movements.Filter.Recorder.Invalid",
+            "Item.RegisterRecords.Movements.Filter.Unknown.Value",
+            "Result.SettingsComposer.Settings.OutputParameters.TitlePicture",
+            "Result.SettingsComposer.Settings.OutputParameters.Title",
+        ] {
+            assert_eq!(bind(path), None, "{path}");
+        }
+    }
+
     /// `Catalogs/КлассификаторПолномочийМЧД003/Forms/ФормаПодбораСоставныхПолномочий`
     /// binds a field to `Объект`, whose `<Attribute id="13">` is the whole of
     /// the answer.
@@ -12326,6 +12739,32 @@ mod tests {
             resolve_form_data_path(&form, Some(&configuration), "Объект.Получатели.LineNumber")
                 .as_deref(),
             Some("{3,{1},{0,1788182c-430d-40f4-bd47-fd59b6eaa3e0},{-2}}")
+        );
+    }
+
+    #[test]
+    fn follows_a_defined_type_on_a_tabular_section_field() {
+        let form = form_with(vec![("Объект", attribute("1", &["cfg:DocumentObject.Doc"]))]);
+        let configuration = TestConfiguration::new(vec![
+            ("Document.Doc", ConfigurationObject {
+                fields: BTreeMap::from([("Rows".to_string(), field("rows", "TabularSection", &[]))]),
+                sections: BTreeMap::from([("Rows".to_string(), BTreeMap::from([(
+                    "Product".to_string(), field("product", "Attribute", &["cfg:DefinedType.StockItem"]),
+                )]))]),
+                ..ConfigurationObject::default()
+            }),
+            ("DefinedType.StockItem", ConfigurationObject {
+                types: strings(&["cfg:CatalogRef.Product"]),
+                ..ConfigurationObject::default()
+            }),
+            ("Catalog.Product", ConfigurationObject {
+                fields: BTreeMap::from([("Unit".to_string(), field("unit", "Attribute", &["xs:string"]))]),
+                ..ConfigurationObject::default()
+            }),
+        ]);
+        assert_eq!(
+            resolve_form_data_path(&form, Some(&configuration), "Объект.Rows.Product.Unit").as_deref(),
+            Some("{4,{1},{0,rows},{0,product},{0,unit}}"),
         );
     }
 

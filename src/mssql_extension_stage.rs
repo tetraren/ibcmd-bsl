@@ -28,9 +28,12 @@ const EVIDENCED_CONFIGINFO_STORAGE_FORMATS_8327: [u32; 4] = [80_310, 80_314, 80_
 /// fixtures of upstream PR 387). Read only: nothing is generated or staged in
 /// them.
 const READABLE_CONFIGINFO_STORAGE_FORMATS_85: [u32; 2] = [80_327, 80_501];
-/// Older standalone CFE inputs backed by the platform-made compatibility-form
-/// fixtures. They are readable containers, not evidenced SQL staging targets.
-const READABLE_LEGACY_CONTAINER_STORAGE_FORMATS: [u32; 3] = [80_318, 80_319, 80_322];
+/// Older standalone CFE inputs backed by evidenced platform-made containers
+/// (`1` on legacy 8.3.10 extensions, `80316`/`80317` on 8.3.16/8.3.17
+/// extensions, and `80318`/`80319`/`80322` on compatibility-form fixtures).
+/// They are readable containers, not evidenced SQL staging targets.
+const READABLE_LEGACY_CONTAINER_STORAGE_FORMATS: [u32; 6] =
+    [1, 80_316, 80_317, 80_318, 80_319, 80_322];
 const MAX_CONFIGINFO_BYTES: usize = 64 * 1024 * 1024;
 const MAX_CONFIGINFO_DESCRIPTOR_BYTES: usize = 64 * 1024;
 const MAX_EXTENSION_ZIPPED_INFO_BYTES: usize = 4_000;
@@ -752,6 +755,17 @@ fn validate_readable_storage_format(storage_format: u32) -> Result<(), Extension
     }
 }
 
+/// Storage formats accepted when reading a standalone `.cfe` container.
+pub(crate) fn is_readable_container_storage_format(storage_format: u32) -> bool {
+    READABLE_LEGACY_CONTAINER_STORAGE_FORMATS.contains(&storage_format)
+        || validate_readable_storage_format(storage_format).is_ok()
+}
+
+/// Storage formats accepted when generating a standalone `.cfe` container.
+pub(crate) fn is_writable_container_storage_format(storage_format: u32) -> bool {
+    validate_readable_storage_format(storage_format).is_ok()
+}
+
 fn validate_descriptor(descriptor: &[u8]) -> Result<(), ExtensionStageError> {
     if descriptor.len() <= MAX_CONFIGINFO_DESCRIPTOR_BYTES {
         Ok(())
@@ -1306,21 +1320,24 @@ mod tests {
     #[test]
     fn legacy_container_validation_retains_identity_and_digest_checks() {
         let plain = generate_configinfo_manifest(&identity(), &content_rows()).unwrap();
-        let legacy = String::from_utf8(plain).unwrap().replace("80321", "80318");
-        let short_digest = legacy.replace(&encode_base64(&Sha1::digest([1])), "AQ==");
-        assert!(matches!(
-            validate_container_configinfo_manifest(short_digest.as_bytes()),
-            Err(ExtensionStageError::InvalidConfigInfo(reason)) if reason.contains("instead of 20")
-        ));
-        let missing_root = legacy.replacen(
-            "{2,6a5f6dac-3040-4142-b853-482f745e1e4b,",
-            "{2,00000000-0000-0000-0000-000000000001,",
-            1,
-        );
-        assert!(matches!(
-            validate_container_configinfo_manifest(missing_root.as_bytes()),
-            Err(ExtensionStageError::InvalidConfigInfo(reason)) if reason.contains("root")
-        ));
+        let text = String::from_utf8(plain).unwrap();
+        for format in READABLE_LEGACY_CONTAINER_STORAGE_FORMATS {
+            let legacy = text.replace("80321", &format.to_string());
+            let short_digest = legacy.replace(&encode_base64(&Sha1::digest([1])), "AQ==");
+            assert!(matches!(
+                validate_container_configinfo_manifest(short_digest.as_bytes()),
+                Err(ExtensionStageError::InvalidConfigInfo(reason)) if reason.contains("instead of 20")
+            ));
+            let missing_root = legacy.replacen(
+                "{2,6a5f6dac-3040-4142-b853-482f745e1e4b,",
+                "{2,00000000-0000-0000-0000-000000000001,",
+                1,
+            );
+            assert!(matches!(
+                validate_container_configinfo_manifest(missing_root.as_bytes()),
+                Err(ExtensionStageError::InvalidConfigInfo(reason)) if reason.contains("root")
+            ));
+        }
     }
 
     #[test]

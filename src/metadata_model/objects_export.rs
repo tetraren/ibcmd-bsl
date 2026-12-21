@@ -93,8 +93,8 @@ fn spec(kind: &str) -> Result<Spec> {
                 "Attribute",
                 "TabularSection",
                 "Form",
-                "AddressingAttribute",
                 "Template",
+                "AddressingAttribute",
                 "Command",
             ],
         ),
@@ -729,7 +729,7 @@ pub(crate) fn decode(kind: &str, row: &Brace, context: &ExportContext) -> Result
     for name in spec.properties {
         match walk.properties.remove(name) {
             Some(element) => properties.children.push(element),
-            None if *name == "StandardAttributes" => {}
+            None if matches!(*name, "StandardAttributes" | "StandardTabularSections") => {}
             None => match xml_only_default(kind, name, context) {
                 Some(element) => properties.children.push(element),
                 None if !context.is_xml_2_21() && XML_2_21_ONLY.contains(name) => {}
@@ -934,10 +934,11 @@ fn decode_slot(
             }
         }
         Slot::StandardTabularSections(definitions) => {
-            put(
-                "StandardTabularSections",
-                standard_tabular_sections(value, definitions, owner, context)?,
-            );
+            // The one-member {0} wrapper is absent in native XML, distinct
+            // from a present {1,{0,0}} empty list.
+            if let Some(element) = standard_tabular_sections(value, definitions, owner, context)? {
+                put("StandardTabularSections", element);
+            }
         }
         Slot::Characteristics => put("Characteristics", characteristics(value, context)?),
         // Constants and nil slots carry nothing the XML writes; the
@@ -956,11 +957,13 @@ fn standard_tabular_sections(
     definitions: super::parts::StandardSections,
     owner: Owner<'_>,
     context: &ExportContext,
-) -> Result<Element> {
+) -> Result<Option<Element>> {
     let mut element = el("StandardTabularSections");
     let fields = list(node)?;
-    if atom(item(fields, 0)?)? == "0" {
-        return Ok(element);
+    match atom(item(fields, 0)?)? {
+        "0" if fields.len() == 1 => return Ok(None),
+        "1" if fields.len() == 2 => {}
+        _ => return Err(anyhow!("invalid standard tabular sections wrapper")),
     }
     let body = list(item(fields, 1)?)?;
     let count = number(item(body, 1)?)? as usize;
@@ -993,7 +996,7 @@ fn standard_tabular_sections(
         xml.children.push(block);
         element.children.push(xml);
     }
-    Ok(element)
+    Ok(Some(element))
 }
 
 /// `{0,{<n>,{"#",<characteristic>,{4,...}}...}}` -> `<Characteristics>`.
@@ -1593,7 +1596,7 @@ pub(crate) fn names(kind: &str, row: &Brace) -> Result<ObjectNames> {
             match content {
                 Coll::Children(tag, _) => {
                     let record = list(item(list(stored_item)?, 0)?)?;
-                    let head = attribute_header(item(record, 1)?)?;
+                    let head = crate::metadata_model::attribute::export::attribute_header_for_index(item(record, 1)?)?;
                     out.children
                         .push((format!("{full_name}.{tag}.{}", head.name), head.uuid));
                 }
@@ -1638,7 +1641,7 @@ pub(crate) fn names(kind: &str, row: &Brace) -> Result<ObjectNames> {
                     let count = number(item(attributes, 1)?)? as usize;
                     for stored_attribute in attributes.iter().skip(2).take(count) {
                         let record = list(item(list(stored_attribute)?, 0)?)?;
-                        let head = attribute_header(item(record, 1)?)?;
+                        let head = crate::metadata_model::attribute::export::attribute_header_for_index(item(record, 1)?)?;
                         out.children
                             .push((format!("{section_full}.Attribute.{}", head.name), head.uuid));
                     }

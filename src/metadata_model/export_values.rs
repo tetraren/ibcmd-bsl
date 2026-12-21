@@ -217,6 +217,13 @@ fn standard_attribute(
         let reference = list(payload("6c4f7074-e7d4-48eb-b31b-132873666262")?)?;
         reference_name(atom(item(reference, 1)?)?, names)?
     };
+    let is_undefined = |brace: &Brace| -> bool {
+        brace
+            .as_list()
+            .and_then(|l| l.first())
+            .and_then(Brace::as_str)
+            == Some("U")
+    };
     let type_reduction = match values.get("3b10624f-1e3d-495d-8093-25225efc5313") {
         // Rows before 8.3.27 do not store it (or store `{"U"}`): a catalog's
         // owner denies, every other standard attribute transforms.
@@ -227,7 +234,7 @@ fn standard_attribute(
                 "TransformValues"
             }
         }
-        Some(v) if v.as_list().and_then(|l| l.first()).and_then(Brace::as_str) == Some("U") => {
+        Some(v) if is_undefined(v) => {
             if name == "Owner" {
                 "Deny"
             } else {
@@ -239,6 +246,30 @@ fn standard_attribute(
             2 => "Deny",
             other => bail!("unknown TypeReductionMode {other}"),
         },
+    };
+    let create_on_input = match values.get("33c74a4d-561f-4bc0-9eaa-8d21c893c0a9") {
+        None => "Auto",
+        Some(v) if is_undefined(v) => "Auto",
+        Some(_) => code_text(
+            nested("33c74a4d-561f-4bc0-9eaa-8d21c893c0a9")?,
+            CREATE_ON_INPUT,
+        )?,
+    };
+    let choice_history_on_input = match values.get("7ba608f2-e654-42a3-8885-334fe88ca910") {
+        None => "Auto",
+        Some(v) if is_undefined(v) => "Auto",
+        Some(_) => code_text(
+            payload("7ba608f2-e654-42a3-8885-334fe88ca910")?,
+            CHOICE_HISTORY_ON_INPUT,
+        )?,
+    };
+    let data_history = match values.get("9288a8ed-b259-46d0-a8e3-70d87956ff2d") {
+        None => "Use",
+        Some(v) if is_undefined(v) => "Use",
+        Some(_) => code_text(
+            nested("9288a8ed-b259-46d0-a8e3-70d87956ff2d")?,
+            &[("DontUse", 0), ("Use", 1)],
+        )?,
     };
     Ok(el("xr:StandardAttribute")
         .attr("name", name)
@@ -263,13 +294,7 @@ fn standard_attribute(
             "xr:FillFromFillingValue",
             flag("2c8143d5-4248-4c43-8bfb-307c0be2e415")?,
         ))
-        .child(leaf(
-            "xr:CreateOnInput",
-            code_text(
-                nested("33c74a4d-561f-4bc0-9eaa-8d21c893c0a9")?,
-                CREATE_ON_INPUT,
-            )?,
-        ))
+        .child(leaf("xr:CreateOnInput", create_on_input))
         .child(leaf("xr:TypeReductionMode", type_reduction))
         .child(value_element(
             "xr:MaxValue",
@@ -296,13 +321,7 @@ fn standard_attribute(
                 QUICK_CHOICE,
             )?,
         ))
-        .child(leaf(
-            "xr:ChoiceHistoryOnInput",
-            code_text(
-                payload("7ba608f2-e654-42a3-8885-334fe88ca910")?,
-                CHOICE_HISTORY_ON_INPUT,
-            )?,
-        ))
+        .child(leaf("xr:ChoiceHistoryOnInput", choice_history_on_input))
         .child(localized_element(
             "xr:EditFormat",
             payload("88149a78-9448-4767-867b-0e650d165d2e")?,
@@ -311,16 +330,7 @@ fn standard_attribute(
             "xr:PasswordMode",
             flag("90ae4b5d-e0fd-49ef-a008-d67c1e75038c")?,
         ))
-        .child(leaf(
-            "xr:DataHistory",
-            match values.get("9288a8ed-b259-46d0-a8e3-70d87956ff2d") {
-                None => "Use",
-                Some(_) => code_text(
-                    nested("9288a8ed-b259-46d0-a8e3-70d87956ff2d")?,
-                    &[("DontUse", 0), ("Use", 1)],
-                )?,
-            },
-        ))
+        .child(leaf("xr:DataHistory", data_history))
         .child(leaf(
             "xr:MarkNegatives",
             flag("b02800e9-a8d1-42ab-9a12-f673e92be968")?,

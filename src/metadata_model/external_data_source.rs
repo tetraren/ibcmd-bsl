@@ -1,4 +1,4 @@
-//! The empty ExternalDataSource native layout, both directions. The canonical
+//! ExternalDataSource and its separately stored table rows. The canonical
 //! XML adapter admits namespaces/identities; the schema owns physical slots.
 
 use std::collections::BTreeSet;
@@ -8,9 +8,14 @@ use ibcmd_core::artifact::ProfileId;
 use ibcmd_core::diagnostic::ObjectPath;
 use ibcmd_core::identity::ObjectUuid;
 use ibcmd_schema::external_data_source as schema;
-use ibcmd_xml::{XmlReader, decode_empty_external_data_source, metadata::MetadataEnvelope};
+use ibcmd_xml::{
+    XmlReader,
+    metadata::{MetadataEnvelope, decode_table_external_data_source},
+};
 
-use super::brace::{Brace, NIL_UUID, parse_row};
+use super::brace::{Brace, parse_row};
+#[cfg(test)]
+use super::brace::NIL_UUID;
 use super::common::Header;
 use super::export::values::{
     Owner, attribute_header, attribute_properties, bool_text, code_text, header, header_elements,
@@ -35,7 +40,7 @@ struct Record {
 /// Exact original source admission precedes the legacy local-name DOM.
 pub(crate) fn validate_source(xml: &[u8], version: &str) -> Result<MetadataEnvelope> {
     let document = XmlReader::from_slice(xml)?;
-    Ok(decode_empty_external_data_source(
+    Ok(decode_table_external_data_source(
         &document,
         ProfileId::parse(&format!("xml-{version}"))?,
         ObjectPath::root(),
@@ -56,12 +61,12 @@ pub(crate) fn compile(object: &ObjectXml<'_>, context: &DescriptorContext) -> Re
     // calls compile_admitted directly, without losing inherited namespaces.
     let bytes = write_document(object.element, &context.version);
     let document = XmlReader::from_slice(bytes.as_bytes())?;
-    let canonical = decode_empty_external_data_source(
+    let canonical = decode_table_external_data_source(
         &document,
         ProfileId::parse(&format!("xml-{}", context.version))?,
         ObjectPath::root(),
     )?;
-    compile_admitted(object, &canonical)
+    compile_admitted(object, &canonical, context)
 }
 
 /// Encode the same canonical envelope admitted from the original source.
@@ -69,6 +74,7 @@ pub(crate) fn compile(object: &ObjectXml<'_>, context: &DescriptorContext) -> Re
 pub(crate) fn compile_admitted(
     object: &ObjectXml<'_>,
     canonical: &MetadataEnvelope,
+    context: &DescriptorContext,
 ) -> Result<Brace> {
     let head = Header::of(object)?;
     if head.uuid != canonical.root().identity().uuid().to_string() || head.name != object.name {
@@ -96,13 +102,22 @@ pub(crate) fn compile_admitted(
             .unwrap_or_default(),
     )
     .ok_or_else(|| anyhow!("ExternalDataSource unknown DataLockControlMode"))?;
-    Ok(Record {
-        head,
-        generated,
-        lock_mode,
-        table_uuids: Vec::new(),
+    let mut table_uuids = Vec::new();
+    let mut seen = BTreeSet::new();
+    if let Some(children) = object.child_objects() {
+        for child in children.children_named("Table") {
+            let name = format!("ExternalDataSource.{}.Table.{}", head.name, child.text);
+            let id = uuid(
+                context.index.uuid_of(&name)
+                    .ok_or_else(|| anyhow!("no source descriptor for {name}"))?,
+            )?;
+            if !seen.insert(id.clone()) {
+                bail!("ExternalDataSource has more than one Table named by {id}");
+            }
+            table_uuids.push(id);
+        }
     }
-    .to_brace())
+    Ok(Record { head, generated, lock_mode, table_uuids }.to_brace())
 }
 
 impl Record {
@@ -118,11 +133,12 @@ impl Record {
         body.push(Brace::num(0));
         body.push(Brace::num(self.lock_mode));
         let mut outer = vec![Brace::num(1), Brace::List(body), Brace::num(3)];
-        outer.extend(
-            schema::EMPTY_COLLECTIONS
-                .iter()
-                .map(|id| brace_list![Brace::uuid(id), Brace::num(0)]),
-        );
+        for id in schema::EMPTY_COLLECTIONS {
+            let members = if id == EDS_TABLES_COLL { self.table_uuids.as_slice() } else { &[] };
+            let mut coll = vec![Brace::uuid(id), Brace::num(members.len() as i64)];
+            coll.extend(members.iter().map(|member| Brace::uuid(member)));
+            outer.push(Brace::List(coll));
+        }
         Brace::List(outer)
     }
 
@@ -146,9 +162,21 @@ impl Record {
         let stored_head = list(&identity[1])?;
         let decoded_head = header(&identity[1])?;
         let own_identity = list(&stored_head[1])?;
+        let tail_invalid = match stored_head.len() {
+            5 => false,
+            6 => stored_head[5].as_atom() != Some("0"),
+            9 => {
+                [5, 6, 8]
+                    .iter()
+                    .any(|slot| stored_head[*slot].as_atom() != Some("0"))
+                    || atom(&stored_head[7])? != "00000000-0000-0000-0000-000000000000"
+            }
+            _ => true,
+        };
         if own_identity.len() != 3
             || !matches!(atom(&own_identity[0])?, "0" | "1")
             || atom(&own_identity[1])? != "0"
+            || tail_invalid
         {
             bail!("ExternalDataSource invalid header identity/tail");
         }
@@ -190,7 +218,7 @@ impl Record {
             if fields.len() != 2 + declared {
                 bail!("ExternalDataSource child collection count mismatch");
             }
-            if expected == "e3403acd-1c95-421b-87e4-4dfa29d38b52" {
+            if expected == EDS_TABLES_COLL {
                 for u in &fields[2..] {
                     table_uuids.push(uuid(atom(u)?)?);
                 }
@@ -263,10 +291,37 @@ pub(crate) fn decode_with_context(row: &Brace, context: &ExportContext) -> Resul
     Record::from_brace(row)?.element(Some(&context.names))
 }
 
+#[path = "external_data_source_table_writer.rs"]
+mod table_writer;
+pub(crate) use table_writer::compile_table;
+
+const EDS_TABLES_COLL: &str = "e3403acd-1c95-421b-87e4-4dfa29d38b52";
 const EDS_TABLE_FIELDS_COLL: &str = "c7075688-01c1-41ba-bd1c-1023c8189079";
+const EDS_TABLE_INPUT_FIELD_REF: &str = "60ea359f-3a6e-48bb-8e71-d2a457572918";
 const EDS_TABLE_FORMS_COLL: &str = "5bb6f09e-5d80-41f6-8070-9faa4d15b69b";
 const EDS_TABLE_TEMPLATES_COLL: &str = "3daea016-69b7-4ed4-9453-127911372fe6";
 const EDS_TABLE_COMMANDS_COLL: &str = "17816ebc-4068-496e-adc4-8879945a832f";
+
+/// Only directly declared table UUIDs of an ExternalDataSource descriptor.
+pub(crate) fn command_table_members(body: &[u8]) -> Result<(String, String, Vec<String>)> {
+    let decoded = Record::from_brace(&parse_row(body)?)?;
+    Ok((decoded.head.uuid, decoded.head.name, decoded.table_uuids))
+}
+
+/// The physical identity and UseStandardCommands of a measured Table row.
+pub(crate) fn command_table_header(body: &[u8]) -> Result<(String, String, bool)> {
+    let tree = parse_row(body)?;
+    let root = list(&tree)?;
+    let rec = list(item(root, 1)?)?;
+    if atom(item(rec, 0)?)? != "11"
+        || atom(item(rec, 20)?)? != "0"
+        || !matches!(atom(item(rec, 16)?)?, "0" | "1")
+    {
+        bail!("not a measured ExternalDataSource Table command owner");
+    }
+    let head = header(item(list(item(rec, 1)?)?, 1)?)?;
+    Ok((head.uuid, head.name, bool_text(item(rec, 21)?)? == "true"))
+}
 
 pub(crate) fn table_names(row: &Brace, owner: &str) -> Result<ObjectNames> {
     let root = list(row)?;
@@ -317,6 +372,46 @@ pub(crate) fn table_names(row: &Brace, owner: &str) -> Result<ObjectNames> {
         children,
         types,
     })
+}
+
+/// A table's ordered input-search fields are in the counted collection at
+/// slot 33, separate from its key fields.
+fn decode_table_input_by_string(
+    node: &Brace,
+    owner: &str,
+    context: &ExportContext,
+) -> Result<Element> {
+    let [present, contents] = list(node)? else {
+        bail!("bad ExternalDataSource Table InputByString wrapper");
+    };
+    let [layout, count, entries @ ..] = list(contents)? else {
+        bail!("no ExternalDataSource Table InputByString count");
+    };
+    if atom(present)? != "1"
+        || atom(layout)? != "0"
+        || usize::try_from(number(count)?)? != entries.len()
+    {
+        bail!("unsupported ExternalDataSource Table InputByString collection");
+    }
+    let field_prefix = format!("{owner}.Field.");
+    let mut input = el("InputByString");
+    for item in entries {
+        let [marker, kind, payload] = list(item)? else {
+            bail!("bad ExternalDataSource Table InputByString reference");
+        };
+        let [scope, id] = list(payload)? else {
+            bail!("bad ExternalDataSource Table InputByString field");
+        };
+        if string(marker)? != "#" || atom(kind)? != EDS_TABLE_INPUT_FIELD_REF || atom(scope)? != "0" {
+            bail!("unsupported ExternalDataSource Table InputByString field reference");
+        }
+        let name = reference_name(atom(id)?, &context.names)?;
+        if !name.starts_with(&field_prefix) {
+            bail!("ExternalDataSource Table {owner} does not own input field {name}");
+        }
+        input.children.push(leaf("xr:Field", name));
+    }
+    Ok(input)
 }
 
 pub(crate) fn decode_table(row: &Brace, context: &ExportContext) -> Result<Element> {
@@ -377,8 +472,15 @@ pub(crate) fn decode_table(row: &Brace, context: &ExportContext) -> Result<Eleme
                 .push(leaf("xr:Field", reference_name(target, &context.names)?));
         }
     }
+    // Slot 20 is zero for both native field-table data types. Slot 16 is
+    // the data-type code, not the XML kind: native import rejects Query.
+    if atom(item(rec, 20)?)? != "0" {
+        bail!("unmeasured ExternalDataSource Table mode {}", short(item(rec, 20)?));
+    }
+    let data_type = code_text(item(rec, 16)?, &[("ObjectData", 0), ("NonobjectData", 1)])?;
     let expr = list(item(rec, 44)?)?;
     let modes = list(item(rec, 41)?)?;
+    let input_by_string = decode_table_input_by_string(item(rec, 33)?, &full_name, context)?;
     let mut based_on = el("BasedOn");
     {
         let bo = list(item(rec, 49)?)?;
@@ -399,19 +501,13 @@ pub(crate) fn decode_table(row: &Brace, context: &ExportContext) -> Result<Eleme
         .child(name)
         .child(synonym)
         .child(comment)
-        .child(leaf(
-            "TableType",
-            code_text(item(rec, 16)?, &[("Query", 0), ("Table", 1)])?,
-        ))
+        .child(leaf("TableType", "Table"))
         .child(leaf("NameInDataSource", xml_text(string(item(rec, 17)?)?)))
         .child(leaf(
             "ExpressionInDataSource",
             xml_text(string(item(expr, 1)?)?),
         ))
-        .child(leaf(
-            "TableDataType",
-            code_text(item(rec, 20)?, &[("NonobjectData", 0), ("ObjectData", 1)])?,
-        ))
+        .child(leaf("TableDataType", data_type))
         .child(key_fields)
         .child(leaf("PresentationField", ref_or_empty(19)?))
         .child(leaf("ParentField", ref_or_empty(38)?))
@@ -423,7 +519,7 @@ pub(crate) fn decode_table(row: &Brace, context: &ExportContext) -> Result<Eleme
         .child(el("Characteristics"))
         .child(leaf("UseStandardCommands", bool_text(item(rec, 21)?)?))
         .child(leaf("QuickChoice", bool_text(item(rec, 22)?)?))
-        .child(el("InputByString"))
+        .child(input_by_string)
         .child(leaf(
             "CreateOnInput",
             code_text(item(rec, 40)?, &[("Auto", 0), ("DontUse", 1), ("Use", 2)])?,
@@ -507,7 +603,23 @@ pub(crate) fn decode_table(row: &Brace, context: &ExportContext) -> Result<Eleme
                         leaf("ReadOnly", bool_text(item(f_rec, 3)?)?),
                         leaf("AllowNull", bool_text(item(f_rec, 4)?)?),
                     ];
-                    let fprops = attribute_properties(body, true, tail, owner, context)?;
+                    let mut fprops = attribute_properties(body, true, tail, owner, context)?;
+                    // EDS Field uses the generic record, but native XML does
+                    // not publish the folders or link-by-type slots on this
+                    // owner. Read the measured defaults only, never discard
+                    // populated slots. ChoiceHistoryOnInput precedes ChoiceForm.
+                    let attribute = list(body)?;
+                    if atom(item(attribute, 10)?)? != "0"
+                        || item(attribute, 15)? != &brace_list![Brace::num(3), Brace::num(0), Brace::num(0)]
+                    {
+                        bail!("ExternalDataSource Field uses an unsupported choice slot");
+                    }
+                    fprops.children.retain(|p| !matches!(p.name.as_str(), "ChoiceFoldersAndItems" | "LinkByType"));
+                    let form = fprops.children.iter().position(|p| p.name == "ChoiceForm")
+                        .ok_or_else(|| anyhow!("ExternalDataSource Field has no ChoiceForm"))?;
+                    let history = fprops.children.iter().position(|p| p.name == "ChoiceHistoryOnInput")
+                        .ok_or_else(|| anyhow!("ExternalDataSource Field has no ChoiceHistoryOnInput"))?;
+                    fprops.children.swap(form, history);
                     children
                         .children
                         .push(el("Field").attr("uuid", fhead.uuid).child(fprops));
@@ -859,7 +971,7 @@ mod tests {
             (vec![1, 8], Brace::num(1)),
             (vec![1, 9], Brace::num(3)),
             (vec![1, 1, 0], Brace::num(1)),
-            (vec![1, 1, 1, 1, 0], Brace::num(0)),
+            (vec![1, 1, 1, 1, 0], Brace::num(2)),
             (vec![1, 1, 1, 5], Brace::num(1)),
             (
                 vec![1, 1, 1, 3],

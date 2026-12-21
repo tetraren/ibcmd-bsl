@@ -2586,6 +2586,16 @@ fn parse_dcs_filter_item(
                 phase = 3;
             }
             "right" if phase == 3 && right.is_none() => {
+                if resolved_xsi_type(child, root).as_deref() == Some(DCS_STANDARD_BEGINNING_DATE_TYPE) {
+                    if is_native_standard_beginning_date_operand(child, root) {
+                        return Ok(DcsChildParseOutcome::Unsupported(
+                            "filter has a native structured StandardBeginningDate operand",
+                        ));
+                    }
+                    return Err(DcsSettingsParseError {
+                        reason: "filter StandardBeginningDate has an invalid native structure",
+                    });
+                }
                 let (value, value_type) = parse_typed_filter_child(child, root)?;
                 if value_type != policy.right_string_type_qname() {
                     return Ok(DcsChildParseOutcome::Unsupported(
@@ -2658,6 +2668,103 @@ fn parse_typed_filter_child(
     Ok((value, value_type))
 }
 
+const DCS_STANDARD_BEGINNING_DATE_TYPE: &str =
+    "{http://v8.1c.ru/8.1/data/core}StandardBeginningDate";
+
+/// The typed settings cohort is intentionally scalar-only. An independently
+/// replayed .2490/.1343 StandardBeginningDate is a well-formed structured operand,
+/// not a malformed string: the existing native transliterator can preserve it
+/// verbatim. Both builds preserve the same 22 typed variants and the
+/// date child only for Custom. Admit only those measured shapes.
+fn is_native_standard_beginning_date_operand(element: &XmlElement, root: &XmlElement) -> bool {
+    const V8: &str = "http://v8.1c.ru/8.1/data/core";
+    const VARIANT_TYPE: &str = "{http://v8.1c.ru/8.1/data/core}StandardBeginningDateVariant";
+    let mut children = Vec::with_capacity(2);
+    for child in element.children() {
+        match child {
+            XmlNode::Element(child)
+                if children.len() < 2 && xml_element_uses_namespace(child, root, V8) =>
+            {
+                children.push(child);
+            }
+            XmlNode::Text(text) if text.value().trim().is_empty() => {}
+            XmlNode::CData(text) if text.value().trim().is_empty() => {}
+            _ => return false,
+        }
+    }
+    let Some(variant) = children.first() else {
+        return false;
+    };
+    if variant.name().local() != "variant"
+        || resolved_xsi_type(variant, root).as_deref() != Some(VARIANT_TYPE)
+    {
+        return false;
+    }
+    match (simple_element_text(variant).as_deref(), children.as_slice()) {
+        (Some(
+            "BeginningOfThisDay"
+            | "BeginningOfThisWeek"
+            | "BeginningOfThisTenDays"
+            | "BeginningOfThisMonth"
+            | "BeginningOfThisQuarter"
+            | "BeginningOfThisHalfYear"
+            | "BeginningOfThisYear"
+            | "BeginningOfLastDay"
+            | "BeginningOfLastWeek"
+            | "BeginningOfLastTenDays"
+            | "BeginningOfLastMonth"
+            | "BeginningOfLastQuarter"
+            | "BeginningOfLastHalfYear"
+            | "BeginningOfLastYear"
+            | "BeginningOfNextDay"
+            | "BeginningOfNextWeek"
+            | "BeginningOfNextTenDays"
+            | "BeginningOfNextMonth"
+            | "BeginningOfNextQuarter"
+            | "BeginningOfNextHalfYear"
+            | "BeginningOfNextYear"
+        ), [_]) => true,
+        (Some("Custom"), [_, date]) if date.name().local() == "date" => {
+            !date
+                .attributes()
+                .iter()
+                .any(|attribute| matches!(attribute.kind(), AttributeKind::Ordinary(_)))
+                && simple_element_text(date).as_deref().is_some_and(is_native_dcs_date)
+        }
+        _ => false,
+    }
+}
+
+fn is_native_dcs_date(value: &str) -> bool {
+    if value.len() != 19 || !value.is_ascii() {
+        return false;
+    }
+    let bytes = value.as_bytes();
+    if bytes[4] != b'-' || bytes[7] != b'-' || bytes[10] != b'T'
+        || bytes[13] != b':' || bytes[16] != b':'
+    {
+        return false;
+    }
+    let number = |start: usize, end: usize| -> Option<u32> {
+        let part = &value[start..end];
+        part.bytes().all(|b| b.is_ascii_digit()).then(|| part.parse().ok()).flatten()
+    };
+    let Some((year, month, day, hours, minutes, seconds)) = (|| Some((
+        number(0, 4)?, number(5, 7)?, number(8, 10)?,
+        number(11, 13)?, number(14, 16)?, number(17, 19)?,
+    )))() else {
+        return false;
+    };
+    let days = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+        2 => 28,
+        _ => return false,
+    };
+    year > 0 && day > 0 && day <= days && hours < 24 && minutes < 60 && seconds < 60
+}
+
 /// Parses the physical BOM/base64 `<Filter>` document stored by Form dynamic
 /// lists through the same strict canonical filter boundary.
 pub fn parse_dcs_filter_storage_document(
@@ -2691,6 +2798,34 @@ pub fn parse_dcs_filter_storage_document(
         ));
     }
     Ok(outcome)
+}
+
+#[cfg(test)]
+#[test]
+fn native_standard_beginning_date_is_a_structured_filter_not_a_bad_scalar() {
+    let wrap = |body: &str| format!(
+        "<Filter xmlns=\"{DCS_SETTINGS_NAMESPACE}\" xmlns:core=\"http://v8.1c.ru/8.1/data-composition-system/core\" xmlns:xsi=\"{XSI_NAMESPACE}\" xmlns:v8=\"http://v8.1c.ru/8.1/data/core\"><item xsi:type=\"FilterItemComparison\"><left xsi:type=\"core:Field\">Stamp</left><comparisonType>Equal</comparisonType><right xsi:type=\"v8:StandardBeginningDate\">{body}</right></item></Filter>"
+    );
+    let variant = |name| format!("<v8:variant xsi:type=\"v8:StandardBeginningDateVariant\">{name}</v8:variant>");
+    for xml in [
+        variant("BeginningOfThisDay"),
+        variant("BeginningOfLastYear"),
+        format!("{}<v8:date>0001-01-01T00:00:00</v8:date>", variant("Custom")),
+        format!("{}<v8:date>2026-12-15T00:00:00</v8:date>", variant("Custom")),
+    ] {
+        assert!(matches!(
+            parse_dcs_filter_storage_document(wrap(&xml).as_bytes()),
+            Ok(DcsChildParseOutcome::Unsupported(
+                "filter has a native structured StandardBeginningDate operand"
+            ))
+        ));
+    }
+    let missing_date = wrap(&variant("Custom"));
+    assert!(parse_dcs_filter_storage_document(wrap("2026-12-15T00:00:00").as_bytes()).is_err());
+    assert!(parse_dcs_filter_storage_document(wrap(&variant("Invented")).as_bytes()).is_err());
+    assert!(parse_dcs_filter_storage_document(missing_date.as_bytes()).is_err());
+    let invalid_date = wrap(&format!("{}<v8:date>2026-02-31T00:00:00</v8:date>", variant("Custom")));
+    assert!(parse_dcs_filter_storage_document(invalid_date.as_bytes()).is_err());
 }
 
 /// Extracts every direct Form `ListSettings/filter` in document order.

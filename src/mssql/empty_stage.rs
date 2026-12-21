@@ -113,6 +113,16 @@ impl EmptyStageContext {
         files: &[(PathBuf, std::sync::Arc<Vec<u8>>)],
         listing: Option<std::sync::Arc<SourceListing>>,
     ) -> Result<Self> {
+        Self::new_for(root, version, files, listing, None)
+    }
+
+    pub(crate) fn new_for(
+        root: &Path,
+        version: Option<&str>,
+        files: &[(PathBuf, std::sync::Arc<Vec<u8>>)],
+        listing: Option<std::sync::Arc<SourceListing>>,
+        plan: Option<&crate::format_resolver::FormatPlan>,
+    ) -> Result<Self> {
         // Nor any always-used constant: track A compiles each constant with
         // the flag clear, and a constants set is written against that.
         if crate::module_blob::clear_always_used_constants() {
@@ -120,7 +130,7 @@ impl EmptyStageContext {
                 "IBCMD_RS_ALWAYS_USED_CONSTANTS is ignored: it names a target database's flags, and an empty infobase's constants carry none"
             );
         }
-        Self::for_objects(root, version, files, listing)
+        Self::for_objects_with_plan(root, version, files, listing, plan)
     }
 
     /// The context for compiling single objects inside a patch stage
@@ -135,6 +145,16 @@ impl EmptyStageContext {
         files: &[(PathBuf, std::sync::Arc<Vec<u8>>)],
         listing: Option<std::sync::Arc<SourceListing>>,
     ) -> Result<Self> {
+        Self::for_objects_with_plan(root, version, files, listing, None)
+    }
+
+    fn for_objects_with_plan(
+        root: &Path,
+        version: Option<&str>,
+        files: &[(PathBuf, std::sync::Arc<Vec<u8>>)],
+        listing: Option<std::sync::Arc<SourceListing>>,
+        plan: Option<&crate::format_resolver::FormatPlan>,
+    ) -> Result<Self> {
         let configuration_path = root.join("Configuration.xml");
         let configuration = fs::read(&configuration_path)
             .with_context(|| format!("failed to read {}", configuration_path.display()))?;
@@ -148,23 +168,51 @@ impl EmptyStageContext {
             .path(&["Properties", "ConfigurationExtensionPurpose"])
             .is_some();
         let mut facts = configuration_facts(&configuration)?;
-        // Body layouts follow the configuration, not the XML dialect: a 2.21
-        // tree of an 8.3-compatible configuration stores 8.3 bodies (the
-        // layout the registry's `FormLayout::stored` gives it) unless its
-        // forms show it is stored the 8.5 way
-        // (`metadata_model::common::tree_stores_layout_8_5_1`); the
-        // Configuration tuple takes the same layout.
         let platform = crate::platform::of_xml_dialect(&version);
-        let xml_2_21 = platform.xml_version() == crate::cli::InfobaseConfigSourceVersion::V2_21;
-        let layout_8_5_1 = xml_2_21
-            && platform.form_layout() >= crate::platform::FormLayout::V8_5_1
-            && crate::metadata_model::common::tree_stores_layout_8_5_1(root);
-        crate::module_blob::XML_2_21_TREE_IN_LAYOUT_8_3
-            .store(xml_2_21 && !layout_8_5_1, Ordering::Relaxed);
-        if layout_8_5_1 {
-            facts.shape = crate::metadata_model::root::ConfigurationShape::V76;
-        }
-        let descriptors = DescriptorContext::with_files(root, &version, files)?;
+        let xml_dialect = platform.xml_version();
+        let xml_2_21 = xml_dialect == crate::cli::InfobaseConfigSourceVersion::V2_21;
+        let build_route = if let Some(plan) = plan {
+            let compat_matches = if plan.is_extension() {
+                facts.compatibility == plan.manifest.compatibility()
+                    || Some(facts.compatibility) == plan.manifest.extension_compatibility()
+            } else {
+                facts.compatibility == plan.manifest.compatibility()
+            };
+            anyhow::ensure!(
+                facts.uuid == plan.manifest.configuration_uuid()
+                    && compat_matches
+                    && version == plan.manifest.xml(),
+                "configuration changed since format resolution"
+            );
+            for (path, xml) in files {
+                plan.check_xml_root(xml, "MetaDataObject")
+                    .with_context(|| path.display().to_string())?;
+            }
+            facts.shape = plan.shape();
+            plan.build_route()
+        } else {
+            let layout_8_5_1 = xml_2_21
+                && platform.form_layout() >= crate::platform::FormLayout::V8_5_1
+                && crate::metadata_model::common::tree_stores_layout_8_5_1(root);
+            if layout_8_5_1 {
+                facts.shape = crate::metadata_model::root::ConfigurationShape::V76;
+            }
+            let storage = match facts.shape {
+                crate::metadata_model::root::ConfigurationShape::V67 => {
+                    crate::format_resolver::StorageProfile::V67
+                }
+                crate::metadata_model::root::ConfigurationShape::V68 => {
+                    crate::format_resolver::StorageProfile::V68
+                }
+                crate::metadata_model::root::ConfigurationShape::V76 => {
+                    crate::format_resolver::StorageProfile::V76
+                }
+            };
+            crate::format_resolver::BuildCodecRoute::resolve(xml_dialect, storage).ok()
+        };
+        let mut descriptors = DescriptorContext::with_files(root, &version, files)?;
+        descriptors.source.cf_format = plan.cloned();
+        descriptors.source.build_route = build_route;
         let module_group = module_group_of(&configuration);
         Ok(Self {
             extension,
@@ -630,9 +678,22 @@ pub(crate) fn service_rows(
 ) -> Result<Vec<EmptyStageRow>> {
     let fresh = || uuid::Uuid::new_v4().hyphenated().to_string();
     let mut rows = Vec::with_capacity(3);
+    let version = match &context.descriptors.source.cf_format {
+        Some(plan) if !plan.is_extension() => {
+            let mut version_facts = context.facts.clone();
+            if let Some(compat) = plan.manifest.version_compatibility() {
+                version_facts.compatibility = compat;
+            }
+            crate::metadata_model::root::version_row_with_code(
+                &version_facts,
+                i64::from(plan.manifest.version_code().unwrap_or(216)),
+            )?
+        }
+        _ => version_row(&context.facts)?,
+    };
     for (file_name, plain) in [
         ("root", root_row(&context.facts)),
-        ("version", version_row(&context.facts)?),
+        ("version", version),
         ("versions", versions_row(names, fresh)),
     ] {
         rows.push(EmptyStageRow {
@@ -695,6 +756,15 @@ pub(crate) fn prepare_empty_objects(
 }
 
 pub(crate) fn prepare_empty_stage(root: &Path, version: Option<&str>) -> Result<EmptyStage> {
+    prepare_empty_stage_with_deferred_parents(root, version, None, &BTreeSet::new())
+}
+
+pub(crate) fn prepare_empty_stage_with_deferred_parents(
+    root: &Path,
+    version: Option<&str>,
+    plan: Option<&crate::format_resolver::FormatPlan>,
+    deferred: &BTreeSet<String>,
+) -> Result<EmptyStage> {
     stage_timing::reset_from_env();
     let setup = stage_timing::start();
     let walked = source_listing::walk(root);
@@ -704,7 +774,14 @@ pub(crate) fn prepare_empty_stage(root: &Path, version: Option<&str>) -> Result<
     let files = read_descriptor_xmls(&paths)?;
     stage_timing::record(setup, "setup: descriptor reads", "", "");
     let setup = stage_timing::start();
-    let context = EmptyStageContext::new(root, version, &files, walked.listing)?;
+    let mut context = EmptyStageContext::new_for(root, version, &files, walked.listing, plan)?;
+    if !deferred.is_empty() {
+        let expected_owner = format!("{}.", context.facts.uuid);
+        if context.extension || deferred.iter().any(|id| !id.starts_with(&expected_owner)) {
+            bail!("deferred vendor parent row does not belong to the main configuration");
+        }
+        context.descriptors.source.deferred_vendor_parents = Some(std::sync::Arc::new(deferred.clone()));
+    }
     drop(files);
     stage_timing::record(setup, "setup: context", "", "");
     let started = std::time::Instant::now();
@@ -724,12 +801,14 @@ pub(crate) fn prepare_empty_stage(root: &Path, version: Option<&str>) -> Result<
         &objects
             .iter()
             .flat_map(|object| object.rows.iter().map(|row| row.file_name.as_str()))
+            .chain(deferred.iter().map(String::as_str))
             .collect(),
     )?;
     let names = objects
         .iter()
         .flat_map(|object| object.rows.iter().map(|row| row.file_name.clone()))
         .chain(stubs.rows.iter().map(|row| row.file_name.clone()))
+        .chain(deferred.iter().cloned())
         .collect::<Vec<_>>();
     let service = service_rows(&context, &names)?;
     Ok(EmptyStage {
@@ -750,6 +829,15 @@ pub(crate) fn prepare_empty_stage_partial(
     version: Option<&str>,
     raw_files: &[String],
 ) -> Result<(EmptyStage, super::partial_cf::PartialSelection)> {
+    prepare_empty_stage_partial_for(root, version, raw_files, None)
+}
+
+pub(crate) fn prepare_empty_stage_partial_for(
+    root: &Path,
+    version: Option<&str>,
+    raw_files: &[String],
+    plan: Option<&crate::format_resolver::FormatPlan>,
+) -> Result<(EmptyStage, super::partial_cf::PartialSelection)> {
     stage_timing::reset_from_env();
     let walked = source_listing::walk(root);
     let paths = descriptor_xmls_of(root, &walked.files);
@@ -757,7 +845,7 @@ pub(crate) fn prepare_empty_stage_partial(
     let mut selection = super::partial_cf::resolve_partial_selection(root, &paths, raw_files)?;
 
     let files = read_descriptor_xmls(&paths)?;
-    let context = EmptyStageContext::new(root, version, &files, walked.listing)?;
+    let context = EmptyStageContext::new_for(root, version, &files, walked.listing, plan)?;
     drop(files);
 
     // Determine `(Kind, Name)` pairs for the slimmed `<ChildObjects>`, and

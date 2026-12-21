@@ -152,7 +152,7 @@ fn incomplete_extension_and_external_families_are_never_published_as_cf() {
                         if requested_suffix == "cf" {
                             "bootstrap_package_invalid"
                         } else {
-                            "extension_compile_failed"
+                            "format_resolution_failed"
                         }
                     } else {
                         "bootstrap_package_not_supported"

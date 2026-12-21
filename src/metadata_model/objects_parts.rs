@@ -927,6 +927,10 @@ impl<'a> Obj<'a> {
             }
         } else if reference.starts_with("CommonPicture.") {
             brace_list![num(0), Brace::uuid(&self.resolve(reference)?)]
+        } else if reference == "0" {
+            // The object command in УАТ DataProcessors/ПанельАдминистрированияБРД
+            // writes an explicitly present picture whose reference is {0}.
+            brace_list![num(0)]
         } else {
             bail!("unsupported picture reference {reference}");
         };

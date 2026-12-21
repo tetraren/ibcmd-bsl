@@ -42,7 +42,44 @@ pub(super) fn build_metadata_command_reference_index_from_texts(
     for (file_name, reference) in found.into_iter().flatten() {
         index.insert(file_name, reference);
     }
+    index_external_table_command_owners(rows, &mut index);
     index
+}
+
+fn index_external_table_command_owners(
+    rows: &[MetadataTextRow],
+    index: &mut BTreeMap<String, MetadataCommandReference>,
+) {
+    use crate::metadata_model::external_data_source::{command_table_header, command_table_members};
+    let mut declared = BTreeMap::<String, Option<String>>::new();
+    for row in rows.iter().filter(|row| row.kind.as_deref() == Some("ExternalDataSource")) {
+        let Ok((uuid, name, members)) = command_table_members(row.text.as_bytes()) else { continue };
+        if !uuid.eq_ignore_ascii_case(&row.file_name) {
+            continue;
+        }
+        for table in members {
+            declared.entry(table.to_ascii_lowercase()).and_modify(|prior| *prior = None)
+                .or_insert_with(|| Some(name.clone()));
+        }
+    }
+    if declared.is_empty() {
+        return;
+    }
+    for row in rows {
+        let Some(Some(owner)) = declared.get(&row.file_name) else { continue };
+        let Ok((uuid, name, enabled)) = command_table_header(row.text.as_bytes()) else { continue };
+        if !uuid.eq_ignore_ascii_case(&row.file_name) {
+            continue;
+        }
+        index.insert(row.file_name.clone(), MetadataCommandReference {
+            kind: "ExternalDataSourceTable".to_string(),
+            name: format!("ExternalDataSource.{owner}.Table.{name}"),
+            use_standard_commands: enabled,
+            based_on_declared: None,
+            owners_declared: None,
+            recorder_subordinate: None,
+        });
+    }
 }
 
 /// The `<UseStandardCommands>` of a kind whose row the metadata model decodes,
@@ -55,6 +92,7 @@ pub(super) fn build_metadata_command_reference_index_from_texts(
 fn model_use_standard_commands(kind: &str, text: &str) -> Option<bool> {
     let row = crate::metadata_model::brace::parse_row(text.as_bytes()).ok()?;
     crate::metadata_model::simple::export::use_standard_commands(kind, &row)
+        .or_else(|| crate::metadata_model::registers::export::use_standard_commands(kind, &row))
 }
 
 /// The target's own `<UseStandardCommands>`, read through the same decoder and
@@ -80,19 +118,25 @@ fn model_use_standard_commands(kind: &str, text: &str) -> Option<bool> {
 /// with a `.StandardCommand.` anywhere in the platform's own trees, so reading
 /// the declaration can only remove synthesized names the platform never wrote.
 fn metadata_use_standard_commands(kind: &str, text: &str, header: &MetadataHeader) -> Option<bool> {
+    if kind == "ExchangePlan" {
+        return information_register_bool(parse_exchange_plan_owner_fields(text, header)?.get(13)?);
+    }
     if kind == "InformationRegister" {
         // Same slot `parse_information_register_owner_properties` already
         // reads for the register's own `InformationRegisters/<name>.xml`
-        // (`UseStandardCommands`, logical field 7). Confirmed missing here
-        // specifically on ERP УХ 3.2.12.6,
-        // `InformationRegisters/СоответствиеВнутригрупповыхПоказателей`
-        // (`UseStandardCommands=false`): every `Subsystems/.../Ext/
-        // CommandInterface.xml` referencing its `StandardCommand.OpenList`
-        // synthesized the name instead of keeping the platform's own
-        // `0:<uuid>` sentinel, because this function returned `None` (falling
-        // back to the default `true`) for every kind but `Catalog`.
-        let fields = parse_information_register_owner_fields(text, header)?;
-        return information_register_bool(fields.logical.get(7)?);
+        // (`UseStandardCommands`, logical field 7). Fall back to the shared
+        // register model decoder so older header revisions (e.g. rev 1 on
+        // rev-30 owners) still report `<UseStandardCommands>false` instead of
+        // defaulting to enabled.
+        if let Some(fields) = parse_information_register_owner_fields(text, header)
+            && let Some(value) = fields
+                .logical
+                .get(7)
+                .and_then(|field| information_register_bool(field))
+        {
+            return Some(value);
+        }
+        return model_use_standard_commands(kind, text);
     }
     if kind == "Report" {
         // Same slot `parse_report_properties_from_text` reads for the report's
@@ -167,6 +211,7 @@ fn metadata_based_on_declared(kind: &str, text: &str, header: &MetadataHeader) -
     let (family, slot) = match kind {
         "Catalog" => (owner_graph::OwnerGraphFamily::Catalog, 32),
         "Document" => (owner_graph::OwnerGraphFamily::Document, 22),
+        "BusinessProcess" => (owner_graph::OwnerGraphFamily::BusinessProcess, 15),
         _ => return None,
     };
     let mut diagnostic = None;
@@ -240,9 +285,17 @@ pub(super) struct MetadataTableStandardAttributes {
     /// Whether `<InformationRegisterPeriodicity>` is anything but
     /// `Nonperiodical`.
     periodical: Option<bool>,
+    /// Whether `<Posting>` on a `Document` is `Allow`.
+    posting: Option<bool>,
 }
 
 impl MetadataTableStandardAttributes {
+    /// An actual positive declaration, unlike the permissive unknown fallback
+    /// used when answering a dynamic list's standard-attribute universe.
+    pub(super) fn explicitly_hierarchical(&self) -> bool {
+        self.hierarchical == Some(true)
+    }
+
     /// Whether the table declares the standard attribute its family spells
     /// `english`. A name this index knows no property for is declared.
     pub(super) fn declares(&self, english: &str) -> bool {
@@ -255,6 +308,10 @@ impl MetadataTableStandardAttributes {
             "Period" => self.periodical != Some(false),
             _ => true,
         }
+    }
+
+    pub(super) fn declares_posting(&self) -> bool {
+        self.posting != Some(false)
     }
 }
 
@@ -345,6 +402,11 @@ pub(super) struct MetadataFieldDeclarationIndex {
     /// their owning table and folded field name. Password fields are excluded
     /// from a dynamic list's automatically available fields by the platform.
     password_fields: BTreeMap<String, BTreeSet<String>>,
+    /// Declared fields whose type cannot be used directly in a 1C query
+    /// `GROUP BY` / `СГРУППИРОВАТЬ ПО` clause (unlimited-length `xs:string`
+    /// with `Length=0` or `v8:ValueStorage`), keyed by owning table and folded
+    /// field name.
+    ungroupable_fields: BTreeMap<String, BTreeSet<String>>,
     common_attributes: BTreeMap<String, MetadataCommonAttributeContent>,
     /// Every constant the configuration declares, by its own uuid -- the id a
     /// form's use-always record spells.
@@ -407,6 +469,12 @@ impl MetadataFieldDeclarationIndex {
             .is_some_and(|fields| fields.contains(&field.to_lowercase()))
     }
 
+    pub(super) fn field_is_ungroupable(&self, table: &str, field: &str) -> bool {
+        self.ungroupable_fields
+            .get(table)
+            .is_some_and(|fields| fields.contains(&field.to_lowercase()))
+    }
+
     pub(super) fn declares_data_field(&self, table: &str, field: &str) -> Option<bool> {
         self.data_fields
             .get(table)
@@ -453,6 +521,33 @@ impl MetadataFieldDeclarationIndex {
         self.document_journal_documents.get(reference)
     }
 
+    /// Whether at least one registered document of `journal_ref` allows
+    /// posting (or the journal's registered documents are unknown/empty).
+    pub(super) fn journal_declares_posting(&self, journal_ref: &str) -> bool {
+        let Some(documents) = self.document_journal_documents.get(journal_ref) else {
+            return true;
+        };
+        if documents.is_empty() {
+            return true;
+        }
+        documents
+            .iter()
+            .any(|doc| self.table(doc).is_none_or(|t| t.declares_posting()))
+    }
+
+    pub(super) fn document_posting_allowed(&self, reference: &str) -> Option<bool> {
+        self.table(reference).and_then(|t| t.posting)
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_document_posting(mut self, reference: &str, allowed: bool) -> Self {
+        self.tables
+            .entry(reference.to_string())
+            .or_default()
+            .posting = Some(allowed);
+        self
+    }
+
     #[cfg(test)]
     pub(super) fn with_table(
         mut self,
@@ -489,6 +584,21 @@ impl MetadataFieldDeclarationIndex {
             .entry(table.to_string())
             .or_default()
             .insert(field.to_lowercase());
+        self
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_ungroupable_field(mut self, table: &str, field: &str) -> Self {
+        self.ungroupable_fields
+            .entry(table.to_string())
+            .or_default()
+            .insert(field.to_lowercase());
+        self
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_declared_table(mut self, table: &str) -> Self {
+        self.declared_tables.insert(table.to_lowercase());
         self
     }
 
@@ -541,6 +651,16 @@ impl MetadataTableStandardAttributes {
 
     pub(super) fn with_owners(mut self, owned: bool) -> Self {
         self.owned = Some(owned);
+        self
+    }
+
+    pub(super) fn with_posting(mut self, posting: bool) -> Self {
+        self.posting = Some(posting);
+        self
+    }
+
+    pub(super) fn with_periodical(mut self, periodical: bool) -> Self {
+        self.periodical = Some(periodical);
         self
     }
 }
@@ -632,6 +752,13 @@ pub(super) fn build_metadata_field_declaration_index_from_texts(
                 .or_default()
                 .insert(field);
         }
+        for (owner, field) in row.ungroupable_fields {
+            index
+                .ungroupable_fields
+                .entry(owner)
+                .or_default()
+                .insert(field);
+        }
     }
     index
 }
@@ -654,6 +781,8 @@ struct RowFieldDeclarations {
     declared: Option<RowFieldDeclaration>,
     /// (owning table, folded field name) of password-mode fields.
     password_fields: Vec<(String, String)>,
+    /// (owning table, folded field name) of unlimited-length / ValueStorage fields.
+    ungroupable_fields: Vec<(String, String)>,
 }
 
 enum RowFieldDeclaration {
@@ -672,6 +801,7 @@ fn field_declarations_of_row(
         field_types: Vec::new(),
         declared: None,
         password_fields: Vec::new(),
+        ungroupable_fields: Vec::new(),
     };
     // The type side of the same field names: for every top-level data field
     // that declares exactly one reference type, the object that type names.
@@ -698,6 +828,16 @@ fn field_declarations_of_row(
             type_index,
             builtin_type_reference,
         );
+        if value_types.iter().any(|value_type| match value_type {
+            ConstantValueType::String { length, .. } => length.unwrap_or(0) == 0,
+            ConstantValueType::Reference { reference } => reference == "v8:ValueStorage",
+            _ => false,
+        }) {
+            out.ungroupable_fields.push((
+                format!("{}.{}", parts[0], parts[1]),
+                parts[3].to_lowercase(),
+            ));
+        }
         let [
             ConstantValueType::Reference {
                 reference: type_reference,
@@ -723,6 +863,9 @@ fn field_declarations_of_row(
     out.declared = match kind {
         "Catalog" => catalog_declared_standard_attributes(&row.text, header).map(|declared| {
             RowFieldDeclaration::Table(format!("Catalog.{}", header.name), declared)
+        }),
+        "Document" => document_declared_standard_attributes(&row.text, header).map(|declared| {
+            RowFieldDeclaration::Table(format!("Document.{}", header.name), declared)
         }),
         "InformationRegister" => {
             information_register_declared_standard_attributes(&row.text, header).map(|declared| {
@@ -859,6 +1002,32 @@ fn catalog_declared_standard_attributes(
         )
         .map(|hierarchy_type| hierarchy_type == "HierarchyFoldersAndItems"),
         periodical: None,
+        posting: None,
+    })
+}
+
+/// Document properties read off the very slot
+/// `parse_document_properties_from_text` reads (`19` = Posting).
+fn document_declared_standard_attributes(
+    text: &str,
+    header: &MetadataHeader,
+) -> Option<MetadataTableStandardAttributes> {
+    let mut diagnostic = None;
+    let graph = decode_owner_graph_for_family_parser(
+        owner_graph::OwnerGraphFamily::Document,
+        text,
+        header,
+        &mut diagnostic,
+    )?;
+    let fields = &graph.owner_fields;
+    let posting = match fields.get(19)?.trim() {
+        "0" => Some(true),
+        "1" => Some(false),
+        _ => None,
+    };
+    Some(MetadataTableStandardAttributes {
+        posting,
+        ..MetadataTableStandardAttributes::default()
     })
 }
 
@@ -883,15 +1052,42 @@ fn information_register_declared_standard_attributes(
 /// `metadata_builtin_type_reference` names.
 const VALUE_STORAGE_TYPE_UUID: &str = "e199ca70-93cf-46ce-a54b-6edc88c3a296";
 
-/// The constant's own always-used flag and value type, off the same `{16,…}`
-/// owner record `parse_constant_properties_from_text` reads every exported
-/// constant property from -- slot 11 there, between the default form of slot 10
-/// and the data history of slot 12.
+/// Slot 11 is the declaration on every supported owner. The old header
+/// uses {0,0,uuid} rather than {1,0,uuid}. Follow the typed header so a
+/// quoted reference elsewhere in a row cannot supply the constant's identity.
 fn constant_declared_use_always(text: &str, uuid: &str) -> Option<MetadataConstantDeclaration> {
-    let marker = format!("{{1,0,{uuid}}}");
-    let marker_start = text.find(&marker)?;
-    let owner_start = text[..marker_start].rfind("{16,")?;
-    let owner_fields = split_1c_braced_fields(text, owner_start)?;
+    let outer = split_1c_braced_fields(text, text.find('{')?)?;
+    if outer.len() != 3 || outer[0].trim() != "1" || outer[2].trim() != "0" {
+        return None;
+    }
+    fn parts(v: &str) -> Option<Vec<&str>> { split_1c_braced_fields(v.trim(), 0) }
+    let owner_fields = parts(outer[1])?;
+    if !matches!(
+        (owner_fields.first()?.trim(), owner_fields.len()),
+        ("14", 12) | ("15", 15) | ("16", 17)
+    ) {
+        return None;
+    }
+    let detail_fields = parts(owner_fields[1])?;
+    match (detail_fields.first()?.trim(), detail_fields.len()) {
+        ("25", 21) if owner_fields[0].trim() == "14" => {}
+        ("27", 23) => {}
+        _ => return None,
+    }
+    let typed = parts(detail_fields[1])?;
+    if typed.len() != 3 || typed[0].trim() != "2" {
+        return None;
+    }
+    let header = parts(typed[1])?;
+    let identity = parts(header.get(1)?)?;
+    if !matches!(header.first()?.trim(), "0" | "1" | "2" | "3")
+        || identity.len() != 3
+        || !matches!(identity[0].trim(), "0" | "1")
+        || identity[1].trim() != "0"
+        || !identity[2].trim().eq_ignore_ascii_case(uuid)
+    {
+        return None;
+    }
     let always_used = match owner_fields.get(11)?.trim() {
         "0" => false,
         "1" => true,
@@ -899,7 +1095,6 @@ fn constant_declared_use_always(text: &str, uuid: &str) -> Option<MetadataConsta
         // of the index and its use-always record is written exactly as stored.
         _ => return None,
     };
-    let detail_fields = split_1c_braced_fields(owner_fields.get(1)?, 0)?;
     let value_storage = constant_declared_pattern_type_uuid(detail_fields.get(1).copied())
         .is_some_and(|type_uuid| type_uuid == VALUE_STORAGE_TYPE_UUID);
     Some(MetadataConstantDeclaration {
@@ -2768,10 +2963,10 @@ pub(super) fn build_information_register_master_dimension_index_from_texts(
 fn information_register_master_dimension_entry(
     row: &MetadataTextRow,
     declared_dimensions: &std::collections::HashMap<&str, usize>,
-    type_index: &BTreeMap<String, String>,
+    _type_index: &BTreeMap<String, String>,
     object_refs: &BTreeMap<String, String>,
-    form_refs: &BTreeMap<String, FormSourceReference>,
-    preserve_raw_data_paths: bool,
+    _form_refs: &BTreeMap<String, FormSourceReference>,
+    _preserve_raw_data_paths: bool,
 ) -> Option<(String, Vec<String>)> {
     {
         let (Some("InformationRegister"), Some(register)) =
@@ -2799,22 +2994,14 @@ fn information_register_master_dimension_entry(
             if !declared_dimension {
                 continue;
             }
-            let Some((_, properties)) = parse_information_register_child_payload(
-                &row.text,
-                marker_start,
-                &field,
-                &register.name,
-                "Dimension",
-                type_index,
-                object_refs,
-                form_refs,
-                preserve_raw_data_paths,
-            ) else {
+            let Some(master) =
+                parse_information_register_dimension_master_flag(&row.text, marker_start, &field)
+            else {
                 dimension_scan.push(None);
                 continue;
             };
             decoded_dimensions += 1;
-            dimension_scan.push(Some((field.name, properties.master == Some(true))));
+            dimension_scan.push(Some((field.name, master)));
         }
         // An empty vector is a decoded declaration too: it proves the register
         // has no master dimensions. It is inserted only when every dimension
@@ -4012,6 +4199,10 @@ pub(super) fn extract_configuration_source_xml(
                 &mut properties.default_report_settings_form,
             ),
             (
+                policy.default_dynamic_list_settings_form_tuple_field(),
+                &mut properties.default_dynamic_list_settings_form,
+            ),
+            (
                 policy.default_search_form_tuple_field(),
                 &mut properties.default_search_form,
             ),
@@ -4242,6 +4433,7 @@ pub(super) fn parse_configuration_properties_from_text(
         default_report_form: None,
         default_report_variant_form: None,
         default_report_settings_form: None,
+        default_dynamic_list_settings_form: None,
         default_search_form: None,
         default_constants_form: None,
         used_mobile_application_functionalities: Vec::new(),

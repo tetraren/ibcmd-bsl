@@ -282,6 +282,7 @@ fn a_drawing_writes_no_empty_detail_parameter() {
         &["{{0,31},5,1,20,24,6,1,20,88,70,1,1,1,0}"],
         &BTreeMap::new(),
     )
+    .unwrap()
     .into_iter()
     .next()
     .expect("drawing");
@@ -402,6 +403,9 @@ fn a_single_row_table_has_no_select_all() {
         list_without_main_table: false,
         single_row: true,
         main_table_family: None,
+        main_table: None,
+        choice_mode: None,
+        unbound: false,
     };
     let multi = FormTableCommandOwnership {
         single_row: false,
@@ -411,17 +415,20 @@ fn a_single_row_table_has_no_select_all() {
     assert!(!form_table_owns_button_standard_command(
         "SelectAll",
         select_all,
-        &single
+        &single,
+        None,
     ));
     assert!(form_table_owns_button_standard_command(
         "SelectAll",
         select_all,
-        &multi
+        &multi,
+        None,
     ));
     assert!(form_table_owns_button_standard_command(
         "CopyToClipboard",
         "00000000-0000-0000-0000-000000000001",
-        &single
+        &single,
+        None,
     ));
 }
 
@@ -528,4 +535,193 @@ fn a_compact_bag_group_reads_popup_behavior() {
     assert_eq!(item.behavior, Some("PopUp"));
     let xml = format_form_child_items_xml(&[item], 1);
     assert!(xml.contains("<Behavior>PopUp</Behavior>"), "{xml}");
+}
+
+#[test]
+fn unbound_table_declines_row_editing_commands() {
+    let unbound = FormTableCommandOwnership {
+        excluded_commands: Vec::new(),
+        row_set_unchangeable: false,
+        list_without_main_table: false,
+        single_row: false,
+        main_table_family: None,
+        main_table: None,
+        choice_mode: None,
+        unbound: true,
+    };
+    let bound = FormTableCommandOwnership {
+        unbound: false,
+        ..unbound.clone()
+    };
+    for (cmd, uuid) in [
+        ("Add", "b0016a68-866a-43e8-8f8a-746809823c95"),
+        ("Change", "b41f5bbc-d13b-4c69-8e97-04a9881c08d3"),
+        ("Delete", "8d772f97-c0ef-47c0-9cb0-efea28c61341"),
+        ("EndEdit", "9ef79140-4d03-411f-a316-5d97937df96b"),
+    ] {
+        assert!(
+            !form_table_owns_button_standard_command(cmd, uuid, &unbound, None),
+            "unbound table must not own {cmd}"
+        );
+        assert!(
+            form_table_owns_button_standard_command(cmd, uuid, &bound, None),
+            "bound table must keep {cmd}"
+        );
+    }
+}
+
+#[test]
+fn tabular_section_item_rooted_minus_two_resolves_line_number() {
+    let mut table_name_by_id = BTreeMap::new();
+    table_name_by_id.insert("21".to_string(), "ОсновныеСредства".to_string());
+    let mut owner_scoped = FormOwnerScopedBindingIndexes::default();
+    owner_scoped.table_root.insert(
+        "21".to_string(),
+        FormTableChainRoot {
+            attribute_id: "1".to_string(),
+            attribute_path: "Объект.ОсновныеСредства".to_string(),
+            metadata_reference: Some(
+                "Document.ПринятиеКУчетуОС.TabularSection.ОсновныеСредства".to_string(),
+            ),
+        },
+    );
+    let binding = "{2,{21,02023637-7868-4a5f-8576-835a76e0c9ba},{-2}}";
+    assert_eq!(
+        resolve_form_item_rooted_tabular_section_standard_attribute_path(
+            binding,
+            &table_name_by_id,
+            &owner_scoped,
+        )
+        .as_deref(),
+        Some("Items.ОсновныеСредства.CurrentData.LineNumber")
+    );
+}
+
+#[test]
+fn help_links_skip_html_comments_and_order_root_namespaces() {
+    let mut refs = BTreeMap::new();
+    let target = "11111111-2222-3333-4444-555555555555";
+    refs.insert(target.to_string(), "Catalog.Sample".to_string());
+
+    let html = format!(
+        "<!DOCTYPE html><html xmlns:v=\"urn:v\" xmlns:o=\"urn:o\"><body>\
+         <A href=\"../id{target}/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee#sec\">Live</A>\
+         <a title=\"a>b\" href=\"../id{target}/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee\">Quoted</a>\
+         <!-- <A href=\"../id{target}/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee\">Commented</A> -->\
+         <div xmlns:v=\"urn:v\" xmlns:o=\"urn:o\">Nested</div>\
+         </body></html>"
+    );
+    let out = String::from_utf8(rewrite_help_links(html.as_bytes(), &refs)).unwrap();
+    assert!(
+        out.contains("<html xmlns:o=\"urn:o\" xmlns:v=\"urn:v\">"),
+        "{out}"
+    );
+    assert!(out.contains("<A href=\"Catalog.Sample/Help#sec\">Live</A>"), "{out}");
+    assert!(
+        out.contains("<a title=\"a>b\" href=\"Catalog.Sample/Help\">Quoted</a>"),
+        "{out}"
+    );
+    assert!(
+        out.contains(&format!(
+            "<!-- <A href=\"../id{target}/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee\">Commented</A> -->"
+        )),
+        "{out}"
+    );
+    // Nested non-root element keeps its original attribute order.
+    assert!(
+        out.contains("<div xmlns:v=\"urn:v\" xmlns:o=\"urn:o\">Nested</div>"),
+        "{out}"
+    );
+
+    // Mixed attributes on <html> are left untouched.
+    let mixed = "<html lang=\"ru\" xmlns:v=\"urn:v\" xmlns:o=\"urn:o\"><body></body></html>";
+    let mixed_out = String::from_utf8(rewrite_help_links(mixed.as_bytes(), &refs)).unwrap();
+    assert_eq!(mixed_out, mixed);
+
+    // Unclosed HTML comment suppresses anchor rewrite to EOF.
+    let unclosed = format!(
+        "<html><body><!-- <a href=\"../id{target}/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee\">X</a>"
+    );
+    let unclosed_out = String::from_utf8(rewrite_help_links(unclosed.as_bytes(), &refs)).unwrap();
+    assert_eq!(unclosed_out, unclosed);
+}
+
+#[test]
+fn document_register_records_aggregate_resource_respects_scope() {
+    let reg_uuid = "7a73a531-38df-4d64-adc7-f43448353dc3";
+    let res_uuid = "7d6da004-0132-4d82-bebe-8cf7df495d01";
+    let alien_uuid = "8d6da004-0132-4d82-bebe-8cf7df495d02";
+    let dim_uuid = "9d6da004-0132-4d82-bebe-8cf7df495d03";
+    let mut object_refs = BTreeMap::new();
+    object_refs.insert(reg_uuid.to_string(), "AccountingRegister.Main".to_string());
+    object_refs.insert(
+        res_uuid.to_string(),
+        "AccountingRegister.Main.Resource.Amount".to_string(),
+    );
+    object_refs.insert(
+        alien_uuid.to_string(),
+        "AccountingRegister.Other.Resource.Amount".to_string(),
+    );
+    object_refs.insert(
+        dim_uuid.to_string(),
+        "AccountingRegister.Main.Dimension.Org".to_string(),
+    );
+    let mut owners = BTreeMap::new();
+    owners.insert(
+        "1".to_string(),
+        FormAttributeMetadataOwner::for_single_type_test("Объект", "cfg:DocumentObject.Sample"),
+    );
+    let field = format!("{{4,{{1}},{{-8}},{{0,{reg_uuid}}},{{101000000,{res_uuid}}}}}");
+    assert_eq!(
+        resolve_form_document_register_records_data_path(&field, true, &owners, &object_refs)
+            .as_deref(),
+        Some("Объект.RegisterRecords.Main.TotalAmount")
+    );
+    assert_eq!(
+        resolve_form_document_register_records_data_path(&field, false, &owners, &object_refs)
+            .as_deref(),
+        Some("Объект.RegisterRecords.Main.Amount")
+    );
+    let alien_field = format!("{{4,{{1}},{{-8}},{{0,{reg_uuid}}},{{101000000,{alien_uuid}}}}}");
+    assert_eq!(
+        resolve_form_document_register_records_data_path(&alien_field, true, &owners, &object_refs),
+        None
+    );
+    let dim_field = format!("{{4,{{1}},{{-8}},{{0,{reg_uuid}}},{{101000000,{dim_uuid}}}}}");
+    assert_eq!(
+        resolve_form_document_register_records_data_path(&dim_field, true, &owners, &object_refs),
+        None
+    );
+}
+
+#[test]
+fn standard_beginning_date_member_lookup_and_legacy_chart_rectangle_rounding() {
+    assert_eq!(form_standard_beginning_date_member_name("0"), Some("Variant"));
+    assert_eq!(form_standard_beginning_date_member_name("1"), Some("Date"));
+    assert_eq!(form_standard_beginning_date_member_name("2"), None);
+
+    assert_eq!(
+        super::moxel::format_legacy_moxel_chart_rectangle_decimal("8.318042813455651e-1")
+            .as_deref(),
+        Some("0.831804281345565")
+    );
+    assert_eq!(
+        super::moxel::format_legacy_moxel_chart_rectangle_decimal("4.05982905982906e-2")
+            .as_deref(),
+        Some("0.0405982905982906")
+    );
+    assert_eq!(
+        super::moxel::format_legacy_moxel_chart_rectangle_decimal("0").as_deref(),
+        Some("0")
+    );
+}
+
+#[test]
+fn document_posting_allowed_reads_table_declarations() {
+    let idx = MetadataFieldDeclarationIndex::default()
+        .with_document_posting("Document.DenyDoc", false)
+        .with_document_posting("Document.AllowDoc", true);
+    assert_eq!(idx.document_posting_allowed("Document.DenyDoc"), Some(false));
+    assert_eq!(idx.document_posting_allowed("Document.AllowDoc"), Some(true));
+    assert_eq!(idx.document_posting_allowed("Document.UnknownDoc"), None);
 }

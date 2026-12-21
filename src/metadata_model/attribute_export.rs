@@ -104,6 +104,66 @@ pub(crate) fn choice_parameters_element(
 // ---------------------------------------------------------------------------
 // The attribute body.
 
+/// Returns `true` when every leaf of a non-empty `{"Pattern", ...}` is
+/// proven not to admit `xs:string` (numeric, boolean, date, or a concrete
+/// metadata reference). Defined types, type sets, `xs:string`, and unknown
+/// UUIDs conservatively return `false`.
+fn pattern_excludes_string(type_pattern: &Brace, names: &NameIndex) -> bool {
+    let Some(items) = type_pattern.as_list() else {
+        return false;
+    };
+    if items.len() < 2 || items[0].as_str() != Some("Pattern") {
+        return false;
+    }
+    items[1..].iter().all(|leaf| match leaf.as_list() {
+        Some([code, _, _, _]) if code.as_str() == Some("N") => true,
+        Some([code]) if code.as_str() == Some("B") => true,
+        Some([code, ..]) if code.as_str() == Some("D") => true,
+        Some([code, id]) if code.as_str() == Some("#") => {
+            let Ok(uuid) = atom(id) else {
+                return false;
+            };
+            names.type_name(uuid).is_some_and(|name| {
+                matches!(
+                    name.split('.').next(),
+                    Some(
+                        "CatalogRef"
+                            | "DocumentRef"
+                            | "EnumRef"
+                            | "ChartOfAccountsRef"
+                            | "ChartOfCharacteristicTypesRef"
+                            | "ChartOfCalculationTypesRef"
+                            | "ExchangePlanRef"
+                            | "BusinessProcessRef"
+                            | "BusinessProcessRoutePointRef"
+                            | "TaskRef"
+                    )
+                )
+            })
+        }
+        _ => false,
+    })
+}
+
+/// Native projects an old empty-string default on an attribute whose declared
+/// type excludes `xs:string` (numeric, boolean, date, or concrete metadata
+/// reference) to `xsi:nil="true"`. Defined types, string unions, and explicit
+/// values stay on the ordinary typed-value reader.
+fn attribute_fill_value_element(
+    value: &Brace,
+    type_pattern: &Brace,
+    names: &NameIndex,
+) -> Result<Element> {
+    let empty_string = matches!(
+        value.as_list(),
+        Some([tag, value]) if tag.as_str() == Some("S") && value.as_str() == Some("")
+    );
+    if empty_string && pattern_excludes_string(type_pattern, names) {
+        return Ok(el("FillValue").attr("nil", "true"));
+    }
+    value_element("FillValue", value, names)
+}
+
 /// The uuid of an attribute body `{27,{2,<md base>,<pattern>},...}`.
 pub(crate) fn attribute_header(body: &Brace) -> Result<Header> {
     let slots = list(body)?;
@@ -112,6 +172,28 @@ pub(crate) fn attribute_header(body: &Brace) -> Result<Header> {
     }
     let typed = list(item(slots, 1)?)?;
     header(item(typed, 1)?)
+}
+
+/// Extract only identity from the historical 25/21 form. This does not
+/// accept its properties for the modern attribute decoder.
+pub(crate) fn attribute_header_for_index(body: &Brace) -> Result<Header> {
+    let slots = list(body)?;
+    if atom(item(slots, 0)?)? != "25" {
+        return attribute_header(body);
+    }
+    let typed = list(item(slots, 1)?)?;
+    if slots.len() != 21 || typed.len() != 3 || atom(item(typed, 0)?)? != "2" {
+        bail!("invalid legacy attribute header envelope");
+    }
+    let pattern = list(item(typed, 2)?)?;
+    if string(item(pattern, 0)?)? != "Pattern" {
+        bail!("invalid legacy attribute type pattern");
+    }
+    let result = header(item(typed, 1)?)?;
+    if result.name.is_empty() || uuid::Uuid::parse_str(&result.uuid)?.is_nil() {
+        bail!("invalid legacy attribute identity");
+    }
+    Ok(result)
 }
 
 /// The `<Properties>` children of an attribute body, in XML order: the
@@ -150,7 +232,7 @@ pub(crate) fn attribute_properties(
     if with_fill {
         properties = properties
             .child(leaf("FillFromFillingValue", bool_text(&slots[20])?))
-            .child(value_element("FillValue", &slots[19], names)?);
+            .child(attribute_fill_value_element(&slots[19], item(typed, 2)?, names)?);
     }
     properties = properties
         .child(leaf("FillChecking", code_text(&slots[13], FILL_CHECKING)?))
@@ -298,7 +380,7 @@ pub(crate) fn attribute_elements(
             "FillFromFillingValue",
             leaf("FillFromFillingValue", bool_text(&slots[20])?),
         ),
-        ("FillValue", value_element("FillValue", &slots[19], names)?),
+        ("FillValue", attribute_fill_value_element(&slots[19], item(typed, 2)?, names)?),
         (
             "FillChecking",
             leaf("FillChecking", code_text(&slots[13], FILL_CHECKING)?),
@@ -361,4 +443,47 @@ pub(crate) fn typed_header_elements(node: &Brace, names: &NameIndex) -> Result<(
         header(item(typed, 1)?)?,
         type_element("Type", item(typed, 2)?, names)?,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::metadata_model::brace::parse_row;
+
+    #[test]
+    fn legacy_index_reads_only_checked_identity_not_modern_properties() {
+        let ident = "cf450208-3f39-4d58-aad5-a419852936c4";
+        let record = |tag: u8, len: usize, typed: u8| {
+            let suffix = ",0".repeat(len - 2);
+            let text = format!(r#"{{{tag},{{{typed},{{3,{{1,0,{ident}}},"Key",{{1,0}},""}},{{"Pattern",{{"B"}}}}}}{suffix}}}"#);
+            parse_row(text.as_bytes()).unwrap()
+        };
+        let old = record(25, 21, 2);
+        let id = attribute_header_for_index(&old).unwrap();
+        assert_eq!((id.uuid.as_str(), id.name.as_str()), (ident, "Key"));
+        assert!(attribute_header(&old).is_err());
+        assert!(attribute_header_for_index(&record(25, 20, 2)).is_err());
+        assert!(attribute_header_for_index(&record(25, 21, 3)).is_err());
+        assert!(attribute_header_for_index(&record(24, 21, 2)).is_err());
+        assert_eq!(attribute_header_for_index(&record(27, 23, 2)).unwrap().uuid, ident);
+    }
+
+    #[test]
+    fn legacy_empty_fill_is_nil_for_an_exclusively_numeric_or_boolean_pattern() {
+        let names = NameIndex::default();
+        for (pattern, value, nil) in [
+            (r#"{"Pattern",{"N",10,0,0}}"#, r#"{"S",""}"#, true),
+            (r#"{"Pattern",{"B"}}"#, r#"{"S",""}"#, true),
+            (r#"{"Pattern",{"B"},{"S"}}"#, r#"{"S",""}"#, false),
+            (r#"{"Pattern",{"B"}}"#, r#"{"B",0}"#, false),
+            (r#"{"Pattern",{"N",10,0,0},{"S"}}"#, r#"{"S",""}"#, false),
+            (r#"{"Pattern",{"S"}}"#, r#"{"S",""}"#, false),
+            (r#"{"Pattern",{"N",10,0,0}}"#, r#"{"S","literal"}"#, false),
+        ] {
+            let actual = attribute_fill_value_element(
+                &parse_row(value.as_bytes()).unwrap(), &parse_row(pattern.as_bytes()).unwrap(), &names,
+            ).unwrap();
+            assert_eq!(actual.is_nil(), nil, "{pattern} {value}");
+        }
+    }
 }

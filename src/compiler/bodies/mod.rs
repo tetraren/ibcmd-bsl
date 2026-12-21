@@ -14,6 +14,7 @@ pub mod form;
 pub mod form_chart;
 pub mod form_native;
 pub mod form_planner;
+pub(crate) mod form_wire_profile;
 pub mod interface_assets;
 pub mod mxl;
 pub(crate) mod mxl_native;

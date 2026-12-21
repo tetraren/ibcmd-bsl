@@ -4,7 +4,7 @@
 //! what a `.cf` element holds, so the rows become the container's entries as
 //! they are.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use anyhow::{Result, bail};
@@ -21,7 +21,21 @@ pub fn base_free_entries(
     root: &Path,
     source_version: InfobaseConfigSourceVersion,
 ) -> Result<BTreeMap<String, Vec<u8>>> {
-    let stage = super::empty_stage::prepare_empty_stage(root, Some(source_version.as_str()))?;
+    base_free_entries_for(root, source_version, None, &BTreeSet::new())
+}
+
+fn base_free_entries_for(
+    root: &Path,
+    source_version: InfobaseConfigSourceVersion,
+    plan: Option<&crate::format_resolver::FormatPlan>,
+    deferred: &BTreeSet<String>,
+) -> Result<BTreeMap<String, Vec<u8>>> {
+    let stage = super::empty_stage::prepare_empty_stage_with_deferred_parents(
+        root,
+        Some(source_version.as_str()),
+        plan,
+        deferred,
+    )?;
     let failures = stage.failures().collect::<Vec<_>>();
     if !failures.is_empty() {
         let shown = failures
@@ -66,10 +80,31 @@ pub fn base_free_patch(
     root: &Path,
     source_version: InfobaseConfigSourceVersion,
 ) -> Result<(StoragePatch, usize)> {
+    base_free_patch_for(root, source_version, None)
+}
+
+pub(crate) fn base_free_patch_for(
+    root: &Path,
+    source_version: InfobaseConfigSourceVersion,
+    plan: Option<&crate::format_resolver::FormatPlan>,
+) -> Result<(StoragePatch, usize)> {
+    base_free_patch_with_deferred_parents(root, source_version, plan, &BTreeSet::new())
+}
+
+pub(crate) fn base_free_patch_with_deferred_parents(
+    root: &Path,
+    source_version: InfobaseConfigSourceVersion,
+    plan: Option<&crate::format_resolver::FormatPlan>,
+    deferred: &BTreeSet<String>,
+) -> Result<(StoragePatch, usize)> {
     #[cfg(not(feature = "platform-oracle"))]
-    let entries = base_free_entries(root, source_version)?;
+    let entries = base_free_entries_for(root, source_version, plan, deferred)?;
     #[cfg(feature = "platform-oracle")]
-    let entries = research_entries(root, source_version)?;
+    let entries = if plan.is_some() || !deferred.is_empty() {
+        base_free_entries_for(root, source_version, plan, deferred)?
+    } else {
+        research_entries(root, source_version)?
+    };
     let total: usize = entries.values().map(Vec::len).sum();
     let mut patch = Vec::with_capacity(entries.len());
     for (name, bytes) in entries {
@@ -90,6 +125,40 @@ pub fn base_free_patch(
         StoragePatch::with_retained_byte_limit(patch, budget)?,
         total,
     ))
+}
+
+/// Validate the named XML input and give the file-backed publisher only the
+/// checked ordinary source footprint. Vendor CFs are bounded separately and
+/// cannot enlarge the ordinary compiler's decoded budget.
+pub(crate) fn scan_file_backed_xml_source(
+    root: &Path,
+    parents: &super::parent_configuration_spool::DeferredVendorParents,
+) -> Result<(ibcmd_xml::source_tree::SourceInventory, u64)> {
+    use ibcmd_xml::source_tree::{
+        MAX_SOURCE_DEPTH, MAX_SOURCE_DIRECTORIES, MAX_SOURCE_FILES, MAX_SOURCE_FILE_BYTES,
+        MAX_SOURCE_RETAINED_BYTES, ReaderLimits, SourceInventory,
+    };
+    let owned = parents.inventory_lengths()?;
+    let parent_bytes = owned
+        .values()
+        .try_fold(0_usize, |sum, n| sum.checked_add(*n))
+        .ok_or_else(|| anyhow::anyhow!("validated vendor parent source byte total overflow"))?;
+    let inventory = SourceInventory::scan_with_owned_parent_lengths(
+        root,
+        ReaderLimits {
+            files: MAX_SOURCE_FILES,
+            directories: MAX_SOURCE_DIRECTORIES,
+            depth: MAX_SOURCE_DEPTH,
+            asset_bytes: MAX_SOURCE_FILE_BYTES,
+            total_bytes: MAX_SOURCE_RETAINED_BYTES,
+        },
+        owned,
+    )?;
+    let ordinary = inventory
+        .bytes
+        .checked_sub(parent_bytes)
+        .ok_or_else(|| anyhow::anyhow!("validated vendor parents exceed source inventory"))?;
+    Ok((inventory, u64::try_from(ordinary)?))
 }
 
 /// Entry substitution is an oracle diagnostic, excluded from portable builds.

@@ -11,17 +11,18 @@
 
 use std::collections::BTreeSet;
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{anyhow, bail, Result};
 
 use super::{
-    ConfigurationShape, DESIGN_TIME_REFERENCE_CLASS_ID, FUNCTIONALITIES, SECTIONS,
-    SHARE_REQUEST_TYPE_CLASS_ID, USE_PURPOSE_CLASS_ID, Wrapper, permission_flags, permission_table,
-    permissions_of,
+    permission_flags, permission_table, permissions_of, ConfigurationShape, Wrapper,
+    DESIGN_TIME_REFERENCE_CLASS_ID, FUNCTIONALITIES, MODERN_FORM_REFERENCES, SECTIONS,
+    SHARE_REQUEST_TYPE_CLASS_ID,
+    USE_PURPOSE_CLASS_ID,
 };
-use crate::metadata_model::brace::{Brace, NIL_UUID, serialize};
+use crate::metadata_model::brace::{serialize, Brace, NIL_UUID};
 use crate::metadata_model::export::values::{header, localized_element, reference_name};
 use crate::metadata_model::export::{
-    Build, ExportContext, ObjectNames, atom, el, item, leaf, list, number, short, string, xml_text,
+    atom, el, item, leaf, list, number, short, string, xml_text, Build, ExportContext, ObjectNames,
 };
 use crate::metadata_model::xml::Element;
 
@@ -33,7 +34,7 @@ struct RootRow<'a> {
     contained: Vec<(&'static str, String)>,
     /// `<DefaultConstantsForm>` uuid stored beside the directory section's identity.
     default_constants_form: String,
-    /// (kind, uuids) of every non-empty slot, in stored order.
+    /// (kind, uuids) of every declared XML family, including empty slots, in stored order.
     objects: Vec<(&'static str, Vec<String>)>,
     tuple: &'a [Brace],
     shape: ConfigurationShape,
@@ -161,13 +162,11 @@ fn read_row(row: &Brace) -> Result<RootRow<'_>> {
                 .iter()
                 .find(|candidate| candidate.class_id == class_id)
                 .ok_or_else(|| anyhow!("section {index} has an unknown slot {class_id}"))?;
-            if uuids.is_empty() {
-                continue;
+            if let Some(kind) = known.kind {
+                objects.push((kind, uuids));
+            } else if !uuids.is_empty() {
+                bail!("slot {class_id}, which no XML kind fills, lists objects");
             }
-            let kind = known.kind.ok_or_else(|| {
-                anyhow!("slot {class_id}, which no XML kind fills, lists objects")
-            })?;
-            objects.push((kind, uuids));
         }
     }
     let tuple = tuple.ok_or_else(|| anyhow!("the Configuration row has no properties"))?;
@@ -244,6 +243,20 @@ pub fn top_level_objects(row: &Brace) -> Result<Vec<(String, String)>> {
         .into_iter()
         .flat_map(|(kind, uuids)| uuids.into_iter().map(move |uuid| (kind.to_string(), uuid)))
         .collect())
+}
+
+/// A declared root family is distinguishable from an absent or ambiguous slot.
+pub(crate) fn declared_family(row: &Brace, kind: &str) -> Result<Option<Vec<String>>> {
+    let row = read_row(row)?;
+    let mut families = row
+        .objects
+        .into_iter()
+        .filter_map(|(name, uuids)| (name == kind).then_some(uuids));
+    let members = families.next();
+    if families.next().is_some() {
+        bail!("two configuration slots declare {kind}");
+    }
+    Ok(members)
 }
 
 /// What the Configuration row contributes to a name index: itself (under
@@ -348,6 +361,9 @@ fn child_objects(row: &RootRow<'_>, context: &ExportContext) -> Result<Element> 
     let mut groups = Vec::with_capacity(row.objects.len());
     let mut seen = BTreeSet::new();
     for (kind, uuids) in &row.objects {
+        if uuids.is_empty() {
+            continue;
+        }
         let (order, _) = ibcmd_schema::configuration_root::child_xml_kind(kind)
             .ok_or_else(|| anyhow!("no corpus shows where {kind} objects are listed"))?;
         if !seen.insert(*kind) {
@@ -404,15 +420,9 @@ pub(crate) fn decode(row: &Brace, context: &ExportContext) -> Result<Element> {
         (20, "{0,0}"),
         (27, "{0,0}"),
         (34, nil),
-        (35, nil),
-        (42, "\"\""),
         (44, "1"),
         (45, "0"),
-        (46, nil),
-        (47, nil),
-        (48, nil),
         (49, "1"),
-        (50, nil),
         (52, "{0,0}"),
         (54, "{0}"),
         (55, nil),
@@ -422,6 +432,16 @@ pub(crate) fn decode(row: &Brace, context: &ExportContext) -> Result<Element> {
     ] {
         expect(t, index, expected)?;
     }
+    let name_prefix_slot = if shape == ConfigurationShape::V67 {
+        expect(t, 42, "\"\"")?;
+        for (_, slot) in MODERN_FORM_REFERENCES {
+            expect(t, slot, nil)?;
+        }
+        2
+    } else {
+        expect(t, 2, "\"\"")?;
+        42
+    };
     match shape {
         ConfigurationShape::V67 => {}
         ConfigurationShape::V68 => expect(t, 60, "1")?,
@@ -456,9 +476,12 @@ pub(crate) fn decode(row: &Brace, context: &ExportContext) -> Result<Element> {
     // `ConfigurationExtensionCompatibilityMode`.
     let compat_26 = packed(t, 26)?;
     let compat_43 = packed(t, 43)?;
-    let staged = compat_43 > compat_26
+    // XML imported on 8.5.1.1343 at compatibility 8.3.27 carries a V76
+    // tuple with 80327 / 80501, even for a nonempty form reference.
+    let staged = (compat_43 > compat_26
         && shape == ConfigurationShape::V68
-        && own_shape >= ConfigurationShape::V68;
+        && own_shape >= ConfigurationShape::V68)
+        || (shape == ConfigurationShape::V76 && (compat_26, compat_43) == (80327, 80501));
     if compat_26 != compat_43 && !staged {
         bail!(
             "Configuration fields 26 and 43 hold {compat_26} and {compat_43}; no corpus shows which one the platform prints"
@@ -471,12 +494,15 @@ pub(crate) fn decode(row: &Brace, context: &ExportContext) -> Result<Element> {
         );
     }
     let compatibility = version_text(compat_26);
-    // The extension compatibility the platform prints: its own edition for
-    // an older tuple and for ordinary V76; preserve the staged V68 rule.
-    let extension_compatibility = if shape < own_shape || shape == ConfigurationShape::V76 {
-        // Ordinary V76 at stored 80327/80327 still prints 80501 when read
-        // by 8.5 (native 8.5.1.1529). The reader edition is independent of
-        // the stored compatibility used by the inverse compiler.
+    // The extension compatibility the reader prints is not necessarily a
+    // stored slot. Native 8.3.27.2490 prints its edition for every measured
+    // V68 root, including 80321/80321 (exchange plan upgrade), 80321/80324
+    // (config_compat/c21_e24), and 80324/80324 (fresh import). Ordinary
+    // V76 at stored 80327/80327 similarly prints 80501 on 8.5.1.1529.
+    let extension_compatibility = if shape < own_shape
+        || shape == ConfigurationShape::V76
+        || (shape == ConfigurationShape::V68 && platform.release() == [8, 3, 27])
+    {
         platform.compatibility_mode()
     } else if staged {
         version_text(compat_43)
@@ -592,7 +618,10 @@ pub(crate) fn decode(row: &Brace, context: &ExportContext) -> Result<Element> {
     let found_40 = serialize(item(t, 40)?).replace("\r\n", "");
     let v67_compat_40 = shape == ConfigurationShape::V67
         && expected_40.starts_with("{28,")
-        && found_40 == expected_40.replacen("{28,", "{27,", 1).replacen(",{{\"U\"},{\"B\",0}}", "", 1);
+        && found_40
+            == expected_40
+                .replacen("{28,", "{27,", 1)
+                .replacen(",{{\"U\"},{\"B\",0}}", "", 1);
     if found_40 != expected_40 && !v67_compat_40 {
         bail!(
             "Configuration field 40 holds {found_40}; every known configuration holds {expected_40}"
@@ -693,7 +722,10 @@ pub(crate) fn decode(row: &Brace, context: &ExportContext) -> Result<Element> {
     push(leaf("Name", head.name.clone()));
     push(localized_element("Synonym", &head.synonym)?);
     push(leaf("Comment", xml_text(&head.comment)));
-    push(leaf("NamePrefix", xml_text(string(item(t, 2)?)?)));
+    push(leaf(
+        "NamePrefix",
+        xml_text(string(item(t, name_prefix_slot)?)?),
+    ));
     push(leaf(
         "ConfigurationExtensionCompatibilityMode",
         extension_compatibility,
@@ -760,25 +792,24 @@ pub(crate) fn decode(row: &Brace, context: &ExportContext) -> Result<Element> {
         "DefaultReportSettingsForm",
         nil_or_reference(t, 32, "CommonForm", context)?,
     ));
-    for name in [
-        "DefaultReportAppearanceTemplate",
+    push(el("DefaultReportAppearanceTemplate"));
+    // Field 35, written by `root.rs` (verified against native 1C 8.3.27 and 8.5.1).
+    push(leaf(
         "DefaultDynamicListSettingsForm",
-    ] {
-        push(el(name));
-    }
+        nil_or_reference(t, 35, "CommonForm", context)?,
+    ));
     // Field 37, written by `root.rs` (Управление задачами names
     // `CommonForm.ФормаПоиска` there).
     push(leaf(
         "DefaultSearchForm",
         nil_or_reference(t, 37, "CommonForm", context)?,
     ));
-    for name in [
-        "DefaultDataHistoryChangeHistoryForm",
-        "DefaultDataHistoryVersionDataForm",
-        "DefaultDataHistoryVersionDifferencesForm",
-        "DefaultCollaborationSystemUsersChoiceForm",
-    ] {
-        push(el(name));
+    for (name, slot) in MODERN_FORM_REFERENCES {
+        if shape == ConfigurationShape::V67 {
+            push(el(name));
+        } else {
+            push(leaf(name, nil_or_reference(t, slot, "CommonForm", context)?));
+        }
     }
     if xml_2_21 {
         for name in [
@@ -896,9 +927,9 @@ mod tests {
     use std::fs;
 
     use super::super::super::brace::parse_row;
-    use super::super::super::export::{ExportContext, NameIndex, export_descriptor, object_names};
+    use super::super::super::export::{export_descriptor, object_names, ExportContext, NameIndex};
     use super::super::super::objects::parts::compatibility;
-    use super::super::super::{DescriptorContext, compile_descriptor};
+    use super::super::super::{compile_descriptor, DescriptorContext};
     use super::super::{FUNCTIONALITIES, SECTIONS};
     use super::top_level_objects;
 
@@ -1124,6 +1155,11 @@ mod tests {
             .replacen(
                 "<ObjectAutonumerationMode>NotAutoFree</ObjectAutonumerationMode>",
                 "<ObjectAutonumerationMode>AutoFree</ObjectAutonumerationMode>",
+                1,
+            )
+            .replacen(
+                "<DefaultDynamicListSettingsForm/>",
+                "<DefaultDynamicListSettingsForm>CommonForm.ФормаКонстант</DefaultDynamicListSettingsForm>",
                 1,
             )
             .replacen(

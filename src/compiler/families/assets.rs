@@ -102,6 +102,7 @@ pub enum SourceAssetRole {
     Picture,
     Help,
     Package,
+    LegacyInterface,
     CommandInterface,
     Splash,
     Logo,
@@ -566,6 +567,7 @@ const ROUTES: &[SourceAssetRoute] = &[
         Predefined
     ),
     route!("XDTOPackage", Package, ".0", "Ext/Package.bin", RawBinary),
+    route!("Interface", LegacyInterface, ".0", "Ext/Interface.bin", RawBinary),
     route!("Configuration", Splash, ".2", "Ext/Splash.xml", Picture),
     // An 8.5 extension may override the logo (`Ext/Logo.xml`, ServiceDesk).
     route!("Configuration", Logo, ".1", "Ext/Logo.xml", Picture),

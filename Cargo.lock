@@ -576,6 +576,7 @@ dependencies = [
  "ibcmd-core",
  "ibcmd-v8",
  "serde",
+ "sha2",
 ]
 
 [[package]]
@@ -609,7 +610,7 @@ version = "0.1.0"
 
 [[package]]
 name = "ibcmd-rs"
-version = "0.4.5"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "clap",

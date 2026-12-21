@@ -98,6 +98,7 @@ mod delta_stage;
 pub(crate) mod empty_stage;
 pub mod files_stage;
 pub(crate) mod offline_compile;
+pub(crate) mod parent_configuration_spool;
 mod override_stage;
 pub mod partial_cf;
 mod patch_refusal;
@@ -2094,6 +2095,17 @@ fn metadata_body_bootstrap_rows(
             BootstrapGeneration::CanGenerateWithoutBaseBlob,
             false,
             "raw deflated body packer builds the Config blob directly from source bytes without reading the active Config row",
+        )),
+        "Interface" => rows.extend(optional_body_bootstrap_row(
+            source_root,
+            properties,
+            object_path,
+            infer_legacy_interface_body_path(xml_path),
+            "0",
+            "raw_deflated_body",
+            BootstrapGeneration::CanGenerateWithoutBaseBlob,
+            false,
+            "legacy Interface.bin is already the inflated Config body",
         )),
         "WSReference" => rows.extend(optional_body_bootstrap_row(
             source_root,
@@ -5484,6 +5496,14 @@ fn prepare_metadata_kind_body_rows(
             "XDTOPackage body",
             axes,
         ),
+        "Interface" => prepare_raw_deflated_body_row(
+            sql,
+            database,
+            infer_legacy_interface_body_path(xml_path),
+            properties,
+            "legacy Interface body",
+            axes,
+        ),
         "WSReference" => prepare_ws_reference_body_row(xml_path, properties),
         "CommonTemplate" | "Template" => {
             prepare_template_body_row(sql, database, xml_path, xml, properties, source, axes)
@@ -5573,11 +5593,7 @@ fn prepare_additional_indexes_body_row(
 }
 
 fn additional_indexes_body_suffix(kind: &str) -> Option<&'static str> {
-    match kind {
-        "Document" => Some("3"),
-        "AccumulationRegister" => Some("4"),
-        _ => None,
-    }
+    crate::compiler::families::assets::SourceAssetRegistry.additional_indexes_suffix(kind)
 }
 
 fn prepare_style_body_row(
@@ -5844,9 +5860,9 @@ fn prepare_raw_template_body_row(
     let bytes = if matches!(
         kind,
         TemplateKind::DataCompositionSchema | TemplateKind::DataCompositionAppearanceTemplate
-    ) && crate::module_blob::XML_2_21_TREE_IN_LAYOUT_8_3
-        .load(std::sync::atomic::Ordering::Relaxed)
-    {
+    ) && source.is_some_and(|s| {
+        s.effective_build_route() == Some(crate::format_resolver::BuildCodecRoute::Xml2_21ToV68)
+    }) {
         crate::module_blob::SourceBytes::Owned(palette_namespace_dropped(bytes.into_vec()))
     } else {
         bytes
@@ -5904,7 +5920,7 @@ fn prepare_spreadsheet_template_body_row(
             body_path.display()
         )
     })?;
-    let packed = spreadsheet_template_for_platform(&xml, packed)?;
+    let packed = spreadsheet_template_for_platform(&xml, packed, source)?;
     let packed = if base_free(sql) {
         packed
     } else {
@@ -5942,7 +5958,11 @@ fn palette_namespace_dropped(bytes: Vec<u8>) -> Vec<u8> {
 /// A spreadsheet written in dialect 2.21 (its root declares the palette
 /// namespace, as every 8.5 spreadsheet template does) is a platform 8.5 one:
 /// 8.5 stores its colours and fonts in its own spelling.
-fn spreadsheet_template_for_platform(xml: &[u8], packed: Vec<u8>) -> Result<Vec<u8>> {
+fn spreadsheet_template_for_platform(
+    xml: &[u8],
+    packed: Vec<u8>,
+    source: Option<&MetadataSourceContext>,
+) -> Result<Vec<u8>> {
     let head = &xml[..xml.len().min(4096)];
     let root_declares_palette = String::from_utf8_lossy(head)
         .split_once("<document")
@@ -5951,8 +5971,9 @@ fn spreadsheet_template_for_platform(xml: &[u8], packed: Vec<u8>) -> Result<Vec<
             open.contains("xmlns:pal=\"http://v8.1c.ru/8.1/data/ui/colors/palette\"")
         });
     if !root_declares_palette
-        || crate::module_blob::XML_2_21_TREE_IN_LAYOUT_8_3
-            .load(std::sync::atomic::Ordering::Relaxed)
+        || source.is_some_and(|s| {
+            s.effective_build_route() == Some(crate::format_resolver::BuildCodecRoute::Xml2_21ToV68)
+        })
     {
         return Ok(packed);
     }
@@ -6213,6 +6234,7 @@ fn prepare_configuration_asset_body_rows(
             database,
             &configuration_uuid,
             xml_path,
+            source.and_then(|s| s.deferred_vendor_parents.as_deref()),
         )?);
     }
     Ok(rows)
@@ -6262,6 +6284,7 @@ fn prepare_parent_configuration_rows(
     database: &str,
     configuration_uuid: &str,
     xml_path: &Path,
+    deferred_vendor_parents: Option<&BTreeSet<String>>,
 ) -> Result<Vec<PreparedMetadataBodyStage>> {
     let dir = infer_configuration_ext_body_path(xml_path, "ParentConfigurations");
     if !dir.is_dir() {
@@ -6308,8 +6331,11 @@ fn prepare_parent_configuration_rows(
                     list_path.display()
                 )
             })?;
-        let cf = fs::read(&path).with_context(|| format!("failed to read {}", path.display()))?;
         let body_id = format!("{configuration_uuid}.{uuid}");
+        if deferred_vendor_parents.is_some_and(|ids| ids.contains(&body_id)) {
+            continue;
+        }
+        let cf = fs::read(&path).with_context(|| format!("failed to read {}", path.display()))?;
         let blob = match stored_parent_configuration_row(sql, database, &body_id, &cf) {
             Some(stored) => stored,
             None => {
@@ -6359,38 +6385,73 @@ fn stored_row_holds_parent_configuration(stored: &[u8], cf: &[u8]) -> bool {
         .is_ok_and(|plain| plain == cf)
 }
 
-/// `(parent uuid, name)` of every parent `Ext/ParentConfigurations.bin`
-/// lists (0 or 1 of them).
-fn parse_parent_configuration_list(bytes: &[u8]) -> Result<Vec<(String, String)>> {
+/// `(parent uuid, name)` of every parent `Ext/ParentConfigurations.bin` lists.
+pub(crate) fn parse_parent_configuration_list(bytes: &[u8]) -> Result<Vec<(String, String)>> {
     let list = crate::metadata_model::brace::parse_row(bytes)?;
     let items = list
         .as_list()
         .ok_or_else(|| anyhow!("the parent configuration list is not a list"))?;
-    let field = |index: usize| items.get(index);
-    if field(0).and_then(|item| item.as_atom()) != Some("6") {
+    let atom = |index: usize| items.get(index).and_then(|item| item.as_atom());
+    let guid = |index: usize| {
+        atom(index).filter(|uuid| uuid::Uuid::parse_str(uuid).is_ok())
+    };
+    if atom(0) != Some("6") {
         bail!("the parent configuration list does not open with 6");
     }
-    let count = field(2)
-        .and_then(|item| item.as_atom())
+    let count = atom(2)
         .and_then(|count| count.parse::<usize>().ok())
         .ok_or_else(|| anyhow!("the parent configuration list has no count"))?;
-    match count {
-        0 => Ok(Vec::new()),
-        1 => {
-            let uuid = field(3)
-                .and_then(|item| item.as_atom())
-                .filter(|uuid| uuid::Uuid::parse_str(uuid).is_ok())
-                .ok_or_else(|| anyhow!("the parent configuration has no uuid"))?;
-            let name = field(8)
-                .and_then(|item| item.as_str())
-                .filter(|name| !name.is_empty() && !name.contains(['/', '\\']))
-                .ok_or_else(|| anyhow!("the parent configuration has no name"))?;
-            Ok(vec![(uuid.to_ascii_lowercase(), name.to_string())])
-        }
-        more => bail!(
-            "{more} parent configurations are listed; where the entry after the first starts is not on record"
-        ),
+    if count == 0 {
+        return Ok(Vec::new());
     }
+    let mut parents: Vec<(String, String)> = Vec::new();
+    let mut head = 3;
+    for position in 0..count {
+        let uuid = guid(head)
+            .ok_or_else(|| anyhow!("parent configuration {} has no row uuid", position + 1))?;
+        let name = items
+            .get(head + 5)
+            .and_then(|item| item.as_str())
+            .filter(|name| !name.is_empty() && !name.contains(['/', '\\']))
+            .ok_or_else(|| anyhow!("parent configuration {} has no safe name", position + 1))?;
+        if count > 1
+            && (atom(head + 1) != Some("0")
+                || guid(head + 2).is_none()
+                || items.get(head + 3).and_then(|item| item.as_str()).is_none()
+                || items.get(head + 4).and_then(|item| item.as_str()).is_none())
+        {
+            bail!(
+                "parent configuration {} has an unsupported header",
+                position + 1
+            );
+        }
+        let uuid = uuid.to_ascii_lowercase();
+        if parents.iter().any(|(id, existing)| id == &uuid || existing == name) {
+            bail!("parent configuration list repeats row uuid or name {name:?}");
+        }
+        parents.push((uuid, name.to_string()));
+        if position + 1 < count {
+            let trailer = atom(head + 6)
+                .and_then(|n| n.parse::<usize>().ok())
+                .and_then(|n| n.checked_mul(4))
+                .and_then(|n| n.checked_add(head + 7))
+                .filter(|&end| end < items.len().saturating_sub(1))
+                .ok_or_else(|| {
+                    anyhow!(
+                        "parent configuration {} has an invalid mapping count",
+                        position + 1
+                    )
+                })?;
+            if atom(trailer) != Some("0") || atom(trailer + 1) != Some("0") {
+                bail!(
+                    "parent configuration {} has unsupported inter-entry flags",
+                    position + 1
+                );
+            }
+            head = trailer + 2;
+        }
+    }
+    Ok(parents)
 }
 
 /// A command interface compiled from the source alone, names resolved
@@ -10570,6 +10631,12 @@ fn infer_business_process_flowchart_body_path(xml: &Path) -> PathBuf {
     xml.with_extension("").join("Ext").join("Flowchart.xml")
 }
 
+fn infer_legacy_interface_body_path(xml: &Path) -> PathBuf {
+    SourceAssetRegistry
+        .source_path(xml, "Interface", SourceAssetRole::LegacyInterface)
+        .expect("legacy Interface body route")
+}
+
 fn infer_xdto_package_body_path(xml: &Path) -> PathBuf {
     SourceAssetRegistry
         .source_path(xml, "XDTOPackage", SourceAssetRole::Package)
@@ -12583,7 +12650,11 @@ mod tests {
             super::additional_indexes_body_suffix("AccumulationRegister"),
             Some("4")
         );
-        assert_eq!(super::additional_indexes_body_suffix("Catalog"), None);
+        assert_eq!(super::additional_indexes_body_suffix("Catalog"), Some("1d"));
+        assert_eq!(
+            super::additional_indexes_body_suffix("InformationRegister"),
+            None
+        );
         assert_eq!(
             super::infer_additional_indexes_body_path(
                 native_path(r"Documents\Order.xml").as_path()

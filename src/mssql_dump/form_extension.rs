@@ -33,7 +33,20 @@ pub(super) struct FormEventBinding {
     pub(super) code: u8,
 }
 
-const CALL_TYPES: [&str; 3] = ["Before", "After", "Override"];
+const CALL_TYPES: [&str; 4] = ["Before", "After", "Override", "ChangeAndValidate"];
+
+pub(super) fn call_type_name(code: u8) -> Option<&'static str> {
+    CALL_TYPES.get(usize::from(code)).copied()
+}
+
+pub(super) fn command_action_call_type_name(code: u8) -> Option<&'static str> {
+    match code {
+        0 => Some("Before"),
+        1 => Some("After"),
+        2 => Some("Override"),
+        _ => None,
+    }
+}
 
 /// The bindings of the event block `field`, in stored order: an event's first
 /// handler (when it has one), then its further handlers.
@@ -79,11 +92,13 @@ pub(super) fn parse_form_event_block(field: &str) -> Option<Vec<FormEventBinding
                 return None;
             }
             at += 2;
-            out.push(FormEventBinding {
-                event: event.to_owned(),
-                handler: extra,
-                code,
-            });
+            if !extra.is_empty() {
+                out.push(FormEventBinding {
+                    event: event.to_owned(),
+                    handler: extra,
+                    code,
+                });
+            }
         }
     }
     (at == fields.len()).then_some(out)
@@ -214,6 +229,14 @@ fn unescape_xml_text(text: &str) -> String {
         .replace("&amp;", "&")
 }
 
+/// Leading root revision token of a form layout tuple before any 8.5.1
+/// down-conversion (`Some(50)`, `Some(59)`, etc.).
+pub(super) fn parse_layout_root_revision(layout: &str) -> Option<u32> {
+    let rest = layout.trim_start().strip_prefix('{')?.trim_start();
+    let token = rest.split(',').next()?.trim();
+    token.parse::<u32>().ok()
+}
+
 /// What the writer spells for an adopted form beyond its body, read once by
 /// [`form_adoption`] and handed to the writer of the form.
 #[derive(Debug)]
@@ -226,6 +249,8 @@ pub(super) struct FormAdoption {
     /// interceptor that would say otherwise is not on record), none on its
     /// base form, whose commands are not on record either way.
     command_call_type: Option<&'static str>,
+    /// Root layout revision of this body prior to any 8.5.1 down-conversion.
+    pub(super) raw_root_revision: Option<u32>,
     /// The base form the extension adopted, written.
     pub(super) base_form: Option<FormBaseForm>,
 }
@@ -247,13 +272,18 @@ impl FormAdoption {
         }
         self.mark_items(child_items);
         for command in commands {
-            command.call_type = self.command_call_type;
+            command.call_type = command
+                .raw_call_type_code
+                .and_then(command_action_call_type_name)
+                .or(self.command_call_type);
         }
     }
 
     fn mark_events(&self, events: &mut [FormBodyEvent]) {
         for event in events {
-            event.call_type = self.call_types.get(&event.name, &event.handler);
+            event.call_type = event
+                .local_call_type
+                .or_else(|| self.call_types.get(&event.name, &event.handler));
         }
     }
 
@@ -319,6 +349,7 @@ pub(super) fn adopted_base_form(body: &ParsedFormBodyBlob) -> Option<ParsedFormB
 /// fixture `v85_extension/adopted_form_events`).
 pub(super) fn form_adoption(
     body: &ParsedFormBodyBlob,
+    raw_root_revision: Option<u32>,
     context: &FormParseContext<'_>,
     source_version: InfobaseConfigSourceVersion,
     object_refs: &BTreeMap<String, String>,
@@ -326,6 +357,7 @@ pub(super) fn form_adoption(
     let Some(base) = adopted_base_form(body) else {
         return Ok(None);
     };
+    let base_raw_root_revision = parse_layout_root_revision(&base.layout);
     let v85 = source_version == InfobaseConfigSourceVersion::V2_21;
     let (base, facts) = if v85 && super::form::layout_8_5_1::is_form_body_8_5_1(&base) {
         let (converted, facts) = super::form::layout_8_5_1::down_convert_form_body_8_5_1(&base)
@@ -338,7 +370,8 @@ pub(super) fn form_adoption(
     // `adopted/form_events`: every event of the base form says `Before`).
     let base_adoption = FormAdoption {
         call_types: form_event_call_types(&base.layout),
-        command_call_type: None,
+        command_call_type: Some(CALL_TYPES[0]),
+        raw_root_revision: base_raw_root_revision,
         base_form: None,
     };
     let base_xml = match extract_form_body_xml_from_body_detailed_timed(
@@ -361,6 +394,7 @@ pub(super) fn form_adoption(
         call_types: form_event_call_types(&body.layout),
         // `Before`.
         command_call_type: Some(CALL_TYPES[0]),
+        raw_root_revision,
         base_form: Some(FormBaseForm::from_document(source_version, &base_xml)?),
     }))
 }
@@ -409,6 +443,7 @@ mod tests {
             name: name.to_owned(),
             handler: handler.to_owned(),
             call_type: None,
+            local_call_type: None,
         }
     }
 
@@ -417,6 +452,7 @@ mod tests {
         let adoption = FormAdoption {
             call_types: EventCallTypes::handler("Перед", "Before"),
             command_call_type: Some("Before"),
+            raw_root_revision: Some(50),
             base_form: None,
         };
         let mut events = vec![event("OnOpen", "Перед"), event("x", "y")];

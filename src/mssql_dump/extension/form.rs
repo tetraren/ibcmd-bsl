@@ -204,7 +204,9 @@ fn form_facts(lines: &[&str]) -> FormFacts {
 }
 
 const DYNAMIC_LIST: &str = "cfg:DynamicList";
+const SETTINGS_COMPOSER: &str = "dcsset:SettingsComposer";
 const VALUE_LIST: &str = "v8:ValueListType";
+const VALUE_TREE: &str = "v8:ValueTree";
 
 /// The properties a dynamic-list table always writes, in the order it writes
 /// them (between its own properties and its context menu).
@@ -360,8 +362,22 @@ impl<'a> Upgrade<'a> {
         let is_dynamic_list = source_type == Some(DYNAMIC_LIST);
         let supports_row_filter = match data_path {
             None => false,
-            Some(path) if path.contains('.') => true,
-            Some(_) => source_type.is_some_and(|name| name != DYNAMIC_LIST && name != VALUE_LIST),
+            Some(path) => match path.split_once('.') {
+                Some((root, suffix)) => {
+                    let root_type = self
+                        .facts
+                        .attribute_types
+                        .iter()
+                        .find(|(attribute, _)| attribute == root)
+                        .map(|(_, type_name)| type_name.as_str());
+                    !(root_type == Some(DYNAMIC_LIST)
+                        && matches!(suffix, "Filter" | "SettingsComposer.Settings.Filter"))
+                        && !(root_type == Some(SETTINGS_COMPOSER) && suffix == "Settings.Filter")
+                }
+                None => source_type.is_some_and(|name| {
+                    name != DYNAMIC_LIST && name != VALUE_LIST && name != VALUE_TREE
+                }),
+            },
         };
         let needs_row_filter = supports_row_filter && !child_names.contains(&"RowFilter");
         let needs_dynamic_list_defaults = is_dynamic_list && !child_names.contains(&"AutoRefresh");
@@ -558,11 +574,16 @@ mod tests {
     fn malformed_and_unknown_stored_interceptors_are_refused() {
         const EVENT: &str = "9f2e5ddb-3492-4f5d-8f0d-416b8d1d5c5b";
         let xml = "<Form><Events><Event name=\"OnCreateAtServer\">Handler</Event></Events></Form>";
-        for tail in ["3,1", "0,2,\"Handler\",3", "0,0", "0,2", "0,1,extra"] {
+        for tail in ["4,1", "0,2,\"Handler\",4", "0,0", "0,2", "0,1,extra"] {
             let block = format!("{{1,{EVENT},\"Handler\",1,0,{EVENT},{tail}}}");
             assert!(add_call_types(xml, &block).is_err(), "{block}");
         }
         assert!(add_call_types(xml, "").is_err());
+
+        // Evidenced callType code 3 (`ChangeAndValidate`) and empty extra slot are accepted.
+        let change_and_validate = format!("{{1,{EVENT},\"Handler\",1,0,{EVENT},3,1}}");
+        let actual = add_call_types(xml, &change_and_validate).unwrap().unwrap();
+        assert!(actual.contains("callType=\"ChangeAndValidate\""), "{actual}");
     }
 
     #[test]

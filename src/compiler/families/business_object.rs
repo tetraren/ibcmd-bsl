@@ -1647,26 +1647,23 @@ fn build_business_process(
             "RoutePointRef",
         ],
     )?;
-    require_enum_value(object, "EditType", "InDialog")?;
-    require_enum_value(object, "NumberType", "String")?;
-    require_enum_value(object, "NumberPeriodicity", "Nonperiodical")?;
-
     let mut fields = vec![token("0"); 49];
     fields[0] = token("30");
     fields[1] = native_header(object)?;
     fields[2] = bool_token(object, "UseStandardCommands")?;
     put_generated_pairs(&mut fields, &[3, 5, 7, 9, 11, 13], &generated);
     fields[15] = metadata_reference_collection(object, "BasedOn", indexes)?;
-    fields[16] = token("1");
-    fields[17] = token("0");
+    fields[16] = enum_code(object, "NumberType", &[("Number", "0"), ("String", "1")])?;
+    fields[17] = enum_code(object, "NumberPeriodicity", &[
+        ("Nonperiodical", "0"), ("Year", "1"), ("Quarter", "2"),
+        ("Month", "3"), ("Day", "4"),
+    ])?;
     fields[18] = token(u32_property(object, "NumberLength")?.to_string());
-    fields[19] = enum_code(
-        object,
-        "CreateOnInput",
-        &[("Auto", "0"), ("DontUse", "1"), ("Use", "2")],
+    fields[19] = bool_token(object, "CheckUnique")?;
+    fields[20] = bool_token(object, "Autonumbering")?;
+    fields[21] = enum_code(
+        object, "EditType", &[("InList", "0"), ("InDialog", "1"), ("BothWays", "2")],
     )?;
-    fields[20] = bool_token(object, "CheckUnique")?;
-    fields[21] = bool_token(object, "Autonumbering")?;
     for (slot, name) in (22..=24).zip(["DefaultObjectForm", "DefaultListForm", "DefaultChoiceForm"])
     {
         fields[slot] = optional_owned_reference(object, name, &children.forms, indexes)?;
@@ -1690,9 +1687,9 @@ fn build_business_process(
         "DataLockControlMode",
         &[("Automatic", "0"), ("Managed", "1")],
     )?;
-    fields[29] = bool_token(object, "CreateTaskInPrivilegedMode")?;
+    fields[29] = enum_code(object, "FullTextSearch", &[("DontUse", "0"), ("Use", "1")])?;
     fields[30] = standard_attributes(&["-9", "-8", "-7", "-5", "-4", "-3", "-2"])?;
-    fields[31] = token("1");
+    fields[31] = bool_token(object, "CreateTaskInPrivilegedMode")?;
     for (slot, name) in (32..=34).zip([
         "AuxiliaryObjectForm",
         "AuxiliaryListForm",
@@ -1715,7 +1712,9 @@ fn build_business_process(
         &[("Fixed", "0"), ("Variable", "1")],
     )?;
     fields[41] = list(vec![token("0"), list(vec![token("0")])]);
-    fields[42] = enum_code(object, "FullTextSearch", &[("DontUse", "0"), ("Use", "1")])?;
+    fields[42] = enum_code(
+        object, "CreateOnInput", &[("Auto", "0"), ("DontUse", "1"), ("Use", "2")],
+    )?;
     fields[43] = field_reference_collection(
         object,
         "DataLockFields",
@@ -1765,9 +1764,7 @@ fn build_task(
         return invalid_model(uuid, "Task reserved child collection is not empty");
     }
     let generated = generated_pairs(object, &["Object", "Ref", "Selection", "List", "Manager"])?;
-    require_enum_value(object, "TaskNumberAutoPrefix", "BusinessProcessNumber")?;
     require_enum_value(object, "DefaultPresentation", "AsDescription")?;
-    require_enum_value(object, "EditType", "InDialog")?;
     require_enum_value(object, "CreateOnInput", "DontUse")?;
     require_enum_value(object, "DataHistory", "DontUse")?;
     require_bool_value(object, "UpdateDataHistoryImmediatelyAfterWrite", false)?;
@@ -1792,15 +1789,11 @@ fn build_task(
     }
     fields[18] = enum_code(object, "NumberType", &[("Number", "0"), ("String", "1")])?;
     fields[19] = token(u32_property(object, "NumberLength")?.to_string());
-    fields[20] = enum_code(
-        object,
-        "NumberAllowedLength",
-        &[("Variable", "0"), ("Fixed", "1")],
-    )?;
-    fields[21] = bool_token(object, "CheckUnique")?;
+    fields[20] = bool_token(object, "CheckUnique")?;
+    fields[21] = bool_token(object, "Autonumbering")?;
     fields[22] = token(u32_property(object, "DescriptionLength")?.to_string());
-    fields[23] = bool_token(object, "Autonumbering")?;
-    fields[24] = token("1");
+    fields[23] = enum_code(object, "EditType", &[("InList", "0"), ("InDialog", "1")])?;
+    fields[24] = bool_token(object, "IncludeHelpInContents")?;
     fields[25] = addressing.clone();
     fields[26] = optional_owned_member_reference(
         object,
@@ -1818,13 +1811,13 @@ fn build_task(
     fields[29] =
         optional_metadata_reference_kind(object, "CurrentPerformer", "SessionParameter", indexes)?;
     fields[30] = metadata_reference_collection_kind(object, "BasedOn", "BusinessProcess", indexes)?;
-    fields[31] = token("0");
-    fields[32] = enum_code(
+    fields[31] = enum_code(object, "TaskNumberAutoPrefix", &[("BusinessProcessNumber", "0"), ("DontUse", "1")])?;
+    fields[33] = enum_code(
         object,
         "DataLockControlMode",
         &[("Automatic", "0"), ("Managed", "1")],
     )?;
-    fields[33] = enum_code(object, "FullTextSearch", &[("DontUse", "0"), ("Use", "1")])?;
+    fields[32] = enum_code(object, "FullTextSearch", &[("DontUse", "0"), ("Use", "1")])?;
     fields[34] = standard_attributes(&["-10", "-9", "-8", "-7", "-5", "-4", "-3", "-2"])?;
     for (slot, name) in (35..=37).zip([
         "AuxiliaryObjectForm",
@@ -1842,13 +1835,14 @@ fn build_task(
     ]) {
         fields[slot] = localized_value(object, name, "language")?;
     }
-    fields[43] = enum_code(
+    fields[43] = enum_code(object, "NumberAllowedLength", &[("Fixed", "0"), ("Variable", "1")])?;
+    fields[48] = enum_code(
         object,
         "ChoiceHistoryOnInput",
         &[("Auto", "0"), ("DontUse", "1")],
     )?;
     fields[44] = list(vec![token("0"), list(vec![token("0")])]);
-    fields[45] = bool_token(object, "IncludeHelpInContents")?;
+    fields[45] = token("1"); // CreateOnInput=DontUse is validated above.
     fields[46] = field_reference_collection(
         object,
         "DataLockFields",
@@ -5558,6 +5552,31 @@ mod tests {
         assert!(!task_graph.contains_key(TASK_ADDRESSING_ATTRIBUTE_UUID));
         assert!(task_graph.contains_key(ADDRESSING_REGISTER_UUID));
         assert!(!task_graph.contains_key(ADDRESSING_DIMENSION_UUID));
+    }
+
+    #[test]
+    fn task_flag_and_edit_type_slots_are_independent() {
+        let template = String::from_utf8(task_xml()).unwrap();
+        for (unique, auto, edit, u, a, e) in [
+            ("false", "true", "InDialog", "0", "1", "1"),
+            ("true", "false", "InList", "1", "0", "0"),
+        ] {
+            let xml = template
+                .replace("<CheckUnique>true<", &format!("<CheckUnique>{unique}<"))
+                .replace("<Autonumbering>true<", &format!("<Autonumbering>{auto}<"))
+                .replace("<EditType>InDialog<", &format!("<EditType>{edit}<"));
+            let cfg = hierarchical_configuration_from_xml(BusinessObjectFamily::Task, xml.into_bytes());
+            let v = validate_configuration(&cfg).unwrap();
+            let id = ObjectUuid::parse(TASK_UUID).unwrap();
+            let object = &v.configuration().objects()[v.graph().object_index_by_uuid(id).unwrap()];
+            let indexes = ReferenceIndexes::build(&v, id).unwrap();
+            let row = build_task(&v, object, &indexes).unwrap();
+            let root = exact_list(&row, 9, "Task").unwrap();
+            let slots = exact_list(&root[1], 52, "Task properties").unwrap();
+            for (slot, expected) in [(20, u), (21, a), (23, e), (43, "0")] {
+                assert_eq!(token_value(&slots[slot], "native slot").unwrap(), expected);
+            }
+        }
     }
 
     #[test]

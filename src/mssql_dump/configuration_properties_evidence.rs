@@ -431,7 +431,7 @@ mod tests {
         // mobile functionalities and AllowedIncomingShareRequestTypes.
         let decoded = [
             1usize, 2, 3, 4, 5, 6, 7, 8, 10, 13, 14, 15, 16, 22, 23, 24, 25, 26, 28, 29, 30, 31,
-            32, 33, 36, 37, 38, 39, 41, 43, 53, 59,
+            32, 33, 35, 36, 37, 38, 39, 41, 43, 53, 59,
         ];
         let mut seen = vec![0usize; 61];
         for index in decoded

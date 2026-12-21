@@ -25,27 +25,45 @@ pub(crate) struct Compilation {
     pub non_source_files: usize,
 }
 pub(crate) fn patch(root: &Path, version: InfobaseConfigSourceVersion) -> Result<Compilation> {
-    let stage = crate::mssql::empty_stage::prepare_empty_stage(root, Some(version.as_str()))?;
-    finish_extension_patch(root, version, stage, true)
+    let explicit = crate::platform::for_xml_version(version)?;
+    let plan = crate::format_resolver::FormatResolver::build(root, Some(explicit))?;
+    patch_with_plan(root, &plan)
 }
 
-pub(crate) fn patch_partial(
+pub(crate) fn patch_with_plan(
     root: &Path,
-    version: InfobaseConfigSourceVersion,
+    plan: &crate::format_resolver::FormatPlan,
+) -> Result<Compilation> {
+    let version = plan.platform.xml_version();
+    let stage = crate::mssql::empty_stage::prepare_empty_stage_with_deferred_parents(
+        root,
+        Some(version.as_str()),
+        Some(plan),
+        &std::collections::BTreeSet::new(),
+    )?;
+    finish_extension_patch(root, version, Some(plan), stage, true)
+}
+
+pub(crate) fn patch_partial_with_plan(
+    root: &Path,
+    plan: &crate::format_resolver::FormatPlan,
     raw_files: &[String],
 ) -> Result<(Compilation, crate::mssql::partial_cf::PartialSelection)> {
-    let (stage, selection) = crate::mssql::empty_stage::prepare_empty_stage_partial(
+    let version = plan.platform.xml_version();
+    let (stage, selection) = crate::mssql::empty_stage::prepare_empty_stage_partial_for(
         root,
         Some(version.as_str()),
         raw_files,
+        Some(plan),
     )?;
-    let compilation = finish_extension_patch(root, version, stage, false)?;
+    let compilation = finish_extension_patch(root, version, Some(plan), stage, false)?;
     Ok((compilation, selection))
 }
 
 fn finish_extension_patch(
     root: &Path,
     version: InfobaseConfigSourceVersion,
+    plan: Option<&crate::format_resolver::FormatPlan>,
     stage: crate::mssql::empty_stage::EmptyStage,
     verify_full_tree: bool,
 ) -> Result<Compilation> {
@@ -71,8 +89,11 @@ fn finish_extension_patch(
             }
         }
     }
+    let storage_format = plan
+        .and_then(|p| p.manifest.storage_format())
+        .unwrap_or(stage.context.facts.compatibility);
     let identity = crate::mssql_extension_stage::ConfigInfoIdentity {
-        storage_format: stage.context.facts.compatibility,
+        storage_format,
         configuration_id: uuid::Uuid::parse_str(&stage.context.facts.uuid)?,
         // Native XML import creates an unsigned descriptor, not an opaque
         // identity borrowed from another extension container.
@@ -110,8 +131,9 @@ fn finish_extension_patch(
         .tree_files
         .iter()
         .filter(|p| {
-            p.file_name().is_some_and(|p| p == "ConfigDumpInfo.xml")
-                || p.components().any(|c| c.as_os_str() == ".ibcmd")
+            p.file_name().is_some_and(|p| {
+                p == "ConfigDumpInfo.xml" || p == crate::format_resolver::MANIFEST
+            }) || p.components().any(|c| c.as_os_str() == ".ibcmd")
         })
         .count();
     let source_files = stage.tree_files.len() - non_source_files;
@@ -421,6 +443,26 @@ fn fill_uncontrolled(e: &mut Element) {
         if let Some(p) = e.children.iter_mut().find(|p| p.name == "Properties") {
             let defaults: &[(&str, &str)] = match e.name.as_str() {
                 "CommonModule" => &[("ReturnValuesReuse", "DontUse")],
+                "CommandGroup" => &[("Representation", "Auto")],
+                "Form" => &[("FormType", "Ordinary")],
+                "InformationRegister" => &[("UseStandardCommands", "true")],
+                "Catalog" => &[("CodeLength", "9"), ("DescriptionLength", "25")],
+                "Document" => &[("NumberLength", "9"), ("NumberType", "String")],
+                "ChartOfCharacteristicTypes" => &[
+                    ("DefaultPresentation", "AsDescription"),
+                    ("CreateOnInput", "DontUse"),
+                    ("FullTextSearchOnInputByString", "DontUse"),
+                ],
+                "ChartOfAccounts" => &[
+                    ("EditType", "InDialog"),
+                    ("ChoiceMode", "BothWays"),
+                    ("CreateOnInput", "DontUse"),
+                    ("FullTextSearchOnInputByString", "DontUse"),
+                ],
+                "Task" => &[
+                    ("DefaultPresentation", "AsDescription"),
+                    ("CreateOnInput", "DontUse"),
+                ],
                 "CommonCommand" | "Command" => &[
                     ("Group", "0:00000000-0000-0000-0000-000000000000"),
                     ("Representation", "Auto"),
@@ -436,6 +478,31 @@ fn fill_uncontrolled(e: &mut Element) {
                     p.children.push(Element {
                         name: name.into(),
                         text: value.into(),
+                        ..Default::default()
+                    });
+                }
+            }
+            if e.name == "ChartOfCharacteristicTypes" && p.child("InputByString").is_none() {
+                let obj_name = p.child_text("Name").unwrap_or_default().trim().to_owned();
+                if !obj_name.is_empty() {
+                    p.children.push(Element {
+                        name: "InputByString".into(),
+                        children: vec![
+                            Element {
+                                name: "Field".into(),
+                                text: format!(
+                                    "ChartOfCharacteristicTypes.{obj_name}.StandardAttribute.Description"
+                                ),
+                                ..Default::default()
+                            },
+                            Element {
+                                name: "Field".into(),
+                                text: format!(
+                                    "ChartOfCharacteristicTypes.{obj_name}.StandardAttribute.Code"
+                                ),
+                                ..Default::default()
+                            },
+                        ],
                         ..Default::default()
                     });
                 }
@@ -539,7 +606,10 @@ fn verify_source(
         let mut files = BTreeMap::new();
         for p in crate::source_listing::walk(root).files {
             let rel = p.strip_prefix(root)?.to_string_lossy().replace('\\', "/");
-            if rel == "ConfigDumpInfo.xml" || rel.starts_with(".ibcmd/") {
+            if rel == "ConfigDumpInfo.xml"
+                || rel == crate::format_resolver::MANIFEST
+                || rel.starts_with(".ibcmd/")
+            {
                 continue;
             }
             files.insert(rel, std::fs::read(&p)?);
@@ -625,6 +695,221 @@ mod tests {
         assert!(
             error.contains("UnmappedProperty") && error.contains("no evidenced extension property"),
             "{error}"
+        );
+    }
+
+    #[test]
+    fn fill_uncontrolled_supplies_evidenced_defaults_only_when_adopted_and_absent() {
+        let mut adopted_group = Element {
+            name: "CommandGroup".into(),
+            children: vec![Element {
+                name: "Properties".into(),
+                children: vec![
+                    Element {
+                        name: "ObjectBelonging".into(),
+                        text: "Adopted".into(),
+                        ..Default::default()
+                    },
+                    Element {
+                        name: "Name".into(),
+                        text: "G".into(),
+                        ..Default::default()
+                    },
+                    Element {
+                        name: "Category".into(),
+                        text: "FormCommandBar".into(),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        fill_uncontrolled(&mut adopted_group);
+        assert_eq!(
+            adopted_group
+                .path(&["Properties", "Representation"])
+                .map(|e| e.text.as_str()),
+            Some("Auto")
+        );
+
+        let mut own_group = Element {
+            name: "CommandGroup".into(),
+            children: vec![Element {
+                name: "Properties".into(),
+                children: vec![Element {
+                    name: "Name".into(),
+                    text: "G".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        fill_uncontrolled(&mut own_group);
+        assert!(own_group.path(&["Properties", "Representation"]).is_none());
+
+        let mut adopted_form = Element {
+            name: "Form".into(),
+            children: vec![Element {
+                name: "Properties".into(),
+                children: vec![
+                    Element {
+                        name: "ObjectBelonging".into(),
+                        text: "Adopted".into(),
+                        ..Default::default()
+                    },
+                    Element {
+                        name: "Name".into(),
+                        text: "F".into(),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        fill_uncontrolled(&mut adopted_form);
+        assert_eq!(
+            adopted_form
+                .path(&["Properties", "FormType"])
+                .map(|e| e.text.as_str()),
+            Some("Ordinary")
+        );
+
+        let mut adopted_doc = Element {
+            name: "Document".into(),
+            children: vec![Element {
+                name: "Properties".into(),
+                children: vec![
+                    Element {
+                        name: "ObjectBelonging".into(),
+                        text: "Adopted".into(),
+                        ..Default::default()
+                    },
+                    Element {
+                        name: "Name".into(),
+                        text: "D".into(),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        fill_uncontrolled(&mut adopted_doc);
+        assert_eq!(
+            adopted_doc
+                .path(&["Properties", "NumberLength"])
+                .map(|e| e.text.as_str()),
+            Some("9")
+        );
+        assert_eq!(
+            adopted_doc
+                .path(&["Properties", "NumberType"])
+                .map(|e| e.text.as_str()),
+            Some("String")
+        );
+
+        let mut explicit_doc = Element {
+            name: "Document".into(),
+            children: vec![Element {
+                name: "Properties".into(),
+                children: vec![
+                    Element {
+                        name: "ObjectBelonging".into(),
+                        text: "Adopted".into(),
+                        ..Default::default()
+                    },
+                    Element {
+                        name: "Name".into(),
+                        text: "D2".into(),
+                        ..Default::default()
+                    },
+                    Element {
+                        name: "NumberLength".into(),
+                        text: "0".into(),
+                        ..Default::default()
+                    },
+                    Element {
+                        name: "NumberType".into(),
+                        text: "Number".into(),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        fill_uncontrolled(&mut explicit_doc);
+        assert_eq!(
+            explicit_doc
+                .path(&["Properties", "NumberLength"])
+                .map(|e| e.text.as_str()),
+            Some("0")
+        );
+        assert_eq!(
+            explicit_doc
+                .path(&["Properties", "NumberType"])
+                .map(|e| e.text.as_str()),
+            Some("Number")
+        );
+
+        let mut own_doc = Element {
+            name: "Document".into(),
+            children: vec![Element {
+                name: "Properties".into(),
+                children: vec![Element {
+                    name: "Name".into(),
+                    text: "D3".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        fill_uncontrolled(&mut own_doc);
+        assert!(own_doc.path(&["Properties", "NumberLength"]).is_none());
+        assert!(own_doc.path(&["Properties", "NumberType"]).is_none());
+
+        let mut adopted_coa = Element {
+            name: "ChartOfAccounts".into(),
+            children: vec![Element {
+                name: "Properties".into(),
+                children: vec![
+                    Element {
+                        name: "ObjectBelonging".into(),
+                        text: "Adopted".into(),
+                        ..Default::default()
+                    },
+                    Element {
+                        name: "Name".into(),
+                        text: "Хозрасчетный".into(),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        fill_uncontrolled(&mut adopted_coa);
+        assert_eq!(
+            adopted_coa
+                .path(&["Properties", "EditType"])
+                .map(|e| e.text.as_str()),
+            Some("InDialog")
+        );
+        assert_eq!(
+            adopted_coa
+                .path(&["Properties", "ChoiceMode"])
+                .map(|e| e.text.as_str()),
+            Some("BothWays")
+        );
+        assert_eq!(
+            adopted_coa
+                .path(&["Properties", "CreateOnInput"])
+                .map(|e| e.text.as_str()),
+            Some("DontUse")
         );
     }
 }

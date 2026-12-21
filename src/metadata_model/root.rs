@@ -162,6 +162,10 @@ pub fn version_row(facts: &ConfigurationFacts) -> Result<Vec<u8>> {
             facts.compatibility
         ),
     };
+    version_row_with_code(facts, format)
+}
+
+pub(crate) fn version_row_with_code(facts: &ConfigurationFacts, format: i64) -> Result<Vec<u8>> {
     let mut record = vec![
         Brace::num(facts.compatibility as i64),
         Brace::num(facts.features.len() as i64),
@@ -401,6 +405,13 @@ const SECTIONS: [Section; 7] = [
 /// that the configuration's modules, help and interface assets are stored
 /// under.
 pub const MODULE_GROUP_CLASS_ID: &str = "9cd510cd-abfc-11d4-9434-004095e12fc7";
+
+const MODERN_FORM_REFERENCES: [(&str, usize); 4] = [
+    ("DefaultDataHistoryChangeHistoryForm", 46),
+    ("DefaultDataHistoryVersionDataForm", 47),
+    ("DefaultDataHistoryVersionDifferencesForm", 48),
+    ("DefaultCollaborationSystemUsersChoiceForm", 50),
+];
 
 const DESIGN_TIME_REFERENCE_CLASS_ID: &str = "157fa490-4ce9-11d4-9415-008048da11f9";
 const USE_PURPOSE_CLASS_ID: &str = "1708fdaa-cbce-4289-b373-07a5a74bee91";
@@ -667,6 +678,9 @@ pub(super) fn configuration_shape(
     object: &ObjectXml<'_>,
     context: &DescriptorContext,
 ) -> Result<ConfigurationShape> {
+    if let Some(plan) = &context.source.cf_format {
+        return Ok(plan.shape());
+    }
     let compatibility = compatibility_of(object.properties()?)?;
     Ok(if super::common::stores_layout_8_5_1(context) {
         ConfigurationShape::V76
@@ -690,11 +704,6 @@ fn properties_tuple(
         ("URLExternalDataStorage", &[][..]),
         ("Content", &[][..]),
         ("DefaultReportAppearanceTemplate", &[][..]),
-        ("DefaultDynamicListSettingsForm", &[][..]),
-        ("DefaultDataHistoryChangeHistoryForm", &[][..]),
-        ("DefaultDataHistoryVersionDataForm", &[][..]),
-        ("DefaultDataHistoryVersionDifferencesForm", &[][..]),
-        ("DefaultCollaborationSystemUsersChoiceForm", &[][..]),
         ("RequiredMobileApplicationPermissions", &[][..]),
         ("StandaloneConfigurationRestrictionRoles", &[][..]),
         ("MobileApplicationURLs", &[][..]),
@@ -774,8 +783,13 @@ fn properties_tuple(
         Brace::num(shape.tag()),
         // 1: the header, keyed by the module group.
         brace_list![Brace::num(0), md_base(module_group, p)],
-        // 2
-        Brace::str(text_of(p, "NamePrefix")),
+        // 2: keep the previously admitted historical V67 route. The
+        // measured V68/V76 layouts put NamePrefix at 42 instead.
+        Brace::str(if shape == ConfigurationShape::V67 {
+            text_of(p, "NamePrefix")
+        } else {
+            ""
+        }),
         // 3: `ScriptVariant`, not `DefaultRunMode`. Over 21 corpora the
         // field is `0` on the one English configuration (ERP WE English) and
         // `1` on the 20 Russian ones, while the run mode is `Managed` on that
@@ -844,9 +858,11 @@ fn properties_tuple(
         reference(p, "DefaultReportSettingsForm", "CommonForm", context)?,
         // 33
         use_purposes(p)?,
-        // 34, 35
+        // 34
         nil(),
-        nil(),
+        // 35: `<DefaultDynamicListSettingsForm>`, verified against native 1C
+        // `ibcmd.exe` (8.3.27.2490 and 8.5.1.1343).
+        reference(p, "DefaultDynamicListSettingsForm", "CommonForm", context)?,
         // 36
         enum_of(
             p,
@@ -871,10 +887,20 @@ fn properties_tuple(
             &[("Use", 0), ("UseWithWarnings", 1), ("DontUse", 2)],
             "DontUse",
         )?,
-        // 42
-        Brace::str(""),
+        // 42: NamePrefix in native V68 and V76.
+        Brace::str(if shape == ConfigurationShape::V67 {
+            ""
+        } else {
+            text_of(p, "NamePrefix")
+        }),
         // 43
-        compatibility,
+        context
+            .source
+            .cf_format
+            .as_ref()
+            .and_then(|plan| plan.manifest.extension_compatibility())
+            .map(|code| Brace::num(i64::from(code)))
+            .unwrap_or(compatibility),
         // 44, 45
         Brace::num(1),
         Brace::num(0),
@@ -900,6 +926,13 @@ fn properties_tuple(
         // 59
         share_request_types(p)?,
     ];
+    for (name, slot) in MODERN_FORM_REFERENCES {
+        if shape == ConfigurationShape::V67 {
+            require_default(p, name, &[])?;
+        } else {
+            fields[slot] = reference(p, name, "CommonForm", context)?;
+        }
+    }
     match shape {
         ConfigurationShape::V67 => {}
         ConfigurationShape::V68 => fields.push(Brace::num(1)),
@@ -914,7 +947,9 @@ fn properties_tuple(
             fields.push(localized(p.child("Caption")));
             fields.push(localized(p.child("ShortCaption")));
             fields.push(Brace::num(0));
-            let (dialogs, dont_use) = v76_window_and_migration(p)?;
+            let legacy_import = context.source.effective_build_route()
+                == Some(crate::format_resolver::BuildCodecRoute::Xml2_20ToV76);
+            let (dialogs, dont_use) = v76_window_and_migration(p, legacy_import)?;
             fields.push(Brace::num(dialogs));
             fields.push(Brace::num(dont_use));
             // 69 .. 76: the eight auxiliary forms (all empty, checked above).
@@ -932,7 +967,12 @@ fn properties_tuple(
 /// that names neither property, and what 8.5 prints for a configuration
 /// without them (`mssql_dump::refs::configuration_properties_8_5_1`). Which
 /// field holds which is not known, so only these two pairs are written.
-fn v76_window_and_migration(p: &Element) -> Result<(i64, i64)> {
+fn v76_window_and_migration(p: &Element, legacy_import: bool) -> Result<(i64, i64)> {
+    if legacy_import {
+        require_default(p, "ClientApplicationWindowsOpenVariant", &[])?;
+        require_default(p, "Version85InterfaceMigrationMode", &[])?;
+        return Ok((1, 1));
+    }
     let text = |name: &str, default: &'static str| match text_of(p, name) {
         "" => default,
         text => text,

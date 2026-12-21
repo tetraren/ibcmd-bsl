@@ -524,7 +524,12 @@ pub(super) fn metadata_source_for_object_fields(
         7 if header_index == Some(2) => Some(("Interface", "Interfaces")),
         9 => Some(("CommonCommand", "CommonCommands")),
         12 if header_index == Some(1) => Some(("CommonModule", "CommonModules")),
-        14 if header_index == Some(1) => Some(("Constant", "Constants")),
+        14 if header_index == Some(1)
+            && (field_starts_with(fields.get(1), "{25,")
+                || field_starts_with(fields.get(1), "{27,")) =>
+        {
+            Some(("Constant", "Constants"))
+        }
         14 => Some(("FilterCriterion", "FilterCriteria")),
         16 if header_index == Some(3) && fields.len() == 12 => {
             Some(("DataProcessor", "DataProcessors"))
@@ -556,7 +561,9 @@ pub(super) fn metadata_source_for_object_fields(
             Some(("AccountingRegister", "AccountingRegisters"))
         }
         25 | 26 => Some(("DocumentJournal", "DocumentJournals")),
-        28 if header_index == Some(1) => Some(("BusinessProcess", "BusinessProcesses")),
+        28 if header_index == Some(1) && field_starts_with(fields.get(1), "{0,") => {
+            Some(("BusinessProcess", "BusinessProcesses"))
+        }
         28 => Some(("AccumulationRegister", "AccumulationRegisters")),
         30 => Some(("BusinessProcess", "BusinessProcesses")),
         32 if header_index == Some(1) => Some(("Task", "Tasks")),

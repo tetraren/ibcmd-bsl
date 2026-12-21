@@ -133,17 +133,23 @@ impl MxlSpreadsheetWritePlan {
         output_format_index_map: BTreeMap<usize, usize>,
         format_count: usize,
     ) -> Result<Self, MxlDiagnostic> {
-        let projection_complete = format_count > 0
-            && output_format_indices.len() == format_count
-            && output_format_index_map.len() == format_count
-            && output_format_indices
-                .iter()
-                .enumerate()
-                .all(|(offset, index)| {
-                    *index > 0
-                        && *index <= format_count
-                        && output_format_index_map.get(index).copied() == Some(offset + 1)
-                });
+        let published_count = output_format_indices.len();
+        let empty_format_pool = format_count == 0
+            && published_count == 0
+            && output_format_index_map.is_empty();
+        let projection_complete = empty_format_pool
+            || (format_count > 0
+                && published_count > 0
+                && published_count <= format_count
+                && output_format_index_map.len() == published_count
+                && output_format_indices
+                    .iter()
+                    .enumerate()
+                    .all(|(offset, index)| {
+                        *index > 0
+                            && *index <= format_count
+                            && output_format_index_map.get(index).copied() == Some(offset + 1)
+                    }));
         let expected_xml_to_canonical = output_format_indices
             .iter()
             .enumerate()
@@ -151,7 +157,8 @@ impl MxlSpreadsheetWritePlan {
             .collect::<BTreeMap<_, _>>();
         let format_map_matches_projection = match &format_map {
             MxlFormatReferenceMap::Identity { slots } => {
-                *slots == format_count
+                *slots == published_count
+                    && published_count == format_count
                     && output_format_indices
                         .iter()
                         .enumerate()
@@ -164,13 +171,13 @@ impl MxlSpreadsheetWritePlan {
                 canonical_to_xml,
                 xml_to_canonical,
             } => {
-                canonical_to_xml.len() == format_count
-                    && xml_to_canonical.len() == format_count
+                canonical_to_xml.len() == published_count
+                    && xml_to_canonical.len() == published_count
                     && canonical_to_xml.iter().all(|(canonical, xml)| {
                         *canonical > 0
                             && *canonical <= format_count
                             && *xml > 0
-                            && *xml <= format_count
+                            && *xml <= published_count
                             && xml_to_canonical.get(xml).copied() == Some(*canonical)
                     })
                     && canonical_to_xml == &output_format_index_map
@@ -200,6 +207,29 @@ mod tests {
         MxlPaletteProvenance {
             raw_slots: Vec::new(),
         }
+    }
+
+    #[test]
+    fn write_plan_accepts_empty_format_pool_identity_projection() {
+        let plan = MxlSpreadsheetWritePlan::new(
+            palette(),
+            MxlFormatReferenceMap::identity(0),
+            Vec::new(),
+            BTreeMap::new(),
+            0,
+        )
+        .unwrap();
+        assert!(plan.output_format_indices.is_empty());
+        // Non-empty format pool with empty output still fails closed.
+        let err = MxlSpreadsheetWritePlan::new(
+            palette(),
+            MxlFormatReferenceMap::identity(0),
+            Vec::new(),
+            BTreeMap::new(),
+            1,
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), "mxl.writer.format-plan-incomplete");
     }
 
     #[test]

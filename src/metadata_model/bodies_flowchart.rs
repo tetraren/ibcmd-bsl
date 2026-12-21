@@ -187,10 +187,20 @@ const TEXT_LOCATIONS: &[(&str, i64)] = &[("FirstSegment", 0), ("Middle", 1)];
 const ARROWS: &[(&str, i64)] = &[("None", 0), ("Filled", 1), ("Blank", 2)];
 const SHAPES: &[(&str, i64)] = &[
     ("None", 0),
+    // Native 8.3.27.2490 GraphicalSchema decoration records: joined by id
+    // in ten templates. File (21), Folder (3) and Ellipse (2) agree;
+    // 74 Block/Document objects in those sources retain their previous codes.
+    ("File", 1),
+    ("Folder", 2),
     ("Document", 10),
     ("Block", 11),
     ("HorizontalBrackets", 12),
+    ("Ellipse", 13),
 ];
+
+pub(crate) fn decoration_shape_name(value: i64) -> Option<&'static str> {
+    SHAPES.iter().find_map(|&(name, n)| (n == value).then_some(name))
+}
 
 impl<'a> Flowchart<'a> {
     fn new(
@@ -317,7 +327,7 @@ impl<'a> Flowchart<'a> {
     }
 
     /// `{7,<back>,<line>,<text>,<font>,<tooltip>,<h align>,<v align>,
-    /// <picture location>,<z order>,<hyperlink>,<transparent>,0,0}`.
+    /// <picture location>,<z order>,<hyperlink>,<transparent>,<group number>,0}`.
     fn style(&self, properties: &Element) -> Result<Brace> {
         Ok(brace_list![
             Brace::num(7),
@@ -344,7 +354,15 @@ impl<'a> Flowchart<'a> {
             Brace::num(number(text(properties, "ZOrder"), "ZOrder")?),
             Brace::flag(flag(properties, "Hyperlink")),
             Brace::flag(flag(properties, "Transparent")),
-            Brace::num(0),
+            Brace::num(
+                properties
+                    .child_text("GroupNumber")
+                    .unwrap_or("0")
+                    .trim()
+                    .parse::<u32>()
+                    .context("invalid flowchart GroupNumber")?
+                    .into()
+            ),
             Brace::num(0),
         ])
     }

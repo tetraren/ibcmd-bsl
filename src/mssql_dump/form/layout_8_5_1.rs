@@ -195,6 +195,124 @@ pub(in crate::mssql_dump) struct FormFactsV8_5_1 {
     pub(in crate::mssql_dump) unknown_palette_colors: Vec<String>,
 }
 
+/// Optional service-record slots inside an extended 8.5 root trailer:
+/// `(logical_slot, expected_service_record_id)`.
+const ROOT_TRAILER_SERVICE_SLOTS_8_5_1: [(usize, &str); 3] = [(2, "-2"), (3, "-3"), (9, "-4")];
+
+fn expected_root_trailer_service_id(logical_slot: usize) -> Option<&'static str> {
+    ROOT_TRAILER_SERVICE_SLOTS_8_5_1
+        .iter()
+        .find_map(|&(slot, id)| (slot == logical_slot).then_some(id))
+}
+
+/// Locates the 8.5 root trailer (`{59,...}` revision tuple followed by 12
+/// logical slots, optionally interspersed with up to 3 service records at
+/// logical slots 2/3/9 when their flag is `1`).
+///
+/// Returns `(kept_len, logical_slot_indices)` where `kept_len` is the index of
+/// the first appended trailer member (`slice[kept_len - 2]` is `{59,...}`) and
+/// `logical_slot_indices` holds the 12 physical indices inside `slice` that
+/// form `root_tail`.
+fn match_root_trailer_8_5_1<T>(
+    slice: &[T],
+    is_rev59: impl Fn(&T) -> bool,
+    is_one: impl Fn(&T) -> bool,
+    is_service_record: impl Fn(&T, &str) -> bool,
+) -> Option<(usize, [usize; ROOT_TRAILER_APPENDED_8_5_1])> {
+    if slice.len() > ROOT_TRAILER_APPENDED_8_5_1 + 2 {
+        let kept = slice.len() - ROOT_TRAILER_APPENDED_8_5_1;
+        if is_rev59(&slice[kept - 2]) {
+            let indices = std::array::from_fn(|offset| kept + offset);
+            return Some((kept, indices));
+        }
+    }
+    for extra in 1..=ROOT_TRAILER_SERVICE_SLOTS_8_5_1.len() {
+        let phys_tail = ROOT_TRAILER_APPENDED_8_5_1 + extra;
+        if slice.len() <= phys_tail + 2 {
+            continue;
+        }
+        let kept = slice.len() - phys_tail;
+        if !is_rev59(&slice[kept - 2]) || !is_one(&slice[kept - 1]) {
+            continue;
+        }
+        let mut cursor = kept;
+        let mut logical = [0usize; ROOT_TRAILER_APPENDED_8_5_1];
+        let mut skipped = 0usize;
+        let mut valid = true;
+        for (slot, out_index) in logical.iter_mut().enumerate() {
+            if cursor >= slice.len() {
+                valid = false;
+                break;
+            }
+            *out_index = cursor;
+            let value = &slice[cursor];
+            cursor += 1;
+            if let Some(expected_id) = expected_root_trailer_service_id(slot)
+                && is_one(value)
+            {
+                if cursor < slice.len() && is_service_record(&slice[cursor], expected_id) {
+                    cursor += 1;
+                    skipped += 1;
+                } else {
+                    valid = false;
+                    break;
+                }
+            }
+        }
+        if valid && cursor == slice.len() && skipped == extra {
+            return Some((kept, logical));
+        }
+    }
+    None
+}
+
+fn is_root_trailer_rev59_str(field: &str) -> bool {
+    field
+        .trim_start()
+        .strip_prefix('{')
+        .is_some_and(|rest| {
+            rest.trim_start()
+                .strip_prefix(FORM_ROOT_REVISION_8_5_1)
+                .is_some_and(|after| after.trim_start().starts_with(','))
+        })
+}
+
+fn is_root_trailer_service_record_str(field: &str, expected_id: &str) -> bool {
+    let Some(members) = super::super::split_1c_braced_fields(field.trim(), 0) else {
+        return false;
+    };
+    if members.len() < 20 || members[0].trim() != "22" {
+        return false;
+    }
+    let Some(identity) = super::super::split_1c_braced_fields(members[1].trim(), 0) else {
+        return false;
+    };
+    identity.len() == 2
+        && identity[0].trim() == expected_id
+        && identity[1].trim() == FORM_ITEM_CLASS_UUID
+}
+
+fn is_root_trailer_rev59_node(node: &Node) -> bool {
+    node.list()
+        .and_then(|members| members.first())
+        .and_then(Node::leaf)
+        == Some(FORM_ROOT_REVISION_8_5_1)
+}
+
+fn is_root_trailer_service_record_node(node: &Node, expected_id: &str) -> bool {
+    let Some(members) = node.list() else {
+        return false;
+    };
+    if members.len() < 20 || members[0].leaf() != Some("22") {
+        return false;
+    }
+    matches!(
+        members[1].list(),
+        Some([Node::Leaf(id), Node::Leaf(class)])
+            if id == expected_id && class == FORM_ITEM_CLASS_UUID
+    )
+}
+
 pub(in crate::mssql_dump) fn is_form_body_8_5_1(body: &ParsedFormBodyBlob) -> bool {
     let declares_revision = body
         .layout
@@ -206,19 +324,17 @@ pub(in crate::mssql_dump) fn is_form_body_8_5_1(body: &ParsedFormBodyBlob) -> bo
                 .is_some_and(|after| after.trim_start().starts_with(','))
         });
     // The revision alone is a number any hand-made record can carry; an 8.5
-    // root also ends in its trailer, whose own `{59,...}` revision tuple sits
-    // 14 members from the end.
+    // root also ends in its trailer (`{59,...}` followed by 12 logical slots,
+    // with up to 3 optional `{22,{-2|-3|-4,U},...}` service records).
     declares_revision
         && super::super::split_1c_braced_fields(&body.layout, 0).is_some_and(|fields| {
-            fields.len() > ROOT_TRAILER_APPENDED_8_5_1 + 2
-                && fields[fields.len() - ROOT_TRAILER_APPENDED_8_5_1 - 2]
-                    .trim_start()
-                    .strip_prefix('{')
-                    .is_some_and(|rest| {
-                        rest.trim_start()
-                            .strip_prefix(FORM_ROOT_REVISION_8_5_1)
-                            .is_some_and(|after| after.trim_start().starts_with(','))
-                    })
+            match_root_trailer_8_5_1(
+                &fields,
+                |field| is_root_trailer_rev59_str(field),
+                |field| field.trim() == "1",
+                |field, expected_id| is_root_trailer_service_record_str(field, expected_id),
+            )
+            .is_some()
         })
 }
 
@@ -227,35 +343,40 @@ pub(in crate::mssql_dump) fn down_convert_form_body_8_5_1(
     body: &ParsedFormBodyBlob,
 ) -> Result<(ParsedFormBodyBlob, FormFactsV8_5_1)> {
     let mut facts = FormFactsV8_5_1::default();
-    let mut root = parse_node(&body.layout)?;
-    root = convert_primitives(root, &mut facts);
-    root = convert_items(root, &mut facts)?;
-    root = convert_values_and_commands(root, &mut facts)?;
-    if !facts.unknown_palette_colors.is_empty() {
-        bail!(
-            "8.5 form body carries colour tuples no palette names: {:?}",
-            facts.unknown_palette_colors
-        );
-    }
+    let root = parse_node(&body.layout)?;
     let Node::List(mut root_members) = root else {
         bail!("8.5 form layout is not a tuple");
     };
     if root_members.first().and_then(Node::leaf) != Some(FORM_ROOT_REVISION_8_5_1) {
         bail!("8.5 form layout does not declare root revision 59");
     }
-    root_members[0] = Node::Leaf(FORM_ROOT_REVISION_8_3.to_owned());
-    let kept = root_members
-        .len()
-        .checked_sub(ROOT_TRAILER_APPENDED_8_5_1)
-        .ok_or_else(|| anyhow!("8.5 form root is shorter than its appended trailer"))?;
-    facts.root_tail = root_members.split_off(kept);
+    // Split the root trailer before `convert_items` so optional trailer service
+    // records (`{22,{-2|-3|-4,U},...}`) never pollute `facts.items` or child
+    // items.
+    let (kept, logical_indices) = match_root_trailer_8_5_1(
+        &root_members,
+        is_root_trailer_rev59_node,
+        |node| node.leaf() == Some("1"),
+        is_root_trailer_service_record_node,
+    )
+    .ok_or_else(|| anyhow!("8.5 form root trailer does not carry its `{{59,...}}` revision tuple"))?;
+    let raw_tail: Vec<Node> = logical_indices
+        .into_iter()
+        .map(|index| root_members[index].clone())
+        .collect();
+    root_members.truncate(kept);
+    facts.root_tail = raw_tail
+        .into_iter()
+        .map(|node| convert_primitives(node, &mut facts))
+        .collect();
     facts.root_scale = kept
         .checked_sub(8)
         .and_then(|index| root_members.get(index))
         .and_then(Node::leaf)
         .filter(|value| is_int(value))
         .map(str::to_owned);
-    // The trailer's own revision tuple sits one member before its end.
+    root_members[0] = Node::Leaf(FORM_ROOT_REVISION_8_3.to_owned());
+    // The trailer's own revision tuple sits one member before `kept`.
     let revision_index = root_members
         .len()
         .checked_sub(2)
@@ -268,7 +389,17 @@ pub(in crate::mssql_dump) fn down_convert_form_body_8_5_1(
         }
         _ => bail!("8.5 form root trailer does not carry its `{{59,...}}` revision tuple"),
     }
-    let layout = Node::List(root_members).to_text();
+    let mut kept_root = Node::List(root_members);
+    kept_root = convert_primitives(kept_root, &mut facts);
+    kept_root = convert_items(kept_root, &mut facts)?;
+    kept_root = convert_values_and_commands(kept_root, &mut facts)?;
+    if !facts.unknown_palette_colors.is_empty() {
+        bail!(
+            "8.5 form body carries colour tuples no palette names: {:?}",
+            facts.unknown_palette_colors
+        );
+    }
+    let layout = kept_root.to_text();
 
     let mut trailing = Vec::with_capacity(body.trailing.len());
     // The base form of an adopted form is a record of its own: its items number
@@ -643,6 +774,8 @@ pub(in crate::mssql_dump) fn bag_revision(
         ("22", "6", "2", 4) => ("2", 0),
         ("22", "8", "1", 2) => ("1", 0),
         ("22", "9", "1", 4) => ("0", 1),
+        // Platform 8.5 selection-actions panel (`...ПанельДействийВыделенныхСтрок`).
+        ("22", "10", "0", 4) => ("0", 0),
         // Fields, by field kind.
         ("37", "1", "12", 21) => ("11", 1),
         ("37", "2", "38", 71) => ("36", 5),
@@ -806,5 +939,86 @@ mod tests {
             node.to_text(),
             "{4,{59,0,\"a,\"\"b}\"},{#base64:QUJD\r\nREVG},{},{1,}}"
         );
+    }
+
+    fn service_record(id: &str) -> String {
+        let mut fields = vec![
+            "22".to_owned(),
+            format!("{{{id},{FORM_ITEM_CLASS_UUID}}}"),
+        ];
+        fields.extend((0..18).map(|_| "0".to_owned()));
+        format!("{{{}}}", fields.join(","))
+    }
+
+    fn dummy_body(layout: String) -> ParsedFormBodyBlob {
+        crate::module_blob::parse_form_body_plain(&format!(
+            "{{4,{layout},\"\",{{0,0}},{{0,0}},{{0,0}},{{0,0}},0,0}}"
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn recognizes_and_down_converts_extended_root_59_trailer_with_service_records() {
+        let mut members = vec!["59".to_owned()];
+        members.extend((0..8).map(|_| "0".to_owned()));
+        // kept = 11 (1 + 8 + 2), so root_scale sits at kept - 8 = 3.
+        members[3] = "110".to_owned();
+        members.push("{59,0}".to_owned());
+        members.push("1".to_owned());
+        // 15 physical slots -> 12 logical slots with service records at 2/3/9.
+        members.extend([
+            "{0}".to_owned(),
+            "{0}".to_owned(),
+            "1".to_owned(),
+            service_record("-2"),
+            "1".to_owned(),
+            service_record("-3"),
+            "3".to_owned(),
+            "0".to_owned(),
+            "2".to_owned(),
+            "4".to_owned(),
+            "0".to_owned(),
+            "1".to_owned(),
+            service_record("-4"),
+            "2".to_owned(),
+            "0".to_owned(),
+        ]);
+        let body = dummy_body(format!("{{{}}}", members.join(",")));
+        assert!(is_form_body_8_5_1(&body));
+        let (converted, facts) = down_convert_form_body_8_5_1(&body).unwrap();
+        assert_eq!(facts.root_tail.len(), 12);
+        assert_eq!(facts.root_tail[4].as_leaf(), Some("3"));
+        assert_eq!(facts.root_tail[7].as_leaf(), Some("4"));
+        assert_eq!(facts.root_tail[10].as_leaf(), Some("2"));
+        assert_eq!(facts.root_scale.as_deref(), Some("110"));
+        assert!(facts.items.is_empty());
+        assert!(converted.layout.starts_with("{50,"));
+        assert!(converted.layout.ends_with("{50,0},1}"));
+    }
+
+    #[test]
+    fn rejects_extended_root_59_trailer_with_wrong_service_record_id() {
+        let mut members = vec!["59".to_owned()];
+        members.extend((0..8).map(|_| "0".to_owned()));
+        members.push("{59,0}".to_owned());
+        members.push("1".to_owned());
+        members.extend([
+            "{0}".to_owned(),
+            "{0}".to_owned(),
+            "1".to_owned(),
+            service_record("-99"),
+            "0".to_owned(),
+            "3".to_owned(),
+            "0".to_owned(),
+            "2".to_owned(),
+            "4".to_owned(),
+            "0".to_owned(),
+            "0".to_owned(),
+            "2".to_owned(),
+            "0".to_owned(),
+        ]);
+        let body = dummy_body(format!("{{{}}}", members.join(",")));
+        assert!(!is_form_body_8_5_1(&body));
+        assert!(down_convert_form_body_8_5_1(&body).is_err());
     }
 }

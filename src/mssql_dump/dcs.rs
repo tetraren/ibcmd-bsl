@@ -702,8 +702,212 @@ pub(crate) fn normalize_data_composition_schema_template_documents_with_profiles
         with_area.extend_from_slice(&source[offset..]);
         source = with_area;
     }
-    Ok(without_empty_local_string_items(source))
+    let source = without_empty_local_string_items(source);
+    if let Some(rewritten) = std::str::from_utf8(&source).ok().and_then(legacy_dcs_template_source_edits) {
+        return Ok(rewritten.into_bytes());
+    }
+    Ok(source)
 }
+
+// Narrow source-template projections independently matched against both native
+// exporters. Run after composing the primary, settings and area fragments:
+// they have separate emitters. Do not apply to a form's ListSettings or to
+// direct XML copied unchanged from an asset.
+fn legacy_dcs_template_source_edits(text: &str) -> Option<String> {
+    #[derive(PartialEq, Eq)]
+    enum Kind { DataSet, Field, Appearance, Input, Output, ChoiceItem, OutputItem, AppearanceItem, Parameter, Use, StringValue, ChoiceValue, Other }
+    struct Frame {
+        kind: Kind,
+        start: usize,
+        body: usize,
+        count: usize,
+        children: Vec<(Kind, std::ops::Range<usize>, std::ops::Range<usize>)>,
+        disabled_defaults: Vec<std::ops::Range<usize>>,
+    }
+    // The slice reader skips a UTF-8 BOM without counting it in offsets.
+    // Parse the suffix explicitly and keep edit ranges in the original XML.
+    let xml = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let prefix_bytes = text.len() - xml.len();
+    let mut reader = NsReader::from_str(xml);
+    reader.config_mut().trim_text(false);
+    let mut stack: Vec<Frame> = Vec::new();
+    let mut edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+    loop {
+        let start = usize::try_from(reader.buffer_position())
+            .ok()?
+            .checked_add(prefix_bytes)?;
+        let event = reader.read_event().ok()?;
+        let end = usize::try_from(reader.buffer_position())
+            .ok()?
+            .checked_add(prefix_bytes)?;
+        let is_empty = matches!(&event, Event::Empty(_));
+        match event {
+            Event::Start(event) | Event::Empty(event) => {
+                let (ns, local) = reader.resolve_element(event.name());
+                let (ns, local) = (namespace_ref(&ns), local.as_ref());
+                if stack.is_empty() && (ns != Some(DCS_SCHEMA_NS) || local != b"DataCompositionSchema") {
+                    return None;
+                }
+                let parent = stack.last().map(|f| &f.kind);
+                let kind = match (ns, local, parent) {
+                    (Some(DCS_SCHEMA_NS), b"dataSet", _) => Kind::DataSet,
+                    (Some(DCS_SCHEMA_NS), b"field", Some(Kind::DataSet)) => Kind::Field,
+                    (Some(DCS_SCHEMA_NS), b"appearance", Some(Kind::Field)) => Kind::Appearance,
+                    (Some(DCS_SCHEMA_NS), b"inputParameters", _) => Kind::Input,
+                    (Some(DCS_SETTINGS_NS), b"outputParameters", _) => Kind::Output,
+                    (Some(DCS_CORE_NS), b"item", Some(Kind::Input))
+                        if !event_has_ordinary_attributes(&event)? => Kind::ChoiceItem,
+                    (Some(DCS_CORE_NS), b"item", Some(Kind::Output))
+                        if data_composition_xsi_type_is(&reader, &event, DCS_SETTINGS_NS, b"SettingsParameterValue")?
+                        && dcs_template_has_only_type(&reader, &event)? => Kind::OutputItem,
+                    (Some(DCS_CORE_NS), b"item", Some(Kind::Appearance))
+                        if data_composition_xsi_type_is(&reader, &event, DCS_SETTINGS_NS, b"SettingsParameterValue")?
+                        && dcs_template_has_only_type(&reader, &event)? => Kind::AppearanceItem,
+                    (Some(DCS_CORE_NS), b"parameter", Some(Kind::ChoiceItem | Kind::OutputItem | Kind::AppearanceItem))
+                        if !event_has_ordinary_attributes(&event)? => Kind::Parameter,
+                    (Some(DCS_CORE_NS), b"use", Some(Kind::OutputItem | Kind::AppearanceItem))
+                        if !event_has_ordinary_attributes(&event)? => Kind::Use,
+                    (Some(DCS_CORE_NS), b"value", Some(Kind::ChoiceItem))
+                        if data_composition_xsi_type_is(&reader, &event, DCS_CORE_NS, b"ChoiceParameterLinks")?
+                        && dcs_template_has_only_type(&reader, &event)? => Kind::ChoiceValue,
+                    (Some(DCS_CORE_NS), b"value", Some(Kind::OutputItem | Kind::AppearanceItem))
+                        if data_composition_xsi_type_is(&reader, &event, XS_NS, b"string")?
+                        && dcs_template_has_only_type(&reader, &event)? => Kind::StringValue,
+                    _ => Kind::Other,
+                };
+                if let Some(frame) = stack.last_mut() {
+                    frame.count = frame.count.checked_add(1)?;
+                }
+                if is_empty {
+                    if ns == Some(DCS_CORE_NS) && local == b"value"
+                        && data_composition_xsi_type_is(&reader, &event, DATA_UI_NS, b"Font")?
+                    {
+                        let tag = text.get(start..end)?;
+                        if let Some(normalized) = legacy_dcs_absolute_font_tag(tag)
+                            && normalized != tag
+                        {
+                            edits.push((start..end, normalized));
+                        }
+                    }
+                } else {
+                    stack.push(Frame { kind, start, body: end, count: 0, children: Vec::new(), disabled_defaults: Vec::new() });
+                }
+            }
+            Event::End(_) => {
+                let frame = stack.pop()?;
+                if frame.kind == Kind::Output && frame.count > frame.disabled_defaults.len() {
+                    edits.extend(frame.disabled_defaults.into_iter().map(|span| (span, String::new())));
+                }
+                if let Some(parent) = stack.last_mut()
+                    && matches!(parent.kind, Kind::ChoiceItem | Kind::OutputItem | Kind::AppearanceItem)
+                    && parent.children.len() < 4
+                {
+                    if frame.kind == Kind::ChoiceValue || frame.count == 0 {
+                        parent.children.push((frame.kind, frame.body..start, frame.start..end));
+                    }
+                } else if frame.kind == Kind::ChoiceItem && frame.count == 2 {
+                    if let [(Kind::Parameter, parameter, _), (Kind::ChoiceValue, _, _)] = frame.children.as_slice()
+                        && text.get(parameter.clone())? == "ChoiceParameterLinks"
+                    {
+                        edits.push((parameter.clone(), "СвязиПараметровВыбора".to_owned()));
+                    }
+                } else if frame.kind == Kind::AppearanceItem && frame.count == frame.children.len() {
+                    let pair = match frame.children.as_slice() {
+                        [(Kind::Parameter, parameter, _), (Kind::StringValue, value, _)] => Some((parameter, value)),
+                        [(Kind::Use, used, _), (Kind::Parameter, parameter, _), (Kind::StringValue, value, _)]
+                            if text.get(used.clone())? == "false" => Some((parameter, value)),
+                        _ => None,
+                    };
+                    if let Some((parameter, value)) = pair
+                        && text.get(parameter.clone())? == "Format"
+                        // Independently measured on Russian formatting directives;
+                        // English directives and opaque string values are not covered.
+                        && text.get(value.clone())?.split_once('=').is_some_and(|(key, value)|
+                            matches!(key, "ДЛФ" | "ЧДЦ" | "ДФ") && !value.is_empty())
+                    {
+                        edits.push((parameter.clone(), "Формат".to_owned()));
+                    }
+                } else if frame.kind == Kind::OutputItem && frame.count == 3 {
+                    if let [(Kind::Use, used, use_line), (Kind::Parameter, parameter, _), (Kind::StringValue, value, _)] = frame.children.as_slice()
+                        && text.get(parameter.clone())? == "МакетОформления"
+                        && text.get(value.clone())? == "Main"
+                    {
+                        match text.get(used.clone())? {
+                            "false" => if let Some(line) = legacy_dcs_standalone_lines(text, frame.start..end) {
+                                stack.last_mut()?.disabled_defaults.push(line);
+                            },
+                            "true" => if let Some(line) = legacy_dcs_standalone_lines(text, use_line.clone()) {
+                                edits.push((line, String::new()));
+                            },
+                            _ => (),
+                        }
+                    }
+                }
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    if edits.is_empty() { return None; }
+    edits.sort_unstable_by_key(|(span, _)| span.start);
+    let mut out = String::with_capacity(text.len());
+    let mut pos = 0;
+    for (span, replacement) in edits {
+        out.push_str(text.get(pos..span.start)?);
+        out.push_str(&replacement);
+        pos = span.end;
+    }
+    out.push_str(text.get(pos..)?);
+    Some(out)
+}
+
+fn legacy_dcs_standalone_lines(text: &str, span: std::ops::Range<usize>) -> Option<std::ops::Range<usize>> {
+    let line_start = text.get(..span.start)?.rfind('\n').map_or(0, |i| i + 1);
+    (text.get(line_start..span.start)?.bytes().all(|b| b == b'\t')
+        && text.get(span.end..)?.starts_with("\r\n")).then_some(line_start..span.end + 2)
+}
+
+fn dcs_template_has_only_type(
+    reader: &NsReader<&[u8]>,
+    event: &quick_xml::events::BytesStart<'_>,
+) -> Option<bool> {
+    let mut count = 0;
+    for attribute in event.attributes() {
+        let attribute = attribute.ok()?;
+        if is_xmlns_attribute(attribute.key.as_ref()) { continue; }
+        let (ns, local) = reader.resolve_attribute(attribute.key);
+        if namespace_ref(&ns) != Some(XSI_NS) || local.as_ref() != b"type" { return Some(false); }
+        count += 1;
+    }
+    Some(count == 1)
+}
+
+fn legacy_dcs_absolute_font_tag(tag: &str) -> Option<String> {
+    let parsed = scan_form_server_state_start_tag(tag)?;
+    if !parsed.empty || !parsed.attributes.iter().any(|(name, value, _)| *name == "kind" && *value == "Absolute") {
+        return None;
+    }
+    let body = tag.strip_suffix("/>")?;
+    let mut edited = String::with_capacity(tag.len() + 12);
+    if let Some((name, value, quote)) = parsed.attributes.iter().find(|(name, _, _)| *name == "scale") {
+        let name_at = (name.as_ptr() as usize).checked_sub(tag.as_ptr() as usize)?;
+        let value_at = (value.as_ptr() as usize).checked_sub(tag.as_ptr() as usize)?;
+        let before = body.get(..name_at)?.strip_suffix(' ')?;
+        let after = body.get(value_at.checked_add(value.len())?.checked_add(1)?..)?;
+        edited.push_str(before);
+        edited.push_str(after);
+        edited.push_str(" scale=");
+        edited.push(*quote);
+        edited.push_str(value);
+        edited.push(*quote);
+        edited.push_str("/>");
+    } else {
+        edited.push_str(body);
+        edited.push_str(" scale=\"100\"/>");
+    }
+    Some(edited)
+}
+
 
 /// Drops the `<v8:item>` whose `<v8:content/>` is empty from a localized
 /// string, and closes a localized string that is left with no item.
@@ -1322,6 +1526,9 @@ pub(crate) fn transliterate_form_attributes_conditional_appearance_document(
         object_refs,
         DataCompositionDocumentMode::FormListSettingsChild,
     );
+    // Both native .2490/.1343 Attributes wrappers use the Form root's
+    // ent prefix for AccountType; their standalone storage declares it.
+    writer.form_attributes_account_type = true;
     writer.write_document(document, DataCompositionDocumentMode::FormListSettingsChild)?;
     let fragment = writer.output.trim_start_matches(['\r', '\n', '\t', ' ']);
     if fragment.contains(" xmlns:") {
@@ -1345,6 +1552,31 @@ pub(crate) fn transliterate_form_attributes_conditional_appearance_document(
     Some(reindent_form_attributes_conditional_appearance_fragment(
         &renamed, indent,
     ))
+}
+
+#[cfg(test)]
+#[test]
+fn form_attributes_account_type_uses_only_the_measured_ent_qname() {
+    let storage = concat!(
+        "<Settings xmlns=\"http://v8.1c.ru/8.1/data-composition-system/settings\" ",
+        "xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" ",
+        "xmlns:native=\"http://v8.1c.ru/8.1/data/enterprise\">\r\n",
+        "\t<conditionalAppearance>\r\n\t\t<item>\r\n\t\t\t<filter>\r\n",
+        "\t\t\t\t<item xsi:type=\"FilterItemComparison\">\r\n",
+        "\t\t\t\t\t<right xsi:type=\"native:AccountType\">Active</right>\r\n",
+        "\t\t\t\t</item>\r\n\t\t\t</filter>\r\n\t\t</item>\r\n",
+        "\t</conditionalAppearance>\r\n</Settings>"
+    );
+    let refs = BTreeMap::new();
+    let output = transliterate_form_attributes_conditional_appearance_document(
+        storage.as_bytes(), &refs, "\t\t"
+    ).unwrap();
+    assert!(output.contains("xsi:type=\"ent:AccountType\">Active</dcsset:right>"));
+    assert!(!output.contains("xmlns:"));
+    let other = storage.replace("native:AccountType", "native:OtherEnterpriseType");
+    assert!(transliterate_form_attributes_conditional_appearance_document(
+        other.as_bytes(), &refs, "\t\t"
+    ).is_none());
 }
 
 /// The inline element name the Form-wide conditional appearance is spelled
@@ -1791,6 +2023,9 @@ struct DataCompositionXmlWriter<'a> {
     /// element is the top of the stack. Set by the two write calls, read by
     /// the QName resolvers below them.
     declaring_depth: usize,
+    // This measured QName belongs to the Attributes wrapper. Do not widen
+    // the ordinary ListSettings namespace allowlist to accommodate it.
+    form_attributes_account_type: bool,
 }
 
 impl<'a> DataCompositionXmlWriter<'a> {
@@ -1809,6 +2044,7 @@ impl<'a> DataCompositionXmlWriter<'a> {
             object_refs,
             mode,
             declaring_depth: 0,
+            form_attributes_account_type: false,
         }
     }
 
@@ -2153,6 +2389,7 @@ impl<'a> DataCompositionXmlWriter<'a> {
                     .into_owned();
                 if uri.is_empty()
                     || form_root_declared_data_composition_prefix(uri.as_bytes()).is_some()
+                    || (self.form_attributes_account_type && uri.as_bytes() == ENTERPRISE_NS)
                 {
                     continue;
                 }
@@ -2760,6 +2997,20 @@ impl<'a> DataCompositionXmlWriter<'a> {
     ) -> Option<DcsRenderedQName> {
         if value.contains(':') {
             let expanded = resolve_data_composition_qname(reader, value)?;
+            if self.form_attributes_account_type
+                && expanded.namespace.as_deref() == Some(ENTERPRISE_NS)
+            {
+                if element_namespace == Some(DCS_SETTINGS_NS)
+                    && element_local == b"right"
+                    && expanded.local == "AccountType"
+                {
+                    return Some(DcsRenderedQName {
+                        value: "ent:AccountType".to_string(),
+                        declaration: None,
+                    });
+                }
+                return None;
+            }
             if let Some(rendered) = self.render_expanded_qname(expanded.clone(), element_local) {
                 return Some(rendered);
             }
@@ -3276,6 +3527,7 @@ fn form_root_declared_data_composition_prefix(namespace: &[u8]) -> Option<&'stat
             | DCS_SETTINGS_NS
             | DATA_CORE_NS
             | DATA_UI_NS
+            | ENTERPRISE_NS
             | STYLE_NS
             | SYS_NS
             | WEB_NS
@@ -6189,4 +6441,127 @@ mod tests {
             None
         );
     }
+
+    const LEGACY_DCS_TEST_HEAD: &str = concat!(
+        r#"<DataCompositionSchema xmlns="http://v8.1c.ru/8.1/data-composition-system/schema""#,
+        r#" xmlns:c="http://v8.1c.ru/8.1/data-composition-system/core""#,
+        r#" xmlns:s="http://v8.1c.ru/8.1/data-composition-system/settings""#,
+        r#" xmlns:u="http://v8.1c.ru/8.1/data/ui" xmlns:xs="http://www.w3.org/2001/XMLSchema""#,
+        r#" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">"#
+    );
+    fn staged_dcs_projection(body: &str) -> String {
+        let xml = format!("{LEGACY_DCS_TEST_HEAD}{body}</DataCompositionSchema>");
+        legacy_dcs_template_source_edits(&xml).unwrap_or(xml)
+    }
+
+    #[test]
+    fn legacy_dcs_absolute_font_scale_is_preserved_and_exported_last() {
+        let stock_shape = concat!(
+            r#"<c:value xsi:type="u:Font" kind="Absolute" />"#,
+            r#"<c:value xsi:type="u:Font" faceName="scale=oops" scale="125" kind="Absolute"/>"#,
+            r#"<c:value xsi:type="u:Font" kind="StyleItem"/>"#,
+            r#"<c:value xsi:type="xs:string" kind="Absolute"/>"#
+        );
+        let xml = staged_dcs_projection(stock_shape);
+        assert!(xml.contains(r#"<c:value xsi:type="u:Font" faceName="scale=oops" kind="Absolute" scale="125"/>"#));
+        assert!(xml.contains(r#"<c:value xsi:type="u:Font" kind="StyleItem"/>"#));
+        assert!(xml.contains(r#"<c:value xsi:type="xs:string" kind="Absolute"/>"#));
+        let rendered = staged_dcs_projection(r#"<c:value xsi:type="u:Font" kind="Absolute"/>"#);
+        assert!(rendered.contains(r#"<c:value xsi:type="u:Font" kind="Absolute" scale="100"/>"#));
+        assert!(legacy_dcs_template_source_edits(&rendered).is_none());
+    }
+
+    #[test]
+    fn legacy_dcs_template_spans_preserve_the_utf8_bom_and_declaration() {
+        let original = r#"<c:value xsi:type="u:Font" faceName="Шрифт" kind="Absolute"/>"#;
+        let xml = format!(
+            "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n{LEGACY_DCS_TEST_HEAD}\r\n\t{original}\r\n</DataCompositionSchema>"
+        );
+        let expected = xml.replace(
+            original,
+            r#"<c:value xsi:type="u:Font" faceName="Шрифт" kind="Absolute" scale="100"/>"#,
+        );
+        assert_eq!(legacy_dcs_template_source_edits(&xml), Some(expected.clone()));
+        assert!(legacy_dcs_template_source_edits(&expected).is_none());
+    }
+
+    #[test]
+    fn legacy_dcs_choice_links_name_needs_the_typed_input_parameter_item() {
+        let item = concat!(r#"<c:item><c:parameter>ChoiceParameterLinks</c:parameter>"#,
+            r#"<c:value xsi:type="c:ChoiceParameterLinks"><c:item/></c:value></c:item>"#);
+        let body = format!("<inputParameters>{item}</inputParameters><other>{item}</other>");
+        let xml = staged_dcs_projection(&body);
+        assert_eq!(xml.matches("<c:parameter>СвязиПараметровВыбора</c:parameter>").count(), 1);
+        assert!(xml.contains(&format!("<other>{item}</other>")));
+        let wrong_type = item.replace(r#"xsi:type="c:ChoiceParameterLinks""#, r#"xsi:type="xs:string""#);
+        assert!(staged_dcs_projection(&format!("<inputParameters>{wrong_type}</inputParameters>")).contains(&wrong_type));
+    }
+
+    #[test]
+    fn legacy_dcs_main_layout_is_omitted_only_for_the_disabled_output_default() {
+        let item = concat!(
+            "\t<c:item xsi:type=\"s:SettingsParameterValue\">\r\n",
+            "\t\t<c:use>false</c:use>\r\n",
+            "\t\t<c:parameter>МакетОформления</c:parameter>\r\n",
+            "\t\t<c:value xsi:type=\"xs:string\">Main</c:value>\r\n",
+            "\t</c:item>\r\n");
+        let body = format!("\r\n<s:outputParameters>\r\n{item}\t<c:item/>\r\n\t</s:outputParameters>\r\n");
+        assert!(!staged_dcs_projection(&body).contains("МакетОформления"));
+        for changed in [
+            item.replace(">Main<", ">Antique<"),
+            item.replace(">Main<", ">Основной<"),
+            item.replace("xs:string", "xs:integer"),
+            item.replace("МакетОформления", "Another"),
+            item.replace("</c:item>", "<c:item/></c:item>"),
+        ] {
+            let body = format!("\r\n<s:outputParameters>\r\n{changed}\t<c:item/>\r\n\t</s:outputParameters>\r\n");
+            assert!(staged_dcs_projection(&body).contains(changed.as_str()));
+        }
+        let sole = format!("\r\n<s:outputParameters>\r\n{item}\t</s:outputParameters>\r\n");
+        assert!(staged_dcs_projection(&sole).contains(item));
+        let wrong_parent = format!("\r\n<s:dataParameters>\r\n{item}\t</s:dataParameters>\r\n");
+        assert!(staged_dcs_projection(&wrong_parent).contains(item));
+    }
+    #[test]
+    fn legacy_dcs_enabled_main_keeps_parameter_and_drops_only_true_line() {
+        let item = concat!(
+            "\t<c:item xsi:type=\"s:SettingsParameterValue\">\r\n",
+            "\t\t<c:use>true</c:use>\r\n",
+            "\t\t<c:parameter>МакетОформления</c:parameter>\r\n",
+            "\t\t<c:value xsi:type=\"xs:string\">Main</c:value>\r\n",
+            "\t</c:item>\r\n");
+        let body = format!("\r\n<s:outputParameters>\r\n{item}\t</s:outputParameters>\r\n");
+        assert_eq!(staged_dcs_projection(&body), staged_dcs_projection(
+            &body.replace("\t\t<c:use>true</c:use>\r\n", "")));
+        for contrast in [
+            body.replace(">Main<", ">Antique<"),
+            body.replace("МакетОформления", "Other"),
+            body.replace("s:outputParameters", "s:dataParameters"),
+            body.replace("<c:use>true</c:use>", "<c:use flag=\"1\">true</c:use>"),
+        ] {
+            assert!(staged_dcs_projection(&contrast).contains("<c:use"));
+        }
+    }
+
+    #[test]
+    fn legacy_dcs_format_alias_is_scoped_to_schema_field_appearance_with_measured_ru_formats() {
+        let item = r#"<c:item xsi:type="s:SettingsParameterValue"><c:parameter>Format</c:parameter><c:value xsi:type="xs:string">ДЛФ=D</c:value></c:item>"#;
+        let wrap = |value: &str| format!("<dataSet><field><appearance>{value}</appearance></field></dataSet>");
+        assert!(staged_dcs_projection(&wrap(item)).contains("<c:parameter>Формат</c:parameter>"));
+        let disabled = item.replace("<c:parameter>", "<c:use>false</c:use><c:parameter>");
+        assert!(staged_dcs_projection(&wrap(&disabled)).contains("<c:parameter>Формат</c:parameter>"));
+        for contrast in [
+            wrap(&item.replace("ДЛФ=D", "DLF=D")),
+            wrap(&item.replace("ДЛФ=D", "Произвольное значение")),
+            wrap(&item.replace("xs:string", "xs:integer")),
+            wrap(&item.replace("s:SettingsParameterValue", "s:Other")),
+            wrap(&item.replace("<c:parameter>", "<c:use>true</c:use><c:parameter>")),
+            format!("<appearance>{item}</appearance>"),
+            format!("<dataSet><field><inputParameters>{item}</inputParameters></field></dataSet>"),
+            format!("<dataSet><field><s:appearance>{item}</s:appearance></field></dataSet>"),
+        ] {
+            assert!(staged_dcs_projection(&contrast).contains("<c:parameter>Format</c:parameter>"));
+        }
+    }
+
 }

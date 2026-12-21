@@ -2,6 +2,40 @@
 
 Изменения форка относительно базового `Untru/ibcmd-rs` (`v0.4.1`).
 
+## [0.5.0] - 2026-12-21
+Масштабный рефакторинг маршрутизации форматов хранения 1С (`FormatResolver v2`) и полная сверка алгоритмов разборки/сборки `.cf` и `.cfe` со штатным `ibcmd` (8.3.27.2490 и 8.5.1.1343).
+
+### Архитектура и маршрутизация форматов (`FormatResolver v2`)
+- Внедрён единый декларативный маршрутизатор форматов (`src/format_resolver.rs`, `docs/architecture/format-router-v2.md`, `FormWireProfile`) для `.cf` и `.cfe` с полным разделением ревизии контейнера (`V66` / `V67` / `V68` / `V76`), режима совместимости и целевого диалекта XML (`2.20` / `2.21`).
+- Поддержан формат манифеста расширений `CfeManifestV2` (`schema_version: 2`, `kind: "extension"`) при сохранении побайтной совместимости `CfManifestV1`; добавлена маршрутизация `cf resolve` / `cf export` / `cf bootstrap` для расширений без `--platform` и явный маршрут `V76ExtensionToXml2_20`.
+- Введён архитектурный инвариант (unit-тест `architecture_invariants_forbid_version_mixing_flags_and_build_identity`), запрещающий смешивание версионных флагов и эвристик номеров сборок за пределами `format_resolver`.
+
+### Формы, метаданные и СКД (`.cf`, платформы 8.3.10 — 8.5.1)
+- Вынесена грамматическая лестница исторических ревизий управляемых форм (`src/module_blob/form_revision_ladder.rs`: `Table 50`, `TextDoc 3`, `InputField 26`, `UsualGroup 12` для 8.3.10) и исправлены схемы ревизий форм, `CommandSet`, `AdditionSource`, `RegisterRecordSet`, `DataCompositionSchema`, `Role.Rights`, `ConfigDumpInfo` и бинарных активов (PNG envelope-3).
+- Устранены все расхождения на полном боевом корпусе **БИТ.Строительство (8.3.27)** — достигнуто **117 147 / 117 147 (100% побайтно exact, `0 diff`, `0 missing`, `ConfigDumpInfo=exact`)**:
+  - восстановление единственного orphan `ReqMapFieldId` на прямую `TabularSection` в `<UseAlways>` автоматического `DynamicList`;
+  - `<RowFilter xsi:nil="true"/>` для таблиц wrapper `55` с пустым counted bag, привязанных к прямой `TabularSection` владельца;
+  - вывод отсутствующих ID проекций ручного запроса (`ManualQuery`) строго как последнего fallback для `DataPath` кнопок `Items.<Table>.CurrentData.<Field>` с сохранением явных `КАК`-алиасов;
+  - нормализация маркера `Auto -> Rect` для точечного `rev 74 Donut` (`0 series`, `isPointsDesign=true`, `1 point`).
+- Подтверждено побайтное совпадение **Enterprise20 (8.5.1)**: **116 302 / 116 302 (100% exact, `0 diff`, `0 errors`)** и **ERP_UH (8.3.27)**: **131 762** файлов (`0 failed`, `0 mxl.decoder.drawing`).
+
+### Табличные документы и диаграммы (`MOXCEL`)
+- Вынесена структурированная лестница ревизий диаграмм (`src/mssql_dump/moxel/chart_ladder.rs`) с fail-closed диагностикой `mxl.decoder.drawing`.
+- Поддержаны разреженные привязки `dataSource` и позиционная `printArea` для диаграмм `Chart 73/74`, а также исторические ревизии `Chart 71 / 64 / 61 / 53 / 54-short` и `Gantt 17` (10/10 эталонов штатного `ibcmd 8.3.27` побайтно exact).
+- Реализован двусторонний экспорт и импорт расширений табличных документов `<baseSheet>` + `<extensionMethod>Merge</extensionMethod>` (`moxel.rs`, `mxl_native.rs`, строгий валидатор `mxl.rs`), а также компиляция встроенных однострочных `ru/ru` `mxl:SpreadsheetDocument` в формах.
+
+### Расширения конфигураций (`.cfe`)
+- Открыто чтение исторических форматов контейнеров `configinfo` (`1`, `80316`, `80317`, `80318`, `80319`, `80322`) без ослабления SQL staging write-gate; поддержаны веб-цвета стилей `41`/`75`.
+- Реализована полная поддержка расширений 8.3.10–8.5.1: расширенный хвост `root 59` с сервисными записями `{-2,-3,-4}` и bag kind `10`, финализация adopted `root 50`, `Action`/`Event` `callType` (`Before`/`After`/`Override`/`ChangeAndValidate`) на экспорте и в `offline_compile`, `RowPictureDataPath=10000000`, физические пути пустых таблиц, 14 встроенных DCS-типов до `TypeId`, подавление нерасширенных файлов, `<Column><Type><v8:TypeId>`, `#attribute-id` в `<BaseForm>`, неконтролируемые дефолты adopted-объектов (`CommandGroup`, `Form`, `InformationRegister`, `Catalog`, `Document`, `ChartOfCharacteristicTypes`, `ChartOfAccounts`, `Task`).
+- Все **10 из 10** боевых `.cfe` (8.3.10, 8.3.17, 8.3.21, 8.3.24, 8.5.1 — **4 943 / 4 943 файлов**) выгружаются побайтно **100% exact** против штатного `ibcmd`, а все 9 расширений с write-gate проходят `cf bootstrap --base-free` и независимую обратную выгрузку штатным `ibcmd` без единого расхождения.
+
+### Тесты
+- Добавлены структурированные регрессионные наборы `format_8_3_10`, `format_8_3_27`, `format_8_5_1`, `chart_ladder`, тесты правил БИТ.Строительство, MOXCEL `<baseSheet>`/`SingleRuHeader` и `Action callType`.
+- Полный прогон: **4 231 / 4 231** unit-тестов (`cargo test --lib`) и **50 / 50** интеграционных тестов CFE и `--partial` — зелёные.
+
+## [0.4.7] - 2026-12-17
+- Промежуточная точка сохранения V75 (архивирована в `archive/0.4.8-pre-reboot`, заменена чистой архитектурой `0.5.0`).
+
 ## [0.4.6] - 2026-12-07
 - Расширена поддержка заимствованных объектов в расширениях `.cfe`: все универсальные блоки (`ManagerModule`, `ObjectModule`, `RecordSetModule`, `ValueManagerModule`, `CommandModule`, `Module`, `Predefined`, `Flowchart`, `Template`, `Help`, `Style`, `WsDefinitions`, `Package`, `Schedule`, `SettingsStorage.ManagerModule`) сопоставлены с полным перечнем видов метаданных 1С (`properties.rs`, `BLOCK_STATE_ORDER` в `project.rs`).
 - Добавлен обобщённый каталог из 289 свойств метамодели 1С (`metamodel_properties.rs`, извлечён из EDT-метамодели `metamodel.jsonl`) как двусторонний fallback в `meaning` и `guid_for` для всех видов кроме `Configuration` (включая `Catalog.DefaultObjectForm`, `InformationRegister.DefaultRecordForm`, `CommandGroup.Category` и все остальные контролируемые свойства).

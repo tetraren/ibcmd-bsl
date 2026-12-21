@@ -279,6 +279,17 @@ impl Projector<'_> {
                 header.uuid
             );
         }
+        // Observed on legacy 8.3.10 adopted child Subsystems whose old header
+        // carries only ExtendedObject without an explicit CommandInterface block
+        // entry: native 8.3.27 emits CommandInterface=Extended in InternalInfo.
+        if element == "Subsystem"
+            && self.context.compatibility() == Some(80310)
+            && header.properties.len() == 1
+            && extended_object
+            && !states.iter().any(|(name, _)| *name == "CommandInterface")
+        {
+            states.push(("CommandInterface", "Extended"));
+        }
         // The modules and forms in the platform's order, then the multi-state
         // properties, whatever the order of the header list.
         let (mut blocks, multi_states): (Vec<_>, Vec<_>) = states
@@ -324,6 +335,10 @@ impl Projector<'_> {
             "{}<ObjectBelonging>Adopted</ObjectBelonging>",
             pad(2)
         ));
+        let keep_extended_template_type = (element == "CommonTemplate" || element == "Template")
+            && states
+                .iter()
+                .any(|(name, state)| *name == "Template" && *state == "Extended");
         let mut seen = BTreeSet::<String>::new();
         let mut index = properties_start + 1;
         while index < properties_end {
@@ -333,6 +348,7 @@ impl Projector<'_> {
             let keep = match tag {
                 "ObjectBelonging" => false,
                 "Name" | "Comment" => true,
+                "TemplateType" if keep_extended_template_type => true,
                 other => {
                     printed.iter().any(|name| *name == other)
                         || always_printed(&element).contains(&other)

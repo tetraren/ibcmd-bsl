@@ -14,6 +14,7 @@ pub mod extension;
 pub mod external;
 pub mod form_matrix;
 pub mod form_provenance;
+pub mod format_resolver;
 pub(crate) mod form_schema;
 pub mod infobase;
 #[cfg(feature = "platform-oracle")]

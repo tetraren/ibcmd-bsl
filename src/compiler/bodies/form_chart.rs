@@ -112,6 +112,9 @@ pub(crate) fn format_form_embedded_gantt_chart(settings_xml: &str) -> Result<Str
     Ok(value)
 }
 
+#[path = "form_flowchart_value.rs"]
+mod flowchart_value;
+
 /// `<Settings xsi:type="d4p1:FlowchartContextType">` to
 /// `{0,1,"Flowchart",{"#",<type>,{5,{{1,…}},0,0}}}`: the design record the
 /// exporter reads (`parse_form_flowchart_settings_xml`), member for member, and
@@ -152,6 +155,13 @@ pub(crate) fn format_form_embedded_flowchart(settings_xml: &str) -> Result<Strin
         p.finish()?;
         pairs.push(format!("{key},{{\"N\",{value}}}"));
     }
+    let mut items = Vec::new();
+    let mut ids = std::collections::BTreeSet::new();
+    while let Some(source) = c.optional("item") {
+        let (kind, id, item) = flowchart_value::item(source)?;
+        ensure!(ids.insert(id), "duplicate form graphical scheme item id");
+        items.push(format!("{kind},{item}"));
+    }
     c.finish()?;
     let mut record = format!(
         "1,{back_color},{enable_grid},{horizontal_step},{vertical_step},{draw_grid_mode},{}",
@@ -161,8 +171,10 @@ pub(crate) fn format_form_embedded_flowchart(settings_xml: &str) -> Result<Strin
         record.push(',');
         record.push_str(pair);
     }
+    let count = items.len();
+    let members = if items.is_empty() { String::new() } else { format!(",{}",items.join(",")) };
     let value = format!(
-        "{{0,1,\"Flowchart\",{{\"#\",4af83795-fc2a-48cd-9bea-ce665789a62c,{{5,{{{{{record}}}}},0,0}}}}}}"
+        "{{0,1,\"Flowchart\",{{\"#\",4af83795-fc2a-48cd-9bea-ce665789a62c,{{5,{{{{{record}}}}},{count}{members},0}}}}}}"
     );
     verify_round_trip(
         settings_xml,
@@ -268,12 +280,16 @@ const MARKERS: &[(&str, &str)] = &[
 const CHART_TYPES: &[(&str, &str)] = &[
     ("Line", "0"),
     ("Area", "2"),
+    // Two native УАТ Gantt settings use this distinct, ordinary Column.
+    ("Column", "4"),
     ("StackedColumn", "5"),
     ("Column3D", "6"),
     ("StackedBar", "9"),
     ("Pie", "12"),
     ("Gauge", "38"),
     ("Bubble", "44"),
+    // Independent stock Chart controls: 74 layout on .2490, 75 on .1343.
+    ("Donut", "45"),
 ];
 
 /// `{74,seriesCurId,pointsCurId,isSeriesDesign,N,<series 11×N>,<ex-series
@@ -330,7 +346,13 @@ fn chart_record(node: &XmlNode, host: ChartHost) -> Result<String> {
         3,
         code(
             c.required("circleLabelType")?,
-            &[("None", "0"), ("Series", "1"), ("ValuePercent", "7")],
+            &[
+                ("None", "0"),
+                ("Series", "1"),
+                ("SeriesPercent", "4"),
+                ("ValuePercent", "7"),
+                ("SeriesSize", "17"),
+            ],
         )?
         .to_string(),
     );
@@ -339,19 +361,27 @@ fn chart_record(node: &XmlNode, host: ChartHost) -> Result<String> {
         5,
         code(
             c.required("labelsLocation")?,
-            &[("Edge", "0"), ("EdgeAuto", "3"), ("Auto", "4")],
+            &[
+                ("Edge", "0"),
+                ("EdgeInside", "2"),
+                ("EdgeAuto", "3"),
+                ("Auto", "4"),
+                ("LeftBottom", "6"),
+            ],
         )?
         .to_string(),
     );
     set(6, localized(c.required("lbFormat")?)?);
     set(7, localized(c.required("lbpFormat")?)?);
     set(8, color(c.required("labelsColor")?)?);
-    // The labels font is published as a literal: members 9 and 10 read `0`
-    // and member 102 holds the empty font on every record.
+    // Native form records put the labels font in tail member 102. Members
+    // 9 and 10 stay zero even when a style font carries a custom scale.
+    let labels_font = font(c.required("labelsFont")?)?;
     ensure!(
-        font(c.required("labelsFont")?)? == AUTO_FONT,
-        "<d4p1:labelsFont> names a font the chart writer has not measured"
+        host == ChartHost::FormAttribute || labels_font == AUTO_FONT,
+        "<d4p1:labelsFont> names a font the template chart writer has not measured"
     );
+    set(102, labels_font);
     set(9, "0".into());
     set(10, "0".into());
     exact(c.required("transparentLabelsBkg")?, "true")?;
@@ -445,6 +475,7 @@ fn chart_record(node: &XmlNode, host: ChartHost) -> Result<String> {
         "Palette8" => "0",
         "Palette32" => "1",
         "Gradient" => "13",
+        "SoftAdaptive" if host == ChartHost::FormAttribute => "15",
         other => {
             bail!("<d4p1:paletteKind> spells {other}, which the chart writer has not measured")
         }
@@ -576,7 +607,7 @@ fn chart_record(node: &XmlNode, host: ChartHost) -> Result<String> {
         match c.optional("titleAreaPlacement") {
             Some(placement) => code(
                 placement,
-                &[("UseCoordinates", "1"), ("Top", "3"), ("None", "8")],
+                &[("UseCoordinates", "1"), ("LeftTop", "2"), ("Top", "3"), ("None", "8")],
             )?
             .into(),
             None => "0".into(),
@@ -637,6 +668,15 @@ fn chart_record(node: &XmlNode, host: ChartHost) -> Result<String> {
             format!("{{0,{code},{start},{AUTO_COLOR},0,0}}")
         }
     };
+    // The form chart stores the donut radius beside its last axis record.
+    // 60 is the native default and is absent from canonical XML.
+    let radius = match c.optional("innerRadiusDonutChart") {
+        Some(radius) if host == ChartHost::FormAttribute && chart_type == "45" => {
+            integer(radius)?.parse::<u32>()?.to_string()
+        }
+        Some(_) => bail!("innerRadiusDonutChart requires a donut form chart"),
+        None => "60".to_string(),
+    };
     c.finish()?;
 
     // The members no element carries.
@@ -646,7 +686,6 @@ fn chart_record(node: &XmlNode, host: ChartHost) -> Result<String> {
         set(slot, title_is_init.into());
     }
     for (slot, value) in [
-        (102, AUTO_FONT),
         (103, "1"),
         (118, "2"),
         (119, "255"),
@@ -676,7 +715,6 @@ fn chart_record(node: &XmlNode, host: ChartHost) -> Result<String> {
         (184, "{0,0,0,0}"),
         (185, "0"),
         (186, ""),
-        (187, "60"),
         (189, "{0,0,{0,1,0,1,0},0,0}"),
     ] {
         set(slot, value.into());
@@ -687,6 +725,7 @@ fn chart_record(node: &XmlNode, host: ChartHost) -> Result<String> {
     );
     set(144, gradient_start);
     set(180, reference_bands_palette);
+    set(187, radius);
     set(188, Scale::default().encode());
     for slot in 190..197 {
         set(slot, "0".into());
@@ -935,6 +974,7 @@ struct Scale {
     label_angle: String,
     max_label_rows: String,
     show_in_chart: &'static str,
+    mark_location: &'static str,
 }
 
 impl Default for Scale {
@@ -957,6 +997,7 @@ impl Default for Scale {
             label_angle: "0".to_string(),
             max_label_rows: "0".to_string(),
             show_in_chart: "0",
+            mark_location: "0",
         }
     }
 }
@@ -989,7 +1030,7 @@ impl Scale {
             &self.label_angle,
             "0",
             &self.max_label_rows,
-            "0",
+            self.mark_location,
             self.show_in_chart,
         ]);
         format!("{{{}}}", members.join(","))
@@ -1048,6 +1089,10 @@ fn scale_of(node: &XmlNode) -> Result<Scale> {
             }
             "gridLine" => scale.grid_line = Some(line(child)?),
             "labelColor" => scale.label_color = color(child)?,
+            "scaleMarkLocation" => {
+                // Native 8.3.27 MXL chart: the member immediately before showInChart.
+                scale.mark_location = code(child, &[("None", "4")])?;
+            }
             "scaleLabelLocation" => {
                 scale.label_location = code(child, &[("None", "1")])?;
             }
@@ -1169,7 +1214,7 @@ const TIME_MEASURES: &[(&str, &str)] = &[
 /// keepScaleVariant,fixedVariantMeasure,fixedVariantInterval,
 /// autoFullInterval,fullIntervalBegin,fullIntervalEnd,visualBegin,
 /// intervalDrawType,noneVariantChars,noneVariantMeasure,verticalStretch,
-/// verticalScrollEnable,showValueText,{1,0},outboundColor,
+/// verticalScrollEnable,showValueText,extTitle,outboundColor,
 /// {3,{0,{1,0,0},0},{0,0}},0,linksColor,<linksLine>,{0,0,0},showPointsText,
 /// showData,1,textPlacement,0}` -- revision 19, the one that stores
 /// `textPlacement` (18 of the 18 ERP УХ records).
@@ -1179,10 +1224,10 @@ fn gantt_wrapper(node: &XmlNode, host: ChartHost) -> Result<String> {
     let points = gantt_series_like(c.required("points")?, true)?;
     let series = gantt_series_like(c.required("series")?, false)?;
     let draw_empty = boolean(c.required("drawEmpty")?)?;
-    let time_scale = gantt_time_scale(c.required("timeScale")?)?;
+    let time_scale = gantt_time_scale(c.required("timeScale")?, host)?;
     let keep_scale_variant = code(
         c.required("keepScaleVariant")?,
-        &[("AllData", "2"), ("Auto", "3")],
+        &[("Period", "1"), ("AllData", "2"), ("Auto", "3")],
     )?;
     let fixed_variant_measure = code(c.required("fixedVariantMeasure")?, TIME_MEASURES)?;
     let fixed_variant_interval = integer(c.required("fixedVariantInterval")?)?;
@@ -1202,7 +1247,7 @@ fn gantt_wrapper(node: &XmlNode, host: ChartHost) -> Result<String> {
         c.required("showValueText")?,
         &[("None", "0"), ("Right", "1")],
     )?;
-    empty(c.required("extTitle")?)?;
+    let ext_title = localized(c.required("extTitle")?)?;
     let outbound_color = color(c.required("outboundColor")?)?;
     // `backIntervals`: the outer `<ticks>` is member 2 of the stored
     // collection (the template exporter reads it there); Управление задачами
@@ -1228,7 +1273,8 @@ fn gantt_wrapper(node: &XmlNode, host: ChartHost) -> Result<String> {
         c.required("showPointsText")?,
         &[("Auto", "0"), ("Show", "1")],
     )?;
-    let show_data = code(c.required("showData")?, &[("Auto", "0")])?;
+    // The native УАТ scheduling drawing holds 1 for Show at member 29.
+    let show_data = code(c.required("showData")?, &[("Auto", "0"), ("Show", "1")])?;
     let text_placement = code(c.required("textPlacement")?, &[("Auto", "0"), ("Cut", "1")])?;
     exact(c.required("intervalTextRepresentation")?, "Auto")?;
     c.finish()?;
@@ -1254,7 +1300,7 @@ fn gantt_wrapper(node: &XmlNode, host: ChartHost) -> Result<String> {
         vertical_stretch.into(),
         vertical_scroll_enable.into(),
         show_value_text.into(),
-        "{1,0}".into(),
+        ext_title,
         outbound_color,
         format!("{{3,{{0,{{1,0,0}},{back_interval_ticks}}},{{0,0}}}}"),
         "0".into(),
@@ -1329,7 +1375,7 @@ fn gantt_series_like(node: &XmlNode, is_points: bool) -> Result<String> {
 /// {1,0},{0,{1,0,0}},{3,4,{0}},{3,4,{0}},1}`. Only the measure and the line
 /// vary over the corpus; every other member is the literal the decoder
 /// validates, and member 3 -- which it does not read -- is `1` on all 18.
-fn gantt_time_scale(node: &XmlNode) -> Result<String> {
+fn gantt_time_scale(node: &XmlNode, host: ChartHost) -> Result<String> {
     let mut c = Children::chart(node)?;
     exact(c.required("placement")?, "Top")?;
     let mut levels = Vec::new();
@@ -1343,10 +1389,13 @@ fn gantt_time_scale(node: &XmlNode) -> Result<String> {
         // 2 / `MonthDayWeekDay` 3).
         let show = boolean(l.required("show")?)?;
         let level_line = line(l.required("line")?)?;
-        exact(l.required("scaleColor")?, "#C0C0C0")?;
+        // УАТ repair-shop planning writes #999999 at this same color slot
+        // on its second level; use the typed color codec, not a literal.
+        let scale_color = color(l.required("scaleColor")?)?;
         let day_format_rule = match leaf(l.required("dayFormatRule")?)?.trim() {
             "WeekDay" => "2",
             "MonthDayWeekDay" => "3",
+            "WeekDayMonthDay" => "4",
             other => bail!(
                 "<d4p1:dayFormatRule> spells {other}, which the chart writer has not measured"
             ),
@@ -1363,7 +1412,7 @@ fn gantt_time_scale(node: &XmlNode) -> Result<String> {
         exact(l.required("showPereodicalLabels")?, "true")?;
         l.finish()?;
         levels.push(format!(
-            "{{8,{measure},1,{show},{level_line},{{3,0,{{12632256}}}},{day_format_rule},{level_format},{{0,{{1,0,0}}}},{AUTO_COLOR},{AUTO_COLOR},1}}"
+            "{{8,{measure},1,{show},{level_line},{scale_color},{day_format_rule},{level_format},{{0,{{1,0,0}}}},{AUTO_COLOR},{AUTO_COLOR},1}}"
         ));
     }
     ensure!(
@@ -1373,15 +1422,14 @@ fn gantt_time_scale(node: &XmlNode) -> Result<String> {
     exact(c.required("transparent")?, "false")?;
     let back_color = color(c.required("backColor")?)?;
     let text_color = color(c.required("textColor")?)?;
-    // The last member is `<currentLevel>`, an index into the levels (the
-    // template exporter reads it there and refuses one past the last level);
-    // Управление задачами `пмГант_ГантДиаграмма` stands on level 1.
+    // Stock forms preserve the number verbatim (even 9 on two levels).
+    // Only the spreadsheet reader requires an in-range index.
     let current_level = leaf(c.required("currentLevel")?)?.trim();
-    let current = current_level
-        .parse::<usize>()
-        .ok()
-        .filter(|level| *level < levels.len())
-        .ok_or_else(|| anyhow!("<d4p1:currentLevel> {current_level} names no level"))?;
+    let current = current_level.parse::<u32>()?;
+    ensure!(
+        host == ChartHost::FormAttribute || (current as usize) < levels.len(),
+        "<d4p1:currentLevel> {current_level} names no level"
+    );
     c.finish()?;
     Ok(format!(
         "{{3,0,{},{},0,{back_color},{text_color},{current}}}",
@@ -2395,6 +2443,143 @@ mod tests {
                 .unwrap_or_else(|error| panic!("{name}: {error:#}"));
             assert_eq!(written, flat(raw), "{name}");
         }
+    }
+
+    #[test]
+    fn stock_chart_donut_circle_labels_and_edge_inside_are_distinct_slots() {
+        let baseline = element(LOADED_CHARTS[0].2);
+        let tag = |name: &str, value: &str| format!("<d4p1:{name}>{value}</d4p1:{name}>");
+        for (typ, typ_slot, label, label_slot, location, location_slot) in [
+            ("Column3D", "6", "None", "0", "Edge", "0"),
+            ("Pie", "12", "SeriesPercent", "4", "Edge", "0"),
+            ("Donut", "45", "None", "0", "Edge", "0"),
+            ("Donut", "45", "SeriesSize", "17", "Edge", "0"),
+            ("Donut", "45", "None", "0", "EdgeInside", "2"),
+            ("Donut", "45", "SeriesSize", "17", "EdgeInside", "2"),
+        ] {
+            let input = baseline
+                .replace(&tag("chartType", "Column3D"), &tag("chartType", typ))
+                .replace(&tag("circleLabelType", "None"), &tag("circleLabelType", label))
+                .replace(&tag("labelsLocation", "Edge"), &tag("labelsLocation", location));
+            let wrote = format_form_embedded_chart(&input).expect("known stock value");
+            let body = parse(&wrote);
+            let record = body.list()[3].list()[3].list();
+            let series: usize = record[4].leaf().parse().expect("series count");
+            let point_count: usize = record[17 + 11 * series].leaf().parse().expect("point count");
+            let tail = 18 + 11 * series + 11 * point_count;
+            assert_eq!(record[tail + 2].leaf(), typ_slot);
+            assert_eq!(record[tail + 3].leaf(), label_slot);
+            assert_eq!(record[tail + 5].leaf(), location_slot);
+        }
+        let unknown = baseline.replace(&tag("chartType", "Column3D"), &tag("chartType", "UnmeasuredNonChart"));
+        assert_ne!(unknown, baseline);
+        assert!(format_form_embedded_chart(&unknown).is_err());
+    }
+
+    #[test]
+    fn stock_form_chart_labels_font_uses_its_own_tail_slot() {
+        let baseline = element(LOADED_CHARTS[0].2);
+        let tag = r#"<d4p1:labelsFont kind="AutoFont"/>"#;
+        for (replacement, expected) in [
+            (tag, "{7,3,0,1,100}"),
+            (
+                r#"<d4p1:labelsFont ref="style:NormalTextFont" kind="StyleItem"/>"#,
+                "{7,2,0,{-31},1,100}",
+            ),
+            (
+                r#"<d4p1:labelsFont ref="style:TextFont" kind="StyleItem" scale="110"/>"#,
+                "{7,2,512,{-20},1,110}",
+            ),
+        ] {
+            let input = baseline.replace(tag, replacement);
+            let written = format_form_embedded_chart(&input).expect("measured form font");
+            let body = parse(&written);
+            let record = body.list()[3].list()[3].list();
+            let series: usize = record[4].leaf().parse().unwrap();
+            let points: usize = record[17 + 11 * series].leaf().parse().unwrap();
+            let tail = &record[18 + 11 * series + 11 * points..];
+            assert_eq!(tail[9].leaf(), "0");
+            assert_eq!(tail[10].leaf(), "0");
+            assert_eq!(tail[102 + 3 * series * points].show(), expected);
+            let exported = crate::mssql_dump::render_form_chart_settings_value(&written).unwrap();
+            assert!(exported.contains(replacement));
+            if replacement != tag {
+                assert!(super::chart_value(&input, super::ChartHost::SpreadsheetTemplate).is_err());
+            }
+        }
+        let unknown = baseline.replace(
+            tag,
+            r#"<d4p1:labelsFont ref="style:UnknownFont" kind="StyleItem"/>"#,
+        );
+        assert_ne!(baseline, unknown);
+        assert!(format_form_embedded_chart(&unknown).is_err());
+    }
+
+    #[test]
+    fn stock_chart_soft_adaptive_and_donut_radius_are_independent() {
+        let baseline = element(LOADED_CHARTS[0].2);
+        let donut = baseline.replace(">Column3D<", ">Donut<");
+        assert_ne!(donut, baseline);
+        let with = |xml: &str, extra: &str| xml.replace("</Settings>", &format!("{extra}</Settings>"));
+        let palette = concat!(
+            "<d4p1:colorPaletteDescription>\r\n",
+            "<d4p1:colorPalette>SoftAdaptive</d4p1:colorPalette>\r\n",
+            "</d4p1:colorPaletteDescription>\r\n",
+        );
+        let last = |xml: &str| with(xml,
+            "<d4p1:innerRadiusDonutChart>29</d4p1:innerRadiusDonutChart>\r\n"
+        );
+        let soft = with(&donut.replace(">Auto</d4p1:paletteKind>", ">SoftAdaptive</d4p1:paletteKind>"), palette);
+        for (xml, palette, expected_radius) in [
+            (donut.clone(), "14", "60"),
+            (last(&donut), "14", "29"),
+            (soft.clone(), "15", "60"),
+            (last(&soft), "15", "29"),
+            (last(&soft).replace(">29</d4p1:innerRadiusDonutChart>", ">47</d4p1:innerRadiusDonutChart>"), "15", "47"),
+        ] {
+            let wrote = format_form_embedded_chart(&xml).unwrap_or_else(|e| panic!("{e:#}"));
+            let body = parse(&wrote);
+            let record = body.list()[3].list()[3].list();
+            let series: usize = record[4].leaf().parse().unwrap();
+            let points: usize = record[17 + 11 * series].leaf().parse().unwrap();
+            let t = &record[18 + 11 * series + 11 * points..];
+            let cells = series * points;
+            let ids: usize = t[123 + 3 * cells].leaf().parse().unwrap();
+            let late = 3 * cells + ids + 2 * series + points - 1;
+            assert_eq!(t[100 + 3 * cells].leaf(), palette);
+            assert_eq!(t[179 + late].list()[1].leaf(), palette);
+            assert_eq!(t[180 + late].list()[1].leaf(), "14");
+            assert_eq!(t[187 + late + cells].leaf(), expected_radius);
+            assert_eq!(record[record.len() - 10].leaf(), expected_radius);
+        }
+        let wrong_palette = soft.replace("SoftAdaptive", "UnmeasuredNonChart");
+        assert!(format_form_embedded_chart(&wrong_palette).is_err());
+        assert!(format_form_embedded_chart(&last(baseline)).is_err());
+        let wrong_reference = with(&donut, &palette.replace("colorPaletteDescription", "referenceBandsColorPaletteDescription"));
+        assert!(format_form_embedded_chart(&wrong_reference).is_err());
+    }
+
+    #[test]
+    fn stock_gantt_year_and_selected_level_are_independent_of_count() {
+        let baseline = element(SAVED_GANTT_CHARTS[0].2);
+        let day = &baseline[baseline.find("<d4p1:level>").unwrap()
+            ..baseline.find("</d4p1:level>").unwrap() + "</d4p1:level>".len()];
+        let year = day.replace(">Day<", ">Year<");
+        let pair = baseline.replace(day, &format!("{year}\n{day}"));
+        let at = |s: &str| pair.replace("<d4p1:currentLevel>0", &format!("<d4p1:currentLevel>{s}"));
+        for number in ["0", "1", "9"] {
+            let input = at(number);
+            let value = format_form_embedded_gantt_chart(&input).expect("measured form scale");
+            let body = parse(&value);
+            let scale = body.list()[3].list()[2].list()[7].list();
+            assert_eq!(scale[2].leaf(), "2");
+            assert_eq!(scale[3].list()[1].leaf(), "70");
+            assert_eq!(scale[4].list()[1].leaf(), "30");
+            assert_eq!(scale[8].leaf(), number);
+        }
+        assert!(super::gantt_chart_value(&at("9"), super::ChartHost::SpreadsheetTemplate).is_err());
+        assert!(format_form_embedded_gantt_chart(&at("invalid")).is_err());
+        assert!(format_form_embedded_gantt_chart(&pair.replace(">Year<", ">UnknownTimeMeasure<")).is_err());
     }
 
     #[test]

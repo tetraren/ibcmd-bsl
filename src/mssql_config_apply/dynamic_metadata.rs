@@ -664,7 +664,7 @@ mod tests {
             Brace::num(3),
             crate::brace_list![Brace::num(1), Brace::num(0), Brace::atom(id)],
             Brace::str("fixture"),
-            Brace::num(0),
+            crate::brace_list![Brace::num(0)],
             Brace::str(""),
             Brace::num(0),
             Brace::num(0),

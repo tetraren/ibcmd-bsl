@@ -545,6 +545,19 @@ impl ModelExport {
         &self.context.names
     }
 
+    fn descriptor_route(&self, file_name: &str) -> Option<(&'static str, PathBuf)> {
+        let kind = self.plan.kind_of(file_name)?;
+        if !has_decoder(kind) {
+            return None;
+        }
+        Some((kind, self.relative_path(file_name, kind)?))
+    }
+
+    /// The exact descriptor path the model would write, without decoding the row again.
+    pub(super) fn descriptor_path(&self, file_name: &str) -> Option<PathBuf> {
+        self.descriptor_route(file_name).map(|(_, path)| path)
+    }
+
     /// The descriptor XML of a row through the model, or `None` when its kind
     /// has no decoder: the legacy converter writes it then.
     pub(super) fn export_row(
@@ -552,11 +565,7 @@ impl ModelExport {
         row: &MetadataTextRow,
         stored: &[u8],
     ) -> Option<Result<ExtractedMetadataSourceXml>> {
-        let kind = self.plan.kind_of(&row.file_name)?;
-        if !has_decoder(kind) {
-            return None;
-        }
-        let relative_path = self.relative_path(&row.file_name, kind)?;
+        let (kind, relative_path) = self.descriptor_route(&row.file_name)?;
         Some((|| {
             let text = inflate_raw_deflate(stored)?;
             let tree = parse_row(&text)?;
@@ -939,6 +948,38 @@ mod tests {
             Some("x")
         );
         assert_eq!(jumped[3], None);
+    }
+
+    #[test]
+    fn modelled_eds_tables_get_distinct_selected_descriptor_paths() {
+        let left = "11111111-1111-1111-1111-111111111111";
+        let right = "22222222-2222-2222-2222-222222222222";
+        let owner = "33333333-3333-3333-3333-333333333333";
+        let unrelated = "44444444-4444-4444-4444-444444444444";
+        let mut names = NameIndex::default();
+        assert!(names.insert_name(left, "ExternalDataSource.LinkedTableSource.Table.OnlyThis"));
+        assert!(names.insert_name(right, "ExternalDataSource.LinkedTableSource.Table.NotThis"));
+        assert!(names.insert_name(owner, "ExternalDataSource.LinkedTableSource"));
+        let compat = Compat(8, 3, 27);
+        let version = "2.20".to_string();
+        let model = ModelExport {
+            plan: ModelPlan {
+                version: version.clone(),
+                compatibility_mode: None,
+                compat,
+                root: None,
+                kinds: HashMap::from([(owner.into(), "ExternalDataSource")]),
+                owned: Vec::new(),
+                owned_kinds: HashMap::from([(left.into(), "Table"), (right.into(), "Table")]),
+            },
+            context: ExportContext { names, version, compat },
+            report: Default::default(),
+        };
+        let selected = Path::new("ExternalDataSources/LinkedTableSource/Tables/OnlyThis.xml");
+        assert_eq!(model.descriptor_path(left).as_deref(), Some(selected));
+        assert_ne!(model.descriptor_path(right).as_deref(), Some(selected));
+        assert_ne!(model.descriptor_path(owner).as_deref(), Some(selected));
+        assert!(model.descriptor_path(unrelated).is_none());
     }
 
     #[test]

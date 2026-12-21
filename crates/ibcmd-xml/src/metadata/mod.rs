@@ -45,7 +45,7 @@ pub use configuration_mobile::parse_configuration_mobile_functionalities;
 pub use configuration_v85_projection::validate_older_configuration_v85_defaults;
 pub use constant::{bundled_metadata_registry, register_constant_codec};
 pub use defined_type::register_defined_type_codec;
-pub use external_data_source::decode_empty_external_data_source;
+pub use external_data_source::{decode_empty_external_data_source, decode_table_external_data_source};
 pub use external_objects::{
     decode_external_root, encode_external_root, register_external_data_processor_codec,
     register_external_report_codec,

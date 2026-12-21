@@ -5,7 +5,7 @@
 //! before a list's `}` when its last element is a list. The row starts with a
 //! UTF-8 BOM.
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{anyhow, bail, Result};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Brace {
@@ -139,7 +139,7 @@ pub fn parse_row(bytes: &[u8]) -> Result<Brace> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let bytes = text.as_bytes();
     let mut position = skip_space(bytes, 0);
-    let (root, end) = parse_list(text, position)?;
+    let (root, end) = parse_list(text, position, 0)?;
     position = skip_space(bytes, end);
     if position != bytes.len() {
         bail!("trailing text after the row at byte {position}");
@@ -154,7 +154,10 @@ fn skip_space(bytes: &[u8], mut position: usize) -> usize {
     position
 }
 
-fn parse_list(text: &str, start: usize) -> Result<(Brace, usize)> {
+fn parse_list(text: &str, start: usize, depth: usize) -> Result<(Brace, usize)> {
+    if depth >= 256 {
+        bail!("stored row nesting limit exceeded at byte {start}");
+    }
     let bytes = text.as_bytes();
     if bytes.get(start) != Some(&b'{') {
         bail!("expected '{{' at byte {start}");
@@ -168,7 +171,7 @@ fn parse_list(text: &str, start: usize) -> Result<(Brace, usize)> {
         };
         match byte {
             b'{' => {
-                let (child, end) = parse_list(text, position)?;
+                let (child, end) = parse_list(text, position, depth + 1)?;
                 items.push(child);
                 position = end;
             }

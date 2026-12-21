@@ -104,7 +104,7 @@ fn walk_strict(
     };
     visit(root, root, 0, &mut state, accept)
 }
-fn redirect(metadata: &fs::Metadata) -> bool {
+pub(super) fn redirect(metadata: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -115,7 +115,7 @@ fn redirect(metadata: &fs::Metadata) -> bool {
         metadata.file_type().is_symlink()
     }
 }
-fn strict_open(path: &Path) -> Result<File, SourceTreeError> {
+pub(super) fn strict_open(path: &Path) -> Result<File, SourceTreeError> {
     let mut options = fs::OpenOptions::new();
     options.read(true);
     #[cfg(any(target_os = "linux", target_os = "macos"))]

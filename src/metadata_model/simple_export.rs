@@ -19,8 +19,62 @@ use crate::metadata_model::export::{
 };
 use crate::metadata_model::xml::Element;
 
+/// Current Constant record, shared by XML export and the type/name indexes.
+/// A pre-history Constant never stored ValueKey IDs. 1C derives both from
+/// the object UUID (network byte order), not the manager or the object name.
+/// Revision 15 already has the two IDs: copy them, including arbitrary v4 IDs.
+pub(crate) fn upgrade_constant_row(row: &Brace) -> Option<Brace> {
+    let [tag, payload, tail] = row.as_list()? else {
+        return None;
+    };
+    if tag.as_atom()? != "1" || tail.as_atom()? != "0" {
+        return None;
+    }
+    let old = payload.as_list()?;
+    let derive = match (old.first()?.as_atom()?, old.len()) {
+        ("14", 12) => true,
+        ("15", 15) => false,
+        _ => return None,
+    };
+    let mut fields = old.to_vec();
+    let common = fields[1].as_list_mut()?;
+    match (common.first()?.as_atom()?, common.len()) {
+        ("25", 21) if derive => {
+            common[0] = Brace::atom(27);
+            common.extend([Brace::atom(0), Brace::atom(0)]);
+        }
+        ("27", 23) => {}
+        _ => return None,
+    }
+    if common[1].as_list()?.len() != 3 || common[1].at(&[0])?.as_atom()? != "2" {
+        return None;
+    }
+    let header = crate::metadata_model::export::values::attribute_header(&fields[1]).ok()?;
+    let object = uuid::Uuid::parse_str(&header.uuid).ok()?;
+    if object.is_nil() {
+        return None;
+    }
+    fields[0] = Brace::atom(16);
+    if derive {
+        use sha1::{Digest, Sha1};
+        fields.push(Brace::atom(0)); // DataHistory = DontUse
+        for label in ["typeId", "valueId"] {
+            let hash = Sha1::new().chain_update(object.as_bytes()).chain_update(label.as_bytes()).finalize();
+            let mut id = [0; 16];
+            id.copy_from_slice(&hash[..16]);
+            id[6] = (id[6] & 0x0f) | 0x50;
+            id[8] = (id[8] & 0x3f) | 0x80;
+            fields.push(Brace::atom(uuid::Uuid::from_bytes(id)));
+        }
+    }
+    fields.extend([Brace::atom(0), Brace::atom(0)]);
+    Some(crate::brace_list![tag.clone(), Brace::list(fields), tail.clone()])
+}
+
 /// Decodes one stored row of a simple kind into the object's element.
 pub(crate) fn decode(kind: &str, row: &Brace, context: &ExportContext) -> Result<Element> {
+    let current = (kind == "Constant").then(|| upgrade_constant_row(row)).flatten();
+    let row = current.as_ref().unwrap_or(row);
     let root = list(row)?;
     if atom(item(root, 0)?)? != "1" {
         bail!("not a descriptor row: {}", short(row));
@@ -164,14 +218,9 @@ const CONSTANT_PROPERTIES: &[&str] = &[
 /// <flag>,<DataHistory>,<ValueKey ids>,<Update...>,<Execute...>}`
 fn constant(payload: &Brace, context: &ExportContext) -> Result<Element> {
     let fields = list(payload)?;
-    let version = atom(item(fields, 0)?)?;
-    let is_v14 = match (version, fields.len()) {
-        ("16", 17) => false,
-        ("14", 12) => true,
-        ("16", len) => bail!("a constant record has 17 values, not {len}"),
-        ("14", len) => bail!("a v14 constant record has 12 values, not {len}"),
-        _ => bail!("not a Constant record: {}", short(payload)),
-    };
+    if atom(item(fields, 0)?)? != "16" || fields.len() != 17 {
+        bail!("not a current Constant record: {}", short(payload));
+    }
     let body = item(fields, 1)?;
     let head = crate::metadata_model::export::values::attribute_header(body)?;
     let full_name = format!("Constant.{}", head.name);
@@ -187,31 +236,13 @@ fn constant(payload: &Brace, context: &ExportContext) -> Result<Element> {
             "ExtendedPresentation" => localized_element(name, &fields[8])?,
             "Explanation" => localized_element(name, &fields[9])?,
             "DataLockControlMode" => leaf(name, code_text(&fields[6], DATA_LOCK_CONTROL_MODE)?),
-            "DataHistory" => {
-                if is_v14 {
-                    leaf(name, "DontUse")
-                } else {
-                    leaf(name, code_text(&fields[12], DATA_HISTORY)?)
-                }
-            }
-            "UpdateDataHistoryImmediatelyAfterWrite" => {
-                if is_v14 {
-                    leaf(name, "false")
-                } else {
-                    leaf(name, bool_text(&fields[15])?)
-                }
-            }
-            "ExecuteAfterWriteDataHistoryVersionProcessing" => {
-                if is_v14 {
-                    leaf(name, "false")
-                } else {
-                    leaf(name, bool_text(&fields[16])?)
-                }
-            }
+            "DataHistory" => leaf(name, code_text(&fields[12], DATA_HISTORY)?),
+            "UpdateDataHistoryImmediatelyAfterWrite" => leaf(name, bool_text(&fields[15])?),
+            "ExecuteAfterWriteDataHistoryVersionProcessing" => leaf(name, bool_text(&fields[16])?),
             other => bail!("a constant has no <{other}>"),
         })
     })?;
-    let mut internal = el("InternalInfo")
+    let internal = el("InternalInfo")
         .child(generated_type(
             format!("ConstantManager.{}", head.name),
             "Manager",
@@ -223,15 +254,13 @@ fn constant(payload: &Brace, context: &ExportContext) -> Result<Element> {
             "ValueManager",
             &fields[4],
             &fields[5],
-        )?);
-    if !is_v14 {
-        internal = internal.child(generated_type(
+        )?)
+        .child(generated_type(
             format!("ConstantValueKey.{}", head.name),
             "ValueKey",
             &fields[13],
             &fields[14],
         )?);
-    }
     Ok(object(
         "Constant",
         &head.uuid,
@@ -648,6 +677,8 @@ fn generated(
 
 /// What a simple object's row contributes to a name index.
 pub(crate) fn names(kind: &str, row: &Brace) -> Result<ObjectNames> {
+    let current = (kind == "Constant").then(|| upgrade_constant_row(row)).flatten();
+    let row = current.as_ref().unwrap_or(row);
     let root = list(row)?;
     let fields = list(item(root, 1)?)?;
     let (head, types, children) = match kind {

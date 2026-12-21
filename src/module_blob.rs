@@ -650,6 +650,7 @@ struct FormXmlChildItem {
     type_link: Option<(String, String)>,
     /// An input field's `<AvailableTypes>`, the unwrapped type spelling.
     available_types: Option<FormXmlTypeSpec>,
+    button_parameter_types: Option<FormXmlTypeSpec>,
     /// An input field's `<ChoiceParameters>`: each parameter's name and its
     /// value, read with the choice-list grammar.
     choice_parameters: Vec<(String, FormXmlChoiceListItem)>,
@@ -664,8 +665,8 @@ struct FormXmlControlBorder {
     valid: bool,
     /// The `width` attribute, stored verbatim at tuple member 4.
     width: String,
-    /// `<Border ref="style:ControlBorder"/>`, which stores `{3,1,{-18},1,1,0}`.
-    reference: bool,
+    /// Measured style references: `style:ControlBorder` and LabelField `0`.
+    reference: Option<String>,
 }
 
 /// A `<Picture>` a form item names, as the XML spells it.
@@ -1073,7 +1074,7 @@ struct FlowchartXmlItem {
     events: BTreeMap<String, Option<String>>,
 }
 
-mod form_root_42;
+pub(crate) mod form_revision_ladder;
 mod help_pages;
 mod interface_assets;
 
@@ -1085,6 +1086,13 @@ pub use interface_assets::{
 #[derive(Debug, Clone)]
 pub struct MetadataSourceContext {
     source_root: PathBuf,
+    pub(crate) cf_format: Option<crate::format_resolver::FormatPlan>,
+    pub(crate) build_route: Option<crate::format_resolver::BuildCodecRoute>,
+    /// Full CF publication owns these validated parent payload rows on disk.
+    /// The ordinary asset compiler must retain the ownership-list row.
+    pub(crate) deferred_vendor_parents: Option<Arc<BTreeSet<String>>>,
+    /// Only a partial main-configuration CF is destined for MergeCfg.
+    pub(crate) partial_merge_configuration: Option<String>,
     /// Every metadata object a `<DataPath>` has asked for, parsed once.
     ///
     /// A field id is the field's own `uuid=`, so placing a dotted data path
@@ -1164,6 +1172,10 @@ impl std::fmt::Debug for PreloadedSourceFiles {
 impl MetadataSourceContext {
     pub fn new(source_root: PathBuf) -> Self {
         Self {
+            cf_format: None,
+            build_route: None,
+            deferred_vendor_parents: None,
+            partial_merge_configuration: None,
             role_rights_source: Arc::new(SourceTreeRoleRightsSource::new(source_root.clone())),
             source_root,
             configuration_objects: Arc::new(Mutex::new(BTreeMap::new())),
@@ -1204,6 +1216,13 @@ impl MetadataSourceContext {
             original_source: Some(source.clone()),
             ..Self::new(source.canonical_root().to_owned())
         }
+    }
+
+    pub(crate) fn effective_build_route(&self) -> Option<crate::format_resolver::BuildCodecRoute> {
+        self.cf_format
+            .as_ref()
+            .and_then(crate::format_resolver::FormatPlan::build_route)
+            .or(self.build_route)
     }
 
     pub(crate) fn require_original_unchanged(&self) -> anyhow::Result<()> {
@@ -1344,6 +1363,10 @@ impl MetadataSourceContext {
             }
         }
         Ok(())
+    }
+
+    pub(crate) fn common_picture_descriptor_exists(&self, name: &str) -> std::io::Result<bool> {
+        self.source_root.join("CommonPictures").join(format!("{name}.xml")).try_exists()
     }
 
     pub(crate) fn resolve_common_picture_uuid(&self, reference: &str) -> Result<String> {
@@ -1630,6 +1653,11 @@ impl MetadataSourceContext {
                 ));
             }
             return Ok(properties.uuid);
+        }
+        if let Ok(uuid) = uuid::Uuid::parse_str(reference)
+            && !uuid.is_nil()
+        {
+            return Ok(uuid.hyphenated().to_string());
         }
         let (prefix, folder) = metadata_reference_source_folder(reference).ok_or_else(|| {
             anyhow!("unsupported metadata reference for source resolution: {reference}")
@@ -3602,6 +3630,7 @@ fn native_dynamic_list_bag(
         map,
         required,
         &ListConfiguration {
+            reconstruct_hidden_parameters: true,
             type_id: &type_id,
             style_item: &style_item,
             object: &object,
@@ -4415,6 +4444,13 @@ fn format_native_child_item(
             visible: item.visible.unwrap_or(true),
             extended_tooltip: &tooltip,
             display_importance,
+            keep_when_main_server_unavailable: match item.scalars
+                .get("OnMainServerUnavalableBehavior").map(String::as_str)
+            {
+                None => false,
+                Some("DontChangeBehavior") if item.tag == "InputField" => true,
+                Some(value) => return Err(anyhow!("unmeasured field server-unavailable behavior {value}")),
+            },
             additions: &additions,
             nested_items: &nested_items,
             ..native::NativeFieldItem::default()
@@ -4766,6 +4802,12 @@ fn format_native_table_record(
                 name: &bar.name,
                 payload: &payload,
                 children: &bar_children,
+                display_importance: native::native_display_importance(
+                    bar.display_importance.as_deref(),
+                )
+                .ok_or_else(|| {
+                    anyhow!("a table's command bar names an unmeasured DisplayImportance")
+                })?,
                 ..native::NativeGroupItem::default()
             })
             .ok_or_else(|| anyhow!("a table's command bar names something unplaceable"))?
@@ -4821,6 +4863,7 @@ fn format_native_table_record(
     // store `{0}`.
     let row_picture_data_path = match item.row_picture_data_path.as_deref() {
         None => "{0}".to_string(),
+        Some("10000000") if item.data_path.is_none() => "{1,{10000000}}".to_string(),
         Some(path) => {
             let resolved = data_paths.resolve(path).ok_or_else(|| {
                 anyhow!(
@@ -5113,15 +5156,26 @@ fn native_root_property_bag(
         }
     };
     let mut bag: Vec<(&'static str, String)> = Vec::new();
-    // `<UseForFoldersAndItems>` is a catalog's (or a characteristic type
-    // chart's) form property: an adopted form spells it though its main
-    // attribute is the base configuration's form's, not its own.
-    let main_attribute_class =
-        if main_attribute_class.is_empty() && properties.use_for_folders_and_items.is_some() {
+    // Adopted forms omit the base configuration's MainAttribute, so infer the
+    // root property-bag owner class from unambiguous root properties alone.
+    let main_attribute_class = if main_attribute_class.is_empty() {
+        if properties.use_for_folders_and_items.is_some() {
             "cfg:CatalogObject"
+        } else if properties.auto_time.is_some()
+            || properties.use_posting_mode.is_some()
+            || properties.repost_on_write.is_some()
+        {
+            "cfg:DocumentObject"
+        } else if properties.group_list.is_some() {
+            "cfg:DynamicList"
+        } else if properties.report_form_type.is_some() {
+            "cfg:ReportObject"
         } else {
             main_attribute_class
-        };
+        }
+    } else {
+        main_attribute_class
+    };
     match main_attribute_class {
         "cfg:DynamicList" => {
             bag.push((
@@ -5130,29 +5184,29 @@ fn native_root_property_bag(
             ));
         }
         "cfg:DocumentObject" => {
-            let auto_time = match properties.auto_time {
-                Some(FormXmlAutoTime::DontUse) => "0",
-                Some(FormXmlAutoTime::CurrentOrLast) | None => "3",
-            };
-            let posting = match properties.use_posting_mode {
-                Some(FormXmlUsePostingMode::Regular) => "0",
-                Some(FormXmlUsePostingMode::Auto) | None => "3",
-            };
-            bag.push((
-                "2",
-                format!("{{\"#\",adeb08a0-415c-11d6-b9d1-0050bae0a95d,{auto_time}}}"),
-            ));
-            bag.push((
-                "3",
-                format!("{{\"#\",20d89b09-bd04-4304-a8c7-4d07fac6338a,{posting}}}"),
-            ));
-            bag.push((
-                "4",
-                format!(
-                    "{{\"B\",{}}}",
-                    u8::from(properties.repost_on_write.unwrap_or(true))
-                ),
-            ));
+            if let Some(auto_time) = properties.auto_time {
+                let code = match auto_time {
+                    FormXmlAutoTime::DontUse => "0",
+                    FormXmlAutoTime::CurrentOrLast => "3",
+                };
+                bag.push((
+                    "2",
+                    format!("{{\"#\",adeb08a0-415c-11d6-b9d1-0050bae0a95d,{code}}}"),
+                ));
+            }
+            if let Some(posting) = properties.use_posting_mode {
+                let code = match posting {
+                    FormXmlUsePostingMode::Regular => "0",
+                    FormXmlUsePostingMode::Auto => "3",
+                };
+                bag.push((
+                    "3",
+                    format!("{{\"#\",20d89b09-bd04-4304-a8c7-4d07fac6338a,{code}}}"),
+                ));
+            }
+            if let Some(repost) = properties.repost_on_write {
+                bag.push(("4", format!("{{\"B\",{}}}", u8::from(repost))));
+            }
             bag.push(("24", "{\"B\",0}".to_string()));
             bag.push(("25", "{\"U\"}".to_string()));
             bag.push(("26", "{\"B\",1}".to_string()));
@@ -5333,6 +5387,29 @@ fn native_root_property_bag(
     Ok(bag)
 }
 
+/// Physical source id of a non-table-owned search toolbar addition.
+fn raw_toolbar_addition_source_id(value: &str) -> Option<String> {
+    let (id, namespace) = value.split_once(':')?;
+    let numeric = id.parse::<u64>().ok()?;
+    (namespace == crate::compiler::bodies::form_native::FORM_ITEM_NAMESPACE_UUID
+        && numeric > 0
+        && id == numeric.to_string())
+    .then(|| id.to_owned())
+}
+
+#[cfg(test)]
+#[test]
+fn raw_toolbar_addition_uses_explicit_numeric_source_not_first_list() {
+    let ns = crate::compiler::bodies::form_native::FORM_ITEM_NAMESPACE_UUID;
+    assert_eq!(
+        raw_toolbar_addition_source_id(&format!("3999:{ns}")).as_deref(),
+        Some("3999")
+    );
+    assert!(raw_toolbar_addition_source_id(&format!("0:{ns}")).is_none());
+    assert!(raw_toolbar_addition_source_id(&format!("+1:{ns}")).is_none());
+    assert!(raw_toolbar_addition_source_id("2001:unrelated").is_none());
+}
+
 /// One of the three `{5,…}` additions a table carries in its tail.
 #[allow(clippy::too_many_arguments)]
 fn native_table_addition(
@@ -5405,6 +5482,14 @@ fn native_table_addition(
     let source_item = match item.addition_source_item.as_deref() {
         Some(name) => match items.get(name) {
             Some(target) => target.id.clone(),
+            // The native toolbar records carry exactly {physical item id, kind};
+            // the XML spellings 2001:<item namespace> and dangling 3999:<item
+            // namespace> do not select a different item when a lookup fails.
+            None if served_table_id.is_none() && matches!(kind, 0 | 2) => {
+                raw_toolbar_addition_source_id(name).ok_or_else(|| {
+                    anyhow!("an addition serves {name}, which the form does not declare")
+                })?
+            }
             None => {
                 return Err(anyhow!(
                     "an addition serves {name}, which the form does not declare"
@@ -5427,6 +5512,9 @@ fn native_table_addition(
             item.horizontal_stretch,
             auto_max_width,
             item.max_width.as_deref().unwrap_or("0"),
+            &native_scalar_color(item, "BackColor", source)?,
+            &native_scalar_color(item, "TextColor", source)?,
+            &native_item_font(item, source)?,
         ),
         1 => native::format_view_status_addition_payload(
             item.scalars.get("HorizontalLocation").map(String::as_str),
@@ -5471,6 +5559,11 @@ fn native_table_addition(
         source_item: &source_item,
         children: &children,
         group_horizontal_align: item.scalars.get("GroupHorizontalAlign").map(String::as_str),
+        group_vertical_align: if kind == 0 {
+            item.group_vertical_align.map(native_vertical_align_spelling)
+        } else {
+            None
+        },
         display_importance: item.display_importance.as_deref(),
     })
     .ok_or_else(|| {
@@ -5508,9 +5601,10 @@ fn native_table_property_bag(
     // bound to a list the base configuration's form declares, which the
     // extension's Form.xml does not (the export prints them for dynamic
     // lists alone).
-    let dynamic_list = items
+    let bound_dynamic_list = items
         .get(&item.name)
-        .is_some_and(|target| target.dynamic_list)
+        .is_some_and(|target| target.dynamic_list);
+    let dynamic_list = bound_dynamic_list
         || item.auto_refresh_period.is_some()
         || ["AutoRefresh", "UpdateOnDataChange", "AllowRootChoice"]
             .iter()
@@ -5592,7 +5686,9 @@ fn native_table_property_bag(
         };
         bag.push(("16", format!("{{\"N\",{group}}}")));
         bag.push(("19", "{\"S\",\"\"}".to_string()));
-        bag.push(("20", flag("AllowGettingCurrentRowURL", true)));
+        if bound_dynamic_list || item.scalars.contains_key("AllowGettingCurrentRowURL") {
+            bag.push(("20", flag("AllowGettingCurrentRowURL", true)));
+        }
     } else {
         // Key 3 `<ViewMode>` and key 4
         // `<SettingsNamedItemDetailedRepresentation>`, absent keys when the
@@ -5761,7 +5857,16 @@ fn native_container_payload(
             let header_picture = native_extra_picture(item, "HeaderPicture", source, items_root)?;
             let title_back_color = native_item_color(item.title_back_color.as_deref(), source)
                 .ok_or_else(|| anyhow!("a column group names a colour it cannot place"))?;
+            let header_data_path = match item.scalars.get("HeaderDataPath") {
+                Some(path) => data_paths
+                    .resolve(path)
+                    .ok_or_else(|| anyhow!("unresolved column header data path: {path}"))?,
+                None => "{0}".to_string(),
+            };
+            let header_format = native_localized(item, "HeaderFormat");
             native::format_column_group_payload(&native::NativeColumnGroupPayload {
+                header_data_path: &header_data_path,
+                header_format: &header_format,
                 group: item.group.map(native_group_spelling),
                 show_title: item.show_title.unwrap_or(true),
                 show_in_header: item.show_in_header.unwrap_or(false),
@@ -5989,6 +6094,15 @@ pub(crate) fn native_item_color(
     value: Option<&str>,
     source: Option<&MetadataSourceContext>,
 ) -> Option<String> {
+    if let Some(opaque) = value.and_then(|value| value.strip_prefix("0:")) {
+        // Both native revisions emit the UUID physically in the style colour
+        // space even if no StyleItem exists to give that UUID a name.
+        let uuid = uuid::Uuid::parse_str(opaque).ok()?;
+        if uuid.is_nil() || !opaque.eq_ignore_ascii_case(&uuid.hyphenated().to_string()) {
+            return None;
+        }
+        return Some(format!("{{3,3,{{0,{uuid}}}}}"));
+    }
     crate::compiler::bodies::form_native::format_native_color(value, |name| {
         source?
             .resolve_style_item_uuid(&format!("StyleItem.{name}"))
@@ -6072,7 +6186,7 @@ fn native_choice_list(
 /// `<AutoShowClearButtonMode>` and `<AutoShowOpenButtonMode>` (`Always` 1,
 /// `FilledOnly` 2), `<AutoCorrectionOnTextInput>` and
 /// `<SpellCheckingOnTextInput>` (`Use` 1, `DontUse` 2), a constant 0, and
-/// `<SpecialTextInputMode>` (`Email` 4, `PhoneNumber` 5, `Digits` 6); 0 when
+/// `<SpecialTextInputMode>` (`None` 1, `Email` 4, `PhoneNumber` 5, `Digits` 6); 0 when
 /// absent. Another spelling is refused.
 fn native_text_input_tail(item: &FormXmlChildItem) -> Result<[&'static str; 8]> {
     let code = |name: &str, table: &[(&str, &'static str)]| -> Result<&'static str> {
@@ -6097,7 +6211,7 @@ fn native_text_input_tail(item: &FormXmlChildItem) -> Result<[&'static str; 8]> 
         code("AutoCapitalizationOnTextInput", &[("Sentences", "3")])?,
         code(
             "SpecialTextInputMode",
-            &[("Email", "4"), ("PhoneNumber", "5"), ("Digits", "6")],
+            &[("None", "1"), ("Email", "4"), ("PhoneNumber", "5"), ("Digits", "6")],
         )?,
         code("OnScreenKeyboardReturnKeyText", &[("Done", "7")])?,
         // Slot 63 `<AutofillHint>` (FullName 1), behind the slot 62 sub-tuple.
@@ -6112,6 +6226,12 @@ fn native_button_parameter(
     item: &FormXmlChildItem,
     source: Option<&MetadataSourceContext>,
 ) -> Result<String> {
+    if let Some(spec) = item.button_parameter_types.as_ref() {
+        let pattern = format_form_type_spec_pattern("Button Parameter", spec, source)?;
+        return Ok(format!(
+            "{{\"#\",f5c65050-3bbb-11d5-b988-0050bae0a95d,{pattern}}}"
+        ));
+    }
     let Some(value) = item.scalars.get("Parameter").map(|value| value.trim()) else {
         return Ok("{\"U\"}".to_string());
     };
@@ -6310,26 +6430,14 @@ fn native_choice_list_value(
                 &title,
             ))
         }
-        // A platform comparison type: its enum literal, both ids zero (10 of 10).
-        Some("dcsset:DataCompositionComparisonType") => {
-            let ordinal = match text {
-                "Equal" => 0,
-                "NotEqual" => 1,
-                "InList" => 7,
-                "InListByHierarchy" => 8,
-                "InHierarchy" => 9,
-                "NotInList" => 11,
-                "Filled" => 14,
-                "NotFilled" => 15,
-                other => {
-                    return Err(anyhow!("a <ChoiceList> item names comparison type {other}"));
-                }
-            };
+        Some(reference @ ("dcsset:DataCompositionComparisonType" | "ent:ComparisonType")) => {
+            let (type_id, ordinal) = crate::form_schema::form_choice_list_design_time_platform_member(
+                reference, text,
+            )
+            .ok_or_else(|| anyhow!("a <ChoiceList> item names unrecognized {reference} member {text}"))?;
             Ok(native::format_native_choice_list_value(
                 false,
-                &native::NativeChoiceListLiteral::Raw(&format!(
-                    "{{\"#\",dcbf2698-3c1f-4a22-997f-48070ae9bd64,{ordinal}}}"
-                )),
+                &native::NativeChoiceListLiteral::Raw(&format!("{{\"#\",{type_id},{ordinal}}}")),
                 NATIVE_ZERO_UUID,
                 NATIVE_ZERO_UUID,
                 &title,
@@ -6633,17 +6741,10 @@ fn native_field_payload(
             .ok_or_else(|| anyhow!("<CheckBoxField> names a spelling the writer cannot place"))
         }
         Some(14) => {
-            // The exporter reads the kind's own tuple for its extent,
-            // `<Output>`, `<Edit>` and `<AutoMaxWidth>` only
-            // (`FORM_DOCUMENT_FIELD_GEOMETRY`): the other geometry flags and
-            // the border colour have no slot it reads, so a form that spells
-            // one would not come back and is refused. The excluded commands
-            // are the shared member 48, as on every field.
+            // Max extents and border colour still have no verified coordinate.
             if item.max_width.is_some()
                 || item.max_height.is_some()
                 || item.auto_max_height.is_some()
-                || item.horizontal_stretch.is_some()
-                || item.vertical_stretch.is_some()
                 || item.scalars.contains_key("BorderColor")
             {
                 return Err(anyhow!(
@@ -6656,11 +6757,25 @@ fn native_field_payload(
                 item.scalars.get("Output").map(|value| value.trim()),
                 native_scalar_flag(item, "Edit", true),
                 item.auto_max_width.unwrap_or(true),
+                (item.horizontal_stretch.unwrap_or(true), item.vertical_stretch.unwrap_or(true)),
                 &events,
             )
             .ok_or_else(|| {
                 anyhow!("<GraphicalSchemaField> names a spelling the writer cannot place")
             })
+        }
+        Some(18) => {
+            if !item.events.is_empty() || item.width.is_some() || item.height.is_some()
+                || item.horizontal_stretch.is_some() || item.vertical_stretch.is_some()
+                || item.auto_max_width.is_some() || item.auto_max_height.is_some()
+                || item.max_width.is_some() || item.max_height.is_some()
+                || item.back_color.is_some() || item.control_border_seen
+                || item.title_formatted
+                || !matches!(item.title_location, None | Some(FormXmlTitleLocation::None | FormXmlTitleLocation::Left))
+            {
+                return Err(anyhow!("a <PeriodField> has properties outside the measured layout"));
+            }
+            Ok(crate::form_schema::FORM_PERIOD_FIELD_BASE_OPTIONS.to_owned())
         }
         Some(19) => {
             if item.max_width.is_some()
@@ -6688,13 +6803,18 @@ fn native_field_payload(
             // Native ServiceDesk dashboard charts carry independent flags:
             // width32/height5, horizontal1, vertical0. The payload already has
             // separate members, so equality is not a validity condition.
-            if item.max_width.is_some()
-                || item.auto_max_width.is_some()
-                || item.auto_max_height.is_some()
-            {
-                return Err(anyhow!(
-                    "a <ChartField> names a property whose slot is not measured"
-                ));
+            // Independent .2490 and .1343 probes move only the requested
+            // cap/flag member. In particular a cap is not conditional on
+            // AutoMaxWidth/Height being false.
+            let cap = |value: Option<&str>| {
+                value.is_none_or(|value| {
+                    !value.is_empty()
+                        && value.bytes().all(|byte| byte.is_ascii_digit())
+                        && value.parse::<u32>().is_ok()
+                })
+            };
+            if !cap(item.max_width.as_deref()) || !cap(item.max_height.as_deref()) {
+                return Err(anyhow!("a <ChartField> cap is not an unsigned extent"));
             }
             Ok(native::format_chart_payload(
                 item.width.as_deref().unwrap_or("50"),
@@ -6702,7 +6822,8 @@ fn native_field_payload(
                 horizontal,
                 vertical,
                 &events,
-                item.max_height.as_deref().unwrap_or("0"),
+                (item.auto_max_width.unwrap_or(true), item.max_width.as_deref().unwrap_or("0")),
+                (item.auto_max_height.unwrap_or(true), item.max_height.as_deref().unwrap_or("0")),
             ))
         }
         // A Gantt chart's `{3,…}` payload. The exporter publishes the extent
@@ -6717,7 +6838,8 @@ fn native_field_payload(
             };
             // Option member 6 is `AutoMaxWidth` (Монитор `Catalogs/Блокировки`).
             if item.max_width.is_some()
-                || item.max_height.is_some()
+                || !count(item.max_height.as_deref())
+                || item.max_height.as_deref().is_some_and(|value| value.parse::<u32>().is_err())
                 || item.auto_max_width == Some(true)
                 || item.auto_max_height == Some(true)
                 || !count(item.width.as_deref())
@@ -6737,7 +6859,7 @@ fn native_field_payload(
                 item.horizontal_stretch.unwrap_or(true),
                 item.vertical_stretch.unwrap_or(true),
                 item.auto_max_width.unwrap_or(true),
-                item.auto_max_height.unwrap_or(true),
+                (item.auto_max_height.unwrap_or(true), item.max_height.as_deref().unwrap_or("0")),
                 &events,
             ))
         }
@@ -6796,25 +6918,27 @@ fn native_field_payload(
                     auto_max_width: item.auto_max_width.unwrap_or(true),
                     auto_max_height: item.auto_max_height.unwrap_or(true),
                     text_color: &native_scalar_color(item, "TextColor", source)?,
+                    max_width: item.max_width.as_deref().unwrap_or("0"),
                     max_height: item.max_height.as_deref().unwrap_or("0"),
                 },
             ))
         }
-        Some(7) => Ok(native::format_text_document_payload(
-            &native::NativeTextDocumentPayload {
-                width: item.width.as_deref().unwrap_or("50"),
-                height: item.height.as_deref().unwrap_or("10"),
-                horizontal_stretch: item.horizontal_stretch.unwrap_or(true),
-                vertical_stretch: item.vertical_stretch.unwrap_or(true),
-                back_color: &native_scalar_color(item, "BackColor", source)?,
-                font: &native_item_font(item, source)?,
-                auto_max_width: item.auto_max_width.unwrap_or(true),
-                max_width: item.max_width.as_deref().unwrap_or("0"),
-                auto_max_height: item.auto_max_height.unwrap_or(true),
-                max_height: item.max_height.as_deref().unwrap_or("0"),
-                events: &events,
-            },
-        )),
+        Some(7) => native::format_text_document_payload(&native::NativeTextDocumentPayload {
+            width: item.width.as_deref().unwrap_or("50"),
+            height: item.height.as_deref().unwrap_or("10"),
+            horizontal_stretch: item.horizontal_stretch.unwrap_or(true),
+            vertical_stretch: item.vertical_stretch.unwrap_or(true),
+            back_color: &native_scalar_color(item, "BackColor", source)?,
+            output: item.scalars.get("Output").map(String::as_str),
+            text_color: &native_scalar_color(item, "TextColor", source)?,
+            font: &native_item_font(item, source)?,
+            auto_max_width: item.auto_max_width.unwrap_or(true),
+            max_width: item.max_width.as_deref().unwrap_or("0"),
+            auto_max_height: item.auto_max_height.unwrap_or(true),
+            max_height: item.max_height.as_deref().unwrap_or("0"),
+            events: &events,
+        })
+        .ok_or_else(|| anyhow!("<TextDocumentField> names an unmeasured Output value")),
         Some(5) => {
             // The font and the choice list used to refuse together, which
             // put 114 BSP forms behind a condition none of them meets: not
@@ -6870,6 +6994,7 @@ fn native_field_payload(
                 max_height: item.max_height.as_deref().unwrap_or("0"),
                 show_cell_names: native_scalar_flag(item, "ShowCellNames", false),
                 show_row_and_column_names: native_scalar_flag(item, "ShowRowAndColumnNames", false),
+                pointer_type: item.scalars.get("PointerType").map(String::as_str),
                 drawing_selection_show_mode: item
                     .scalars
                     .get("DrawingSelectionShowMode")
@@ -6966,7 +7091,8 @@ fn native_field_payload(
             )
             .ok_or_else(|| anyhow!("a track bar's marking appearance is not measured"))?;
             Ok(format!(
-                "{{2,{width},{height},{stretch},0,{min},{max},{step},0,{large_step},{marking_step},{marking},{{3,4,{{0}}}},{auto_max_width},{max_width},0,1,0}}",
+                "{{2,{width},{height},{stretch},0,{min},{max},{step},0,{large_step},{marking_step},{marking},{{3,4,{{0}}}},{auto_max_width},{max_width},0,{auto_max_height},0}}",
+                auto_max_height = u8::from(item.auto_max_height.unwrap_or(true)),
                 width = item.width.as_deref().unwrap_or("32"),
                 height = item.height.as_deref().unwrap_or("2"),
                 stretch = u8::from(item.horizontal_stretch.unwrap_or(true)),
@@ -7178,8 +7304,12 @@ fn native_item_control_border(item: &FormXmlChildItem) -> Result<String> {
         .as_ref()
         .filter(|border| border.valid)
         .ok_or_else(|| anyhow!("<{}> names a <Border> the writer cannot place", item.tag))?;
-    if border.reference {
-        return Ok("{3,1,{-18},1,1,0}".to_string());
+    if let Some(reference) = border.reference.as_deref() {
+        return match (item.tag.as_str(), reference) {
+            (_, "style:ControlBorder") => Ok("{3,1,{-18},1,1,0}".to_string()),
+            ("LabelField", "0") => Ok("{3,1,{0},0,0,0}".to_string()),
+            _ => Err(anyhow!("<{}> names an unsupported border ref {reference}", item.tag)),
+        };
     }
     let style = border
         .style
@@ -8078,7 +8208,11 @@ fn native_rights(
     );
     for (name, value) in &rights.values {
         let value = value.ok_or_else(|| anyhow!("{owner} names {name} with no value"))?;
-        let uuid = if let Some(role) = name.strip_prefix("Role.") {
+        let uuid = if name.is_empty() {
+            // Native УАТ 8.3.27 writes xr:Value name="" for the nil
+            // role UUID. Keep its explicit override instead of dropping it.
+            crate::metadata_model::brace::NIL_UUID.to_string()
+        } else if let Some(role) = name.strip_prefix("Role.") {
             let source = source.ok_or_else(|| {
                 anyhow!("{owner} names Role.{role} and no configuration is on hand")
             })?;
@@ -8104,9 +8238,13 @@ fn native_rights(
 /// the column count at member 19, the height at 20, the merges at 29 and the
 /// named areas at 32, ends its language record in 1 and stores 1 and a nil
 /// uuid where the skeleton has member 40's 0. The language record's third
-/// member is what a load from XML writes, 1. Anything else refuses.
+/// member is what a load from XML writes, 1. ERP 2.6.2.76 / 8.5.1 also
+/// stores a document with merges and named areas but *no language entries*:
+/// empty current/default language nodes, a five-member language record,
+/// no selected metadata UUID and version 4 role colors. Cells themselves
+/// still have no writer.
 fn native_embedded_spreadsheet(form_text: &str, attribute: &str) -> Result<String> {
-    let refuse = || anyhow!("an embedded mxl:SpreadsheetDocument with cells has no writer yet");
+    let refuse = || anyhow!("unsupported embedded mxl:SpreadsheetDocument settings for {attribute}");
     let head = format!("<Attribute name=\"{attribute}\"");
     let start = form_text.find(&head).ok_or_else(refuse)?;
     let end = form_text[start..].find("</Attribute>").ok_or_else(refuse)? + start;
@@ -8153,6 +8291,7 @@ fn native_embedded_spreadsheet(form_text: &str, attribute: &str) -> Result<Strin
     };
     const RU: &str = "<currentLanguage>ru</currentLanguage><defaultLanguage>ru</defaultLanguage><languageInfo><id>ru</id><code>Русский</code><description>Русский</description></languageInfo>";
     let mut ru = false;
+    let mut empty_languages = false;
     let mut columns = 0u32;
     let mut rows_seen = false;
     let mut template = "0";
@@ -8164,7 +8303,16 @@ fn native_embedded_spreadsheet(form_text: &str, attribute: &str) -> Result<Strin
     let mut names = Vec::new();
     for (name, attributes, body) in elements {
         match name {
-            "languageSettings" if body == RU => ru = true,
+            "languageSettings" if body == RU && !ru && !empty_languages => ru = true,
+            "languageSettings"
+                if matches!(
+                    body,
+                    "<currentLanguage/><defaultLanguage/>"
+                        | "<currentLanguage></currentLanguage><defaultLanguage></defaultLanguage>"
+                ) && !ru && !empty_languages =>
+            {
+                empty_languages = true;
+            }
             "columns" => {
                 columns = number(&child(body, "size").ok_or_else(refuse)?)?;
                 if body != format!("<size>{columns}</size>") {
@@ -8227,7 +8375,9 @@ fn native_embedded_spreadsheet(form_text: &str, attribute: &str) -> Result<Strin
     }
     let filled = columns > 0 || height > 0 || !merges.is_empty() || !names.is_empty();
     let language_tail = if filled { 1 } else { 0 };
-    let language = if ru {
+    let language = if empty_languages {
+        "{\"\",\"\",0,0,0}".to_string()
+    } else if ru {
         format!("{{\"ru\",\"ru\",1,1,\"ru\",\"Русский\",\"Русский\",{language_tail}}}")
     } else {
         format!(
@@ -8248,10 +8398,15 @@ fn native_embedded_spreadsheet(form_text: &str, attribute: &str) -> Result<Strin
     } else {
         format!("{{{},{}}}", names.len(), names.join(","))
     };
-    let member_40 = if filled {
+    let member_40 = if filled && !empty_languages {
         "1,00000000-0000-0000-0000-000000000000"
     } else {
         "0"
+    };
+    let palette = if empty_languages {
+        "{4,3,{-1},3},{4,3,{-3},3}"
+    } else {
+        "{3,3,{-1}},{3,3,{-3}}"
     };
     Ok(format!(
         "{{0,1,\"Moxel\",{{\"#\",e603103e-a318-4edc-a014-b1c6cf94d49f,{{8,1,12,{language},{format},{{0}},0,\
@@ -8259,9 +8414,144 @@ fn native_embedded_spreadsheet(form_text: &str, attribute: &str) -> Result<Strin
          {{{columns},0,00000000-0000-0000-0000-000000000000,0}},{height},0,0,0,0,0,0,0,0,{merges},{{0}},{{0}},{names},\"\",\
          {{{{0,6,6,{{\"N\",1000}},7,{{\"N\",1000}},8,{{\"N\",1000}},9,{{\"N\",1000}},10,{{\"N\",1000}},\
          11,{{\"N\",1000}}}}}},{{0,-1,-1,-1,-1,00000000-0000-0000-0000-000000000000}},0,0,0,0,{member_40},0,0,1,0,\
-         1,0,0,0,0,0,2,{{3,3,{{-1}}}},{{3,3,{{-3}}}},0,0,0,\"\",0,\
+         1,0,0,0,0,0,2,{palette},0,0,0,\"\",0,\
          {{3,0,0,100,1,1,0,1,1,0,0,0,0,0,0,0,0,0,0,0,0,\"\",0,0,0,0,0,0,0}},{{0}},0,0,0,1,0,0,0}}}}}}"
     ))
+}
+
+/// Only the evidenced embedded shape: one textual cell with one width-only
+/// format. The existing empty/merge writer keeps its independent layout.
+fn native_embedded_one_text_cell(
+    form_text: &str,
+    attribute: &str,
+    role_colors_v4: bool,
+) -> Result<Option<String>> {
+    let absent = || anyhow!("missing embedded SpreadsheetDocument settings for {attribute}");
+    let head = format!("<Attribute name=\"{attribute}\"");
+    let start = form_text.find(&head).ok_or_else(absent)?;
+    let end = form_text[start..].find("</Attribute>").ok_or_else(absent)? + start;
+    let block = &form_text[start..end];
+    let open = block.find("<Settings").ok_or_else(absent)?;
+    let body_start = block[open..].find('>').ok_or_else(absent)? + open + 1;
+    let body_end = block.rfind("</Settings>").ok_or_else(absent)?;
+    let settings = &block[body_start..body_end];
+    if matches!(settings.matches("<v8:content>").take(5).count(), 1..=4)
+        && let Some(embedded) = crate::compiler::bodies::mxl_native::write_embedded_moxel_one_row(
+            &block[open..body_end + "</Settings>".len()],
+            role_colors_v4,
+        )?
+    {
+        return Ok(Some(format!(
+            "{{0,1,\"Moxel\",{{\"#\",e603103e-a318-4edc-a014-b1c6cf94d49f,{embedded}}}}}"
+        )));
+    }
+    let Some((before, after)) = settings.split_once("<v8:content>") else {
+        return Ok(None);
+    };
+    let Some((value, after)) = after.split_once("</v8:content>") else {
+        return Ok(None);
+    };
+
+    // Remove indentation only between tags. Numeric values and the raw cell
+    // text must not be rewritten by whitespace folding.
+    fn structural_markup(mut text: &str) -> String {
+        let mut out = String::new();
+        text = text.trim();
+        while let Some((head, tail)) = text.split_once('>') {
+            out.push_str(head);
+            out.push('>');
+            let trimmed = tail.trim_start();
+            text = if trimmed.starts_with('<') { trimmed } else { tail };
+        }
+        out.push_str(text);
+        out
+    }
+
+    let before = structural_markup(before);
+    let after = structural_markup(after);
+    let Some(index) = before
+        .strip_prefix(concat!(
+            "<mxl:columns><mxl:size>1</mxl:size></mxl:columns>",
+            "<mxl:rowsItem><mxl:index>0</mxl:index><mxl:row><mxl:c><mxl:c><mxl:f>"
+        ))
+        .and_then(|value| value.strip_suffix("</mxl:f><mxl:tl><v8:item><v8:lang>#</v8:lang>"))
+    else {
+        return Ok(None);
+    };
+    let Some(width) = after
+        .strip_prefix(concat!(
+            "</v8:item></mxl:tl></mxl:c></mxl:c></mxl:row></mxl:rowsItem>",
+            "<mxl:defaultFormatIndex>1</mxl:defaultFormatIndex><mxl:height>1</mxl:height>",
+            "<mxl:vgRows>1</mxl:vgRows><mxl:format><mxl:width>"
+        ))
+        .and_then(|value| value.strip_suffix("</mxl:width></mxl:format>"))
+    else {
+        return Ok(None);
+    };
+    let unsupported = || anyhow!("unsupported plain text cell in embedded SpreadsheetDocument {attribute}");
+    if value.is_empty() || value.contains(['<', '\r', '\n']) {
+        return Err(unsupported());
+    }
+    let value = unescape(value)?;
+    if value.contains(['\r', '\n']) {
+        return Err(unsupported());
+    }
+    let width: u32 = width.parse().map_err(|_| unsupported())?;
+    let default_format = format!("{{128,{width}}}");
+    let cell_format = match index {
+        "1" => default_format.as_str(),
+        // Stock canonicalizes the first missing slot to an empty local
+        // format, without losing the text or the separate default width.
+        "2" => "{0}",
+        _ => return Err(unsupported()),
+    };
+    let mut row = "1,0,{16,1,{1,1,{\"#\",".to_owned();
+    row.push_str(&format_1c_string(&value));
+    row.push_str("}},0}");
+    let palette = if role_colors_v4 {
+        "{4,3,{-1},3},{4,3,{-3},3}"
+    } else {
+        "{3,3,{-1}},{3,3,{-3}}"
+    };
+    Ok(Some(format!(
+        "{{0,1,\"Moxel\",{{\"#\",e603103e-a318-4edc-a014-b1c6cf94d49f,{{8,1,12,\
+         {{\"#\",\"\",0,1,\"#\",\"Язык по умолчанию\",\"Язык по умолчанию\",0}},{default_format},{{0}},0,\
+         {{0,0}},{{0,0}},{{0,0}},{{0,0}},{{0,0}},{{0,0}},0,2,1,0,0,{row},\
+         {{1,0,00000000-0000-0000-0000-000000000000,0}},1,0,0,0,0,0,0,0,0,{{0}},{{0}},{{0}},{{0}},\"\",\
+         {{{{0,6,6,{{\"N\",1000}},7,{{\"N\",1000}},8,{{\"N\",1000}},9,{{\"N\",1000}},10,{{\"N\",1000}},\
+         11,{{\"N\",1000}}}}}},{{0,-1,-1,-1,-1,00000000-0000-0000-0000-000000000000}},0,0,0,0,0,0,0,1,0,\
+         1,1,{cell_format},0,0,0,0,2,{palette},0,0,0,\"\",0,\
+         {{3,0,0,100,1,1,0,1,1,0,0,0,0,0,0,0,0,0,0,0,0,\"\",0,0,0,0,0,0,0}},{{0}},0,0,0,1,0,0,0}}}}}}"
+    )))
+}
+
+#[cfg(test)]
+#[test]
+fn embedded_spreadsheet_one_plain_text_cell_uses_measured_native_slots() {
+    fn form(format_index: u32, width: u32) -> String {
+        format!(
+            "<Attribute name=\"Sheet\"><Settings><mxl:columns><mxl:size>1</mxl:size></mxl:columns>\
+             <mxl:rowsItem><mxl:index>0</mxl:index><mxl:row><mxl:c><mxl:c><mxl:f>{format_index}</mxl:f>\
+             <mxl:tl><v8:item><v8:lang>#</v8:lang><v8:content>V &amp; &quot;w&quot; </v8:content>\
+             </v8:item></mxl:tl></mxl:c></mxl:c></mxl:row></mxl:rowsItem>\
+             <mxl:defaultFormatIndex>1</mxl:defaultFormatIndex><mxl:height>1</mxl:height>\
+             <mxl:vgRows>1</mxl:vgRows><mxl:format><mxl:width>{width}</mxl:width></mxl:format>\
+             </Settings></Attribute>"
+        )
+    }
+
+    let normal = native_embedded_one_text_cell(&form(1, 84), "Sheet", false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(normal.matches("{128,84}").count(), 2);
+    assert!(normal.contains(r##"1,0,{16,1,{1,1,{"#","V & ""w"" "}},0}"##));
+    assert!(normal.contains("{3,3,{-1}},{3,3,{-3}}"));
+    let missing = native_embedded_one_text_cell(&form(2, 72), "Sheet", true)
+        .unwrap()
+        .unwrap();
+    assert_eq!(missing.matches("{128,72}").count(), 1);
+    assert!(missing.contains("{4,3,{-1},3},{4,3,{-3},3}"));
+    assert!(native_embedded_one_text_cell(&form(3, 72), "Sheet", false).is_err());
 }
 
 /// Whether an attribute is a chart the chart codec writes: `Some(false)` for
@@ -8572,6 +8862,24 @@ fn native_input_drop_list_settings(
         {
             return Ok(Some(format!("{{1,{last}}}")));
         }
+        // The native XML can spell an unresolved column as a physical path.
+        // УАТ's requirements and compatibility groups keep the same exact
+        // main binding prefix and store just the additional final member.
+        // Compare the resolved segments, not the human-readable spellings.
+        if path.contains('/')
+            && let Some(base) = item.data_path.as_deref().and_then(|own| data_paths.resolve(own))
+            && let Ok(base_parts) = scan_braced_fields(&base, 0)
+            && base_parts.len() >= 3 && ranges.len() == base_parts.len() + 1
+            && base_parts.iter().skip(1).zip(ranges.iter().skip(1)).all(|(a,b)| {
+                base[a.clone()].trim() == resolved[b.clone()].trim()
+            })
+            && let Some(last) = ranges.last().map(|range| resolved[range.clone()].trim())
+            && scan_braced_fields(last, 0).ok().is_some_and(|inner| {
+                inner.len() == 2 && crate::metadata_model::types::is_uuid(last[inner[1].clone()].trim())
+            })
+        {
+            return Ok(Some(format!("{{1,{last}}}")));
+        }
         if ranges.len() != 3 || resolved[ranges[0].clone()].trim() != "2" {
             return Err(anyhow!(
                 "<{name}> names {path}, which is not an attribute column"
@@ -8752,6 +9060,70 @@ fn form_attributes_conditional_appearance_source(xml: &[u8]) -> Option<String> {
     Some(text[start..end].to_string())
 }
 
+/// `ent:AccountType` is visible from the Form document but not from the
+/// independent native `<Settings>` document stored in the Attributes tail.
+/// The measured .2490 and .1343 writers both declare it at the right operand
+/// (depth 6), never at the Settings root. A dangling QName gives a CF that
+/// loads but cannot be re-exported by the platform (native stream-format error).
+fn native_form_attribute_account_type_operands(body: &str, form: Option<&str>) -> Result<String> {
+    const NS: &str = "http://v8.1c.ru/8.1/data/enterprise";
+    const TYPE: &str = "xsi:type=\"ent:AccountType\"";
+    const START: &str = "<right xsi:type=\"ent:AccountType\">";
+    const END: &str = "</right>";
+    if !body.contains(TYPE) {
+        return Ok(body.to_owned());
+    }
+    let source = form.ok_or_else(|| anyhow!("a Form AccountType has no source namespace scope"))?;
+    let mut reader = Reader::from_str(source);
+    let root = loop {
+        match reader.read_event()? {
+            Event::Start(root) => break root,
+            Event::Decl(_) | Event::Comment(_) => {}
+            Event::Text(value) if value.iter().all(u8::is_ascii_whitespace) => {}
+            _ => return Err(anyhow!("a Form AccountType has no matching source root")),
+        }
+    };
+    if root.name().as_ref() != b"Form"
+        || !root.try_get_attribute("xmlns:ent")?.is_some_and(|a| a.value.as_ref() == NS.as_bytes())
+        || body.contains("xmlns:ent")
+    {
+        return Err(anyhow!("a Form AccountType has an unsupported enterprise namespace scope"));
+    }
+    let mut out = String::with_capacity(body.len() + 72);
+    for line in body.split_inclusive("\r\n") {
+        if !line.contains(TYPE) {
+            out.push_str(line);
+            continue;
+        }
+        let content = line.strip_suffix("\r\n").unwrap_or(line);
+        let (value, eol) = (content.trim_start_matches('\t'), &line[content.len()..]);
+        let indent = &content[..content.len() - value.len()];
+        let option = value.strip_prefix(START).and_then(|x| x.strip_suffix(END));
+        let Some(option @ ("Active" | "Passive" | "ActivePassive")) = option else {
+            return Err(anyhow!("a Form AccountType is not a measured right operand"));
+        };
+        if indent.len() != 5 {
+            return Err(anyhow!("a Form AccountType is outside the measured operand depth"));
+        }
+        out.push_str(indent);
+        out.push_str(&format!("<right xmlns:d6p1=\"{NS}\" xsi:type=\"d6p1:AccountType\">{option}{END}{eol}"));
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+#[test]
+fn native_form_attribute_account_type_is_locally_declared() {
+    let source = r#"<Form xmlns:ent="http://v8.1c.ru/8.1/data/enterprise"></Form>"#;
+    let operand = "\t\t\t\t\t<right xsi:type=\"ent:AccountType\">Passive</right>\r\n";
+    let output = native_form_attribute_account_type_operands(operand, Some(source)).unwrap();
+    assert_eq!(output, "\t\t\t\t\t<right xmlns:d6p1=\"http://v8.1c.ru/8.1/data/enterprise\" xsi:type=\"d6p1:AccountType\">Passive</right>\r\n");
+    assert!(native_form_attribute_account_type_operands(operand, Some("<Form></Form>")).is_err());
+    assert!(native_form_attribute_account_type_operands(&format!("\t{operand}"), Some(source)).is_err());
+    assert!(native_form_attribute_account_type_operands(&operand.replace("Passive", "Invented"), Some(source)).is_err());
+    assert_eq!(native_form_attribute_account_type_operands("<right xsi:type=\"xs:boolean\">false</right>", None).unwrap(), "<right xsi:type=\"xs:boolean\">false</right>");
+}
+
 /// The storage document the attributes section closes with, carrying the
 /// form-wide conditional appearance.
 ///
@@ -8762,6 +9134,7 @@ fn form_attributes_conditional_appearance_source(xml: &[u8]) -> Option<String> {
 /// wrapped in the fixed ten-namespace `<Settings>` header.
 fn native_conditional_appearance_settings(
     subtree: &str,
+    form_text: Option<&str>,
     source: Option<&MetadataSourceContext>,
 ) -> Result<String> {
     const HEADER: &str = concat!(
@@ -8777,14 +9150,22 @@ fn native_conditional_appearance_settings(
         "xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" ",
         "xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">\r\n",
     );
-    let mut lines = Vec::new();
-    for (index, line) in subtree.replace("\r\n", "\n").split('\n').enumerate() {
-        // The first line starts at its tag; every other one sits one level
-        // deeper in Form.xml than in the document.
+    let normalized = subtree.replace("\r\n", "\n");
+    let raw_lines: Vec<&str> = normalized.split('\n').collect();
+    let closing_tabs = raw_lines
+        .last()
+        .map(|line| line.bytes().take_while(|&b| b == b'\t').count())
+        .unwrap_or(1);
+    let excess_tabs = closing_tabs.saturating_sub(1);
+    let strip_prefix = "\t".repeat(excess_tabs);
+    let mut lines = Vec::with_capacity(raw_lines.len());
+    for (index, line) in raw_lines.into_iter().enumerate() {
+        // The first line starts at its tag; every other one sits `excess_tabs`
+        // deeper in Form.xml (1 level in the form, 2 levels inside BaseForm).
         let line = if index == 0 {
             format!("\t{line}")
         } else {
-            line.strip_prefix('\t')
+            line.strip_prefix(&strip_prefix)
                 .ok_or_else(|| anyhow!("a conditional appearance line is not indented"))?
                 .to_string()
         };
@@ -8797,6 +9178,7 @@ fn native_conditional_appearance_settings(
         .replace("<dcsset:", "<")
         .replace("</dcsset:", "</")
         .replace("xsi:type=\"dcsset:", "xsi:type=\"");
+    let body = native_form_attribute_account_type_operands(&body, form_text)?;
     // `style:<Name>` in a colour's text and in a font's `ref`.
     let mut out = String::with_capacity(body.len());
     let mut rest = body.as_str();
@@ -8910,11 +9292,8 @@ fn format_native_form_body(
             handler: &event.handler,
         })
         .collect::<Vec<_>>();
-    // `BeforeWrite` and `BeforeWriteAtServer` are the two events whose uuid the
-    // form's main attribute decides, so the root call site has to pass the class
-    // the item and table sites already pass. With a literal empty class here the
-    // lookup fell through to the class-open rows, which hold neither name, and
-    // every form naming one was refused.
+    // The form's main attribute selects its root event extension. Use that
+    // class, rather than a class-open mapping or an arbitrary physical UUID.
     let events = crate::compiler::bodies::form_native::format_native_events(
         "Form",
         &form_main_attribute_class(properties),
@@ -8976,6 +9355,19 @@ fn format_native_form_body(
                 data_path: item.data_path.clone(),
             },
         );
+        // Native УАТ associates a group with the ExtendedTooltip of a table
+        // cell, by that tooltip's own physical id (3328 in the measured form).
+        if let Some(tip) = &item.extended_tooltip {
+            if !tip.name.is_empty() && tip.id != "0" {
+                items.entry(tip.name.clone()).or_insert_with(|| NativeItemTarget {
+                    tag: "ExtendedTooltip".to_string(),
+                    id: tip.id.clone(),
+                    dynamic_list: false,
+                    main_table_kind: None,
+                    data_path: None,
+                });
+            }
+        }
         stack.extend(item.child_items.iter());
     }
     let main_attribute_class = form_main_attribute_class(properties);
@@ -9250,7 +9642,15 @@ fn format_native_form_body(
         {
             let text = form_text
                 .ok_or_else(|| anyhow!("an embedded spreadsheet needs the Form.xml text"))?;
-            Some(native_embedded_spreadsheet(text, &attribute.name)?)
+            let role_colors_v4 = source
+                .and_then(|source| source.cf_format.as_ref())
+                .is_some_and(|plan| {
+                    plan.platform.xml_version() == crate::legacy_version::InfobaseConfigSourceVersion::V2_21
+                });
+            Some(match native_embedded_one_text_cell(text, &attribute.name, role_colors_v4)? {
+                Some(spreadsheet) => spreadsheet,
+                None => native_embedded_spreadsheet(text, &attribute.name)?,
+            })
         } else if attribute.settings.is_some() && native_embedded_flowchart(attribute) {
             let text = form_text
                 .ok_or_else(|| anyhow!("an embedded graphical scheme needs the Form.xml text"))?;
@@ -9459,27 +9859,22 @@ fn format_native_form_body(
             .attributes_conditional_appearance_source
             .as_deref()
         {
-            Some(subtree) => native_conditional_appearance_settings(subtree, source)?,
+            Some(subtree) => native_conditional_appearance_settings(subtree, form_text, source)?,
             None => NATIVE_EMPTY_SETTINGS.to_string(),
         },
     ))
 }
 
-/// Builds the body text of one Form.xml in the shape the platform stores it.
-/// Set by a base-free stage whose tree is dialect 2.21 while its
-/// configuration keeps an 8.3 compatibility mode: the bodies are then stored
-/// in the 8.3.27 layouts, as every form and spreadsheet of the ERP УХ 8.5
-/// clone (`Version8_3_27`) is. The layouts follow `CompatibilityMode`, not
-/// the XML dialect; a load onto a database leaves this off.
-pub(crate) static XML_2_21_TREE_IN_LAYOUT_8_3: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
+/// Builds the body text of one Form.xml in the shape selected by FormatResolver.
 pub fn compile_native_form_body(
     form_xml: &[u8],
     module_text: Option<&[u8]>,
     source: Option<&MetadataSourceContext>,
     items_root: Option<&Path>,
 ) -> Result<String> {
+    if let Some(plan) = source.and_then(|s| s.cf_format.as_ref()) {
+        plan.check_xml_root(form_xml, "Form")?;
+    }
     // BaseForm is a separate inherited document, never ordinary root items.
     // Keep the usual no-BaseForm path unchanged and decide with the XML parser
     // after this cheap token prefilter (comments cannot activate the adapter).
@@ -9496,19 +9891,34 @@ pub fn compile_native_form_body(
         return Ok(body);
     }
 
-    // A 2.21 Form.xml is a platform 8.5 form: it is compiled through its
-    // 8.3.27 reading and stored in the 8.5 layout -- or in the 8.3.27 one,
-    // for a configuration kept in an 8.3 compatibility mode.
-    if crate::mssql_dump::is_xml_2_21_form(form_xml)
-        && XML_2_21_TREE_IN_LAYOUT_8_3.load(std::sync::atomic::Ordering::Relaxed)
-    {
-        return crate::mssql_dump::compile_xml_2_21_form_body_in_layout_8_3(
-            form_xml,
-            module_text,
-            source,
-            items_root,
-        );
+    if let Some(route) = source.and_then(MetadataSourceContext::effective_build_route) {
+        use crate::format_resolver::BuildCodecRoute;
+        return match route {
+            BuildCodecRoute::Xml2_20ToV67 | BuildCodecRoute::Xml2_20ToV68 => {
+                compile_native_form_body_8_3(form_xml, module_text, source, items_root)
+            }
+            BuildCodecRoute::Xml2_21ToV68 => {
+                crate::mssql_dump::compile_xml_2_21_form_body_in_layout_8_3(
+                    form_xml,
+                    module_text,
+                    source,
+                    items_root,
+                )
+            }
+            BuildCodecRoute::Xml2_21ToV76 => crate::mssql_dump::compile_native_form_body_8_5_1(
+                form_xml,
+                module_text,
+                source,
+                items_root,
+            ),
+            BuildCodecRoute::Xml2_20ToV76 => {
+                anyhow::bail!(
+                    "explicit XML 2.20 -> V76 form compiler route is not yet implemented cleanly"
+                )
+            }
+        };
     }
+
     if crate::mssql_dump::is_xml_2_21_form(form_xml) {
         return crate::mssql_dump::compile_native_form_body_8_5_1(
             form_xml,
@@ -10276,13 +10686,15 @@ fn parse_form_xml_body_properties(xml: &[u8]) -> Result<FormXmlBodyProperties> {
     // A report reference spelled as a bare number with no `xsi:type` is the id
     // of an attribute the form no longer has; with `xs:decimal` it is a number.
     for name in ["ReportResult", "DetailsData"] {
-        let open = format!("\n\t<{name}>");
-        if let Some(text) = std::str::from_utf8(xml).ok()
-            && let Some(at) = text.find(&open)
-            && let Some(end) = text[at + open.len()..].find('<')
-            && text[at + open.len()..at + open.len() + end]
-                .bytes()
-                .all(|byte| byte.is_ascii_digit())
+        let open = format!("<{name}>");
+        let close = format!("</{name}>");
+        if let Ok(text) = std::str::from_utf8(xml)
+            && text.lines().any(|line| {
+                line.trim_start_matches('\t')
+                    .strip_prefix(&open)
+                    .and_then(|rest| rest.strip_suffix(&close))
+                    .is_some_and(|val| !val.is_empty() && val.bytes().all(|b| b.is_ascii_digit()))
+            })
         {
             properties
                 .root_scalars
@@ -10458,6 +10870,12 @@ fn parse_form_xml_body_properties(xml: &[u8]) -> Result<FormXmlBodyProperties> {
                     if matches!(local.as_str(), "MinValue" | "MaxValue" | "Parameter")
                         && let Some(kind) = xml_attribute_value(&event, "type")?
                     {
+                        if local == "Parameter"
+                            && item.tag == "Button"
+                            && kind == "v8:TypeDescription"
+                        {
+                            item.button_parameter_types = Some(FormXmlTypeSpec::default());
+                        }
                         item.scalars.insert(format!("{local}@type"), kind);
                     }
                     if local.ends_with("Font") && local != "Font" {
@@ -10481,7 +10899,7 @@ fn parse_form_xml_body_properties(xml: &[u8]) -> Result<FormXmlBodyProperties> {
                         .and_then(|item| item.user_visible.as_mut())
                 {
                     rights.values.push((
-                        xml_attribute_value(&event, "name")?.unwrap_or_default(),
+                        xml_attribute_value(&event, "name")?.context("form rights <Value> requires a name attribute")?,
                         None,
                     ));
                 }
@@ -10522,7 +10940,7 @@ fn parse_form_xml_body_properties(xml: &[u8]) -> Result<FormXmlBodyProperties> {
                     };
                     if let Some(rights) = rights {
                         rights.values.push((
-                            xml_attribute_value(&event, "name")?.unwrap_or_default(),
+                            xml_attribute_value(&event, "name")?.context("form rights <Value> requires a name attribute")?,
                             None,
                         ));
                     }
@@ -10532,7 +10950,7 @@ fn parse_form_xml_body_properties(xml: &[u8]) -> Result<FormXmlBodyProperties> {
                     && matches!(path[path.len() - 1].as_str(), "View" | "Edit")
                     && path[path.len() - 2] == "Column"
                 {
-                    let name = xml_attribute_value(&event, "name")?.unwrap_or_default();
+                    let name = xml_attribute_value(&event, "name")?.context("form rights <Value> requires a name attribute")?;
                     let edit = path[path.len() - 1] == "Edit";
                     let column = if current_additional_column.is_some() {
                         current_additional_column.as_mut()
@@ -10555,7 +10973,7 @@ fn parse_form_xml_body_properties(xml: &[u8]) -> Result<FormXmlBodyProperties> {
                     && let Some(item) = current_command_interface_item.as_mut()
                 {
                     item.visible_roles.push((
-                        xml_attribute_value(&event, "name")?.unwrap_or_default(),
+                        xml_attribute_value(&event, "name")?.context("form rights <Value> requires a name attribute")?,
                         None,
                     ));
                 }
@@ -10566,7 +10984,7 @@ fn parse_form_xml_body_properties(xml: &[u8]) -> Result<FormXmlBodyProperties> {
                         .and_then(|command| command.use_rights.as_mut())
                 {
                     rights.values.push((
-                        xml_attribute_value(&event, "name")?.unwrap_or_default(),
+                        xml_attribute_value(&event, "name")?.context("form rights <Value> requires a name attribute")?,
                         None,
                     ));
                 }
@@ -11173,10 +11591,10 @@ fn parse_form_xml_body_properties(xml: &[u8]) -> Result<FormXmlBodyProperties> {
                     && path_ends_with_for_current_border_owner(&path, &current_child_items)
                     && let Some(item) = current_child_items.last_mut()
                 {
-                    // Only the self-closed style reference is a whole border.
+                    // A self-closed border is complete only for a reference.
                     let border = parse_form_xml_control_border(&event)?;
                     item.control_border =
-                        (!item.control_border_seen && border.reference && border.valid)
+                        (!item.control_border_seen && border.reference.is_some() && border.valid)
                             .then_some(border);
                     item.control_border_seen = true;
                 } else if path_ends_with_for_child_control_border(&path, &current_child_items)
@@ -12428,6 +12846,20 @@ fn parse_form_xml_body_properties(xml: &[u8]) -> Result<FormXmlBodyProperties> {
                                     last.1 = Some(value);
                                 }
                             }
+                        }
+                    }
+                    _ if current_child_items.last().is_some_and(|item| {
+                        item.button_parameter_types.is_some()
+                            && form_type_spec_part(&path, &["Button", "Parameter"], false).is_some()
+                    }) =>
+                    {
+                        if let Some(spec) = current_child_items
+                            .last_mut()
+                            .and_then(|i| i.button_parameter_types.as_mut())
+                            && let Some(part) =
+                                form_type_spec_part(&path, &["Button", "Parameter"], false)
+                        {
+                            apply_form_type_spec_part(spec, part, nested_text.trim());
                         }
                     }
                     _ if current_child_items.last().is_some_and(|item| {
@@ -15596,6 +16028,7 @@ fn parse_form_child_item_xml(
         choice_parameter_links: Vec::new(),
         type_link: None,
         available_types: None,
+        button_parameter_types: None,
         choice_parameters: Vec::new(),
         child_items_present: false,
         child_items: Vec::new(),
@@ -15617,11 +16050,10 @@ fn parse_form_xml_control_border(event: &BytesStart<'_>) -> Result<FormXmlContro
             _ => valid = false,
         }
     }
-    // Widths 0, 1, 3 and 5 occur and each is stored as spelled; the only
-    // reference either corpus spells is the style's own border.
-    let is_reference = reference.is_some();
-    valid &= if is_reference {
-        reference.as_deref() == Some("style:ControlBorder") && width.is_none() && gap.is_none()
+    // Widths are stored as spelled. A reference is a separate shape, with
+    // the literal zero measured only on LabelField (checked at encoding).
+    valid &= if let Some(reference) = reference.as_deref() {
+        matches!(reference, "style:ControlBorder" | "0") && width.is_none() && gap.is_none()
     } else {
         width.as_deref().is_some_and(|value| {
             !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit())
@@ -15632,7 +16064,7 @@ fn parse_form_xml_control_border(event: &BytesStart<'_>) -> Result<FormXmlContro
         style_seen: false,
         valid,
         width: width.unwrap_or_else(|| "1".to_string()),
-        reference: is_reference,
+        reference,
     })
 }
 
@@ -15833,6 +16265,7 @@ fn form_child_item_supports_warning_on_edit(tag: &str) -> bool {
 const CHILD_LOCALIZED_SECTIONS: &[&str] = &[
     "CollapsedRepresentationTitle",
     "EditFormat",
+    "HeaderFormat",
     "FooterText",
     "Format",
     "InputHint",
@@ -15909,7 +16342,9 @@ fn path_ends_with_for_choice_list(path: &[String], items: &[FormXmlChildItem]) -
 /// `<FunctionalOptions><Item>`. Neither of the last two carries a
 /// `<Presentation>`, a `<CheckState>` or a `<Value>`.
 fn form_nested_text_element(path: &[String]) -> bool {
-    if form_type_spec_part(path, &["AvailableTypes"], false).is_some() {
+    if form_type_spec_part(path, &["AvailableTypes"], false).is_some()
+        || form_type_spec_part(path, &["Button", "Parameter"], false).is_some()
+    {
         return true;
     }
     if path_ends_with(path, &["Attribute", "Save", "Field"])
@@ -16149,7 +16584,12 @@ fn apply_form_choice_list_part(
 fn form_child_item_supports_control_border(tag: &str) -> bool {
     matches!(
         tag,
-        "LabelField" | "PictureField" | "LabelDecoration" | "PictureDecoration" | "CalendarField"
+        "LabelField"
+            | "PictureField"
+            | "LabelDecoration"
+            | "PictureDecoration"
+            | "CalendarField"
+            | "ExtendedTooltip"
     )
 }
 
@@ -16607,6 +17047,7 @@ fn native_object_standard_command(
 /// never in doubt: over 552 distinct owners not one stores two uuids.
 const OBJECT_STANDARD_COMMAND_ORDINALS: &[(&str, &str, u32)] = &[
     ("AccountingRegister", "OpenByRecorder", 1),
+    ("AccountingRegister", "OpenList", 0),
     ("AccumulationRegister", "OpenByRecorder", 1),
     ("BusinessProcess", "CreateBasedOn", 2),
     ("CalculationRegister", "OpenByRecorder", 1),
@@ -16614,6 +17055,7 @@ const OBJECT_STANDARD_COMMAND_ORDINALS: &[(&str, &str, u32)] = &[
     ("Catalog", "CreateBasedOn", 3),
     ("Catalog", "OpenByValue", 4),
     ("Catalog", "OpenList", 0),
+    ("ChartOfCharacteristicTypes", "OpenList", 0),
     ("CommonForm", "Open", 100),
     ("DataProcessor", "Open", 0),
     ("Document", "Create", 1),
@@ -16625,6 +17067,10 @@ const OBJECT_STANDARD_COMMAND_ORDINALS: &[(&str, &str, u32)] = &[
     ("InformationRegister", "OpenByRecorder", 2),
     ("InformationRegister", "OpenList", 0),
     ("Report", "Open", 0),
+    // Native .2490 form records join the target UUID and command name, in
+    // both Document and Catalog owners as well as FilterCriterion.
+    ("Task", "CreateBasedOn", 2),
+    ("Task", "OpenList", 0),
 ];
 
 /// Whether a string is a bare uuid, which both a command and a command group
@@ -25848,8 +26294,10 @@ pub fn parse_form_body_blob(blob: &[u8]) -> Result<ParsedFormBodyBlob> {
 }
 
 pub(crate) fn parse_form_body_plain(plain: &str) -> Result<ParsedFormBodyBlob> {
-    // An older platform's root-`42` form is read as 8.3.27 re-saves it.
-    let upgraded = form_root_42::upgrade_root_42_body(plain);
+    // Normalize historical managed form revisions (roots 28..49) via the
+    // grammar-aware ladder to canonical outer 4 / root 50. Native 8.5.1 (root
+    // >= 59) and canonical root 50 are left untouched.
+    let upgraded = form_revision_ladder::upgrade_historical_form_body(plain)?;
     let plain = upgraded.as_deref().unwrap_or(plain);
     let container = FormBodyContainer::parse(&plain)?;
     let layout = plain[container.layout_range.clone()].trim().to_string();
@@ -26038,16 +26486,24 @@ pub fn pack_role_rights_blob_from_xml_with_source(
 ///
 /// Fail-closed twice over: the writer refuses what it cannot place, and a
 /// row it did write is read back through the exporter and must give the same
-/// document again -- the objects in any order, everything inside them as the
-/// XML has it. A row that would export differently is refused, never staged.
+/// document again (only object order and the order within a restriction's
+/// field set are immaterial). A row that would export differently is refused.
 pub fn pack_role_rights_blob_base_free(
     xml: &[u8],
     source: &MetadataSourceContext,
 ) -> Result<PackedRawDeflatedBlob> {
-    use crate::compiler::bodies::role_rights_writer::{parse_rights_xml, write_role_rights};
+    use crate::compiler::bodies::role_rights_writer::{
+        parse_rights_xml, write_role_rights_document, write_role_rights_for_merge,
+    };
 
-    let written = write_role_rights(xml, source.role_rights_source())
+    let mut original = parse_rights_xml(xml)
         .map_err(|refusal| anyhow!("Role rights writer refused: {refusal}"))?;
+    let written = if let Some(name) = source.partial_merge_configuration.as_deref() {
+        write_role_rights_for_merge(&mut original, source.role_rights_source(), name)
+    } else {
+        write_role_rights_document(&original, source.role_rights_source())
+    }
+    .map_err(|refusal| anyhow!("Role rights writer refused: {refusal}"))?;
     let blob = deflate_raw(&written.plain)?;
     let exported = crate::mssql_dump::role_rights_xml_from_blob(
         &blob,
@@ -26055,8 +26511,6 @@ pub fn pack_role_rights_blob_base_free(
         &written.field_refs,
     )
     .ok_or_else(|| anyhow!("Role rights writer: the written row does not read back"))?;
-    let mut original = parse_rights_xml(xml)
-        .map_err(|refusal| anyhow!("Role rights writer refused: {refusal}"))?;
     let mut reread = parse_rights_xml(exported.as_bytes()).map_err(|refusal| {
         anyhow!("Role rights writer: the read-back XML is unreadable: {refusal}")
     })?;
@@ -26067,8 +26521,22 @@ pub fn pack_role_rights_blob_base_free(
         .objects
         .sort_by(|left, right| left.name.cmp(&right.name));
     if original != reread {
+        let objects = |document: &crate::compiler::bodies::role_rights_writer::RightsDocument| {
+            document.objects.iter().map(|object| object.name.clone()).collect::<std::collections::BTreeSet<_>>()
+        };
+        let expected = objects(&original);
+        let actual = objects(&reread);
+        let missing = expected.difference(&actual).next();
+        let extra = actual.difference(&expected).next();
+        let different = if missing.is_none() && extra.is_none() {
+            original.objects.iter().zip(&reread.objects).find_map(|(left, right)| {
+                (left != right).then(|| (left.name.as_str(), left.rights.len(), right.rights.len()))
+            })
+        } else {
+            None
+        };
         return Err(anyhow!(
-            "Role rights writer: the written row reads back into a different Rights.xml"
+            "Role rights writer: the written row reads back into a different Rights.xml; first missing object {missing:?}, first extra object {extra:?}, changed object/right counts {different:?}"
         ));
     }
     let output_sha256 = hex_sha256(&blob);
@@ -31140,7 +31608,8 @@ fn builtin_v8_type_id(type_name: &str) -> Option<&'static str> {
         "cfg:BusinessProcessRef" => Some("214fa4d8-6ba4-4748-a5e1-6332b5887780"),
         // Every other platform type the metadata descriptors already name
         // (`cfg:BusinessProcessRoutePointRef` and the rest of that table).
-        other => crate::metadata_model::types::builtin_type_id(other),
+        other => crate::form_schema::form_declared_platform_type_id(other)
+            .or_else(|| crate::metadata_model::types::builtin_type_id(other)),
     }
 }
 
@@ -32860,8 +33329,9 @@ const FORM_ELEMENT_TYPE_PATH: [&str; 4] = ["Form", "Attributes", "Attribute", "S
 ///
 /// A value list's `<Settings>` carries the same parts with no `<Type>` around
 /// them, so it matches on the tail of each of these.
-const FORM_TYPE_SPEC_TAILS: [&[&str]; 8] = [
+const FORM_TYPE_SPEC_TAILS: [&[&str]; 9] = [
     &["Type", "Type"],
+    &["Type", "TypeId"],
     &["Type", "TypeSet"],
     &["Type", "StringQualifiers", "Length"],
     &["Type", "StringQualifiers", "AllowedLength"],
@@ -32933,6 +33403,11 @@ fn apply_form_type_spec_part(spec: &mut FormXmlTypeSpec, part: &str, value: &str
         "Type" | "TypeSet" => {
             if !value.is_empty() {
                 spec.types.push(value.to_string());
+            }
+        }
+        "TypeId" => {
+            if !value.is_empty() {
+                spec.types.push(format!("{RAW_TYPE_ID_PREFIX}{value}"));
             }
         }
         "Length" => spec.string_length = Some(value.to_string()),
@@ -43926,11 +44401,13 @@ aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa,bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb,dddddd
 
     #[test]
     fn parses_revision_three_form_body_container() -> anyhow::Result<()> {
-        let base = super::deflate_raw(b"{3,{49,0},\"module\",{0,0},{0,0},{0,0},{0,0},{0,0},0,0}")?;
+        let layout = r#"{50,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,{0,1,0},{0},0,0,"","",0}"#;
+        let raw = format!("{{3,{layout},\"module\",{{0,0}},{{0,0}},{{0,0}},{{0,0}},{{0,0}},0,0}}");
+        let base = super::deflate_raw(raw.as_bytes())?;
         let parsed = super::parse_form_body_blob(&base)?;
 
-        assert_eq!(parsed.revision, super::FormBodyRevision::V3);
-        assert_eq!(parsed.layout, "{49,0}");
+        assert_eq!(parsed.revision, super::FormBodyRevision::V4);
+        assert_eq!(parsed.layout, layout);
         assert_eq!(parsed.module_text, "module");
         assert_eq!(parsed.trailing_fields, 7);
 

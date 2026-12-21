@@ -8293,6 +8293,7 @@ fn parses_platform_before_load_user_settings_event_identifier() {
             name: "BeforeLoadUserSettingsAtServer".to_string(),
             handler: "HandlerA".to_string(),
             call_type: None,
+            local_call_type: None,
         })
     );
 }
@@ -8311,6 +8312,7 @@ fn parses_platform_update_user_settings_event_for_root_and_table_records() {
             name: "OnUpdateUserSettingSetAtServer".to_string(),
             handler: "RootHandler".to_string(),
             call_type: None,
+            local_call_type: None,
         })
     );
     assert_eq!(
@@ -8319,6 +8321,7 @@ fn parses_platform_update_user_settings_event_for_root_and_table_records() {
             name: EVENT_ID.to_string(),
             handler: "RootHandler".to_string(),
             call_type: None,
+            local_call_type: None,
         })
     );
     let table_raw = format!(r#"{{1,{EVENT_ID},"TableHandler"}}"#);
@@ -8330,6 +8333,7 @@ fn parses_platform_update_user_settings_event_for_root_and_table_records() {
             name: "OnUpdateUserSettingSetAtServer".to_string(),
             handler: "TableHandler".to_string(),
             call_type: None,
+            local_call_type: None,
         }]
     );
     assert_eq!(
@@ -8338,6 +8342,7 @@ fn parses_platform_update_user_settings_event_for_root_and_table_records() {
             name: "OnUpdateUserSettingSetAtServer".to_string(),
             handler: "TableHandler".to_string(),
             call_type: None,
+            local_call_type: None,
         }]
     );
     assert!(parse_form_body_event_pair(EVENT_ID, r#"""#, Some("ReportObject")).is_none());
@@ -8893,31 +8898,49 @@ fn document_owner_window_does_not_carry_write_and_close() {
     let document_extension = FormMainAttributeExtension::Declared {
         family: Some("DocumentObject".to_string()),
         main_list_table_family: None,
+        manual_list_without_main_table: false,
     };
     let catalog_extension = FormMainAttributeExtension::Declared {
         family: Some("CatalogObject".to_string()),
         main_list_table_family: None,
+        manual_list_without_main_table: false,
     };
 
     assert!(!form_window_owns_standard_command(
         "WriteAndClose",
         &document_extension,
         Some("LockOwnerWindow"),
+        None,
     ));
     assert!(form_window_owns_standard_command(
         "Write",
         &document_extension,
         Some("LockOwnerWindow"),
+        None,
     ));
     assert!(form_window_owns_standard_command(
         "WriteAndClose",
         &document_extension,
+        None,
         None,
     ));
     assert!(form_window_owns_standard_command(
         "WriteAndClose",
         &catalog_extension,
         Some("LockOwnerWindow"),
+        None,
+    ));
+    assert!(!form_window_owns_standard_command(
+        "CustomizeForm",
+        &FormMainAttributeExtension::Absent,
+        None,
+        Some(false),
+    ));
+    assert!(form_window_owns_standard_command(
+        "CustomizeForm",
+        &FormMainAttributeExtension::Absent,
+        None,
+        Some(true),
     ));
 }
 
@@ -8927,10 +8950,12 @@ fn set_date_interval_button_uses_the_main_list_table_family() {
     let register_list = FormMainAttributeExtension::Declared {
         family: None,
         main_list_table_family: Some("InformationRegister".to_string()),
+        manual_list_without_main_table: false,
     };
     let document_list = FormMainAttributeExtension::Declared {
         family: None,
         main_list_table_family: Some("Document".to_string()),
+        manual_list_without_main_table: false,
     };
     assert_eq!(
         parse_form_button_command_name_with_main_attribute(
@@ -8970,9 +8995,19 @@ fn table_delete_command_revision_uses_the_main_table_family() {
         list_without_main_table: false,
         single_row: false,
         main_table_family: Some("InformationRegister".to_string()),
+        main_table: Some("InformationRegister.Test".to_string()),
+        choice_mode: None,
+        unbound: false,
     };
     let document_table = FormTableCommandOwnership {
         main_table_family: Some("Document".to_string()),
+        main_table: Some("Document.Test".to_string()),
+        ..register_table.clone()
+    };
+    let catalog_table = FormTableCommandOwnership {
+        main_table_family: Some("Catalog".to_string()),
+        main_table: Some("Catalog.Test".to_string()),
+        choice_mode: Some(true),
         ..register_table.clone()
     };
 
@@ -8980,16 +9015,43 @@ fn table_delete_command_revision_uses_the_main_table_family() {
         "Delete",
         "ec576e13-1e76-4c33-98aa-a33204514227",
         &register_table,
+        None,
     ));
     assert!(form_table_owns_button_standard_command(
         "Delete",
         "ec576e13-1e76-4c33-98aa-a33204514227",
         &document_table,
+        None,
     ));
     assert!(form_table_owns_button_standard_command(
         "Delete",
         "8d772f97-c0ef-47c0-9cb0-efea28c61341",
         &register_table,
+        None,
+    ));
+    assert!(!form_table_owns_button_standard_command(
+        "Choose",
+        "8969c93a-23e5-4bef-941d-aaef315858d2",
+        &document_table,
+        None,
+    ));
+    assert!(form_table_owns_button_standard_command(
+        "Choose",
+        "8969c93a-23e5-4bef-941d-aaef315858d2",
+        &catalog_table,
+        None,
+    ));
+    assert!(!form_table_owns_button_standard_command(
+        "SetDateInterval",
+        "daa306cd-a78a-4e74-a14c-739daba624cb",
+        &catalog_table,
+        None,
+    ));
+    assert!(form_table_owns_button_standard_command(
+        "SetDateInterval",
+        "daa306cd-a78a-4e74-a14c-739daba624cb",
+        &document_table,
+        None,
     ));
 }
 
@@ -9139,16 +9201,17 @@ fn orders_form_command_bar_location_before_command_set_and_customize_before_help
 
 #[test]
 fn extracts_form_command_set_dynamic_list_standard_commands() {
-    let form_body = deflate_for_test(
-            r##"{4,{50,0,0,0,0,1,0,0,00000000-0000-0000-0000-000000000000,0,{1,1,{"ru","Документы закупки"}},0,0,1,1,1,0,1,1,1,{"N",0},{4,3699f6a3-9a2a-4c82-a775-6ff4824a08ca,"ОбработкаОповещения",3ccc650e-f631-4cae-8e33-3eaac610b5f9,"ПриОткрытии",9f2e5ddb-3492-4f5d-8f0d-416b8d1d5c5b,"ПриСозданииНаСервере",ca21cd18-35b2-4281-b5c8-016ecc8da8ac,"ПриЗакрытии"},{21,06ee6a21-061e-47f8-81c5-92ae8b8f3b5d,1c00edb8-a826-4855-9bde-94dbc5f620e5,239f0103-8de9-4fdf-b485-eb5531da7e51,342c531d-dc73-458a-8ac4-6a746916a33b,3f01ed62-97f8-465b-b4f7-6517ac2bc994,4f834c38-add1-45e4-a9f3-cefe3efac5c9,5174ad3f-0569-42fd-8adf-011d8206db6c,5d41082e-9619-42ec-b96f-98b082b3a2f0,679b62d9-ff72-4329-bf3a-c0c32b311dd2,6886601d-276c-4d3f-af0a-05c586025608,71e0226e-ebb2-4e33-8745-0a94a01bbf15,952c2984-9955-415a-8235-5c710aabe732,96e0bc70-f8ff-4732-8119-060923203629,9758d344-4b1d-4dc9-80bd-81060bc18b2a,b520ca45-d8db-4982-b128-bb42a6afd911,bdefa701-6685-453e-a02a-3683d0cc16d3,d5c3842d-7252-4370-9174-756a6cc553e5,d603a249-6eb3-4e38-bb2d-a8a86a8ab156,d7e9e72c-8fa7-430c-a3e9-aeadfd57dfc7,f3613d5c-20c6-46e5-b4d5-7d712ece1296,fd8f031f-c168-4e1b-8b0c-15eb3057e688},1,{22,{-1,02023637-7868-4a5f-8576-835a76e0c9ba},0,0,0,9,"ФормаКоманднаяПанель",{1,0}}},"",{0}}"##.as_bytes(),
-        );
-
-    let form_xml = extract_form_body_xml(&form_body, &BTreeMap::new()).unwrap();
+    let raw_layout = r##"{50,0,0,0,0,1,0,0,00000000-0000-0000-0000-000000000000,0,{1,1,{"ru","Документы закупки"}},0,0,1,1,1,0,1,1,1,{"N",0},{4,3699f6a3-9a2a-4c82-a775-6ff4824a08ca,"ОбработкаОповещения",3ccc650e-f631-4cae-8e33-3eaac610b5f9,"ПриОткрытии",9f2e5ddb-3492-4f5d-8f0d-416b8d1d5c5b,"ПриСозданииНаСервере",ca21cd18-35b2-4281-b5c8-016ecc8da8ac,"ПриЗакрытии"},{21,06ee6a21-061e-47f8-81c5-92ae8b8f3b5d,1c00edb8-a826-4855-9bde-94dbc5f620e5,239f0103-8de9-4fdf-b485-eb5531da7e51,342c531d-dc73-458a-8ac4-6a746916a33b,3f01ed62-97f8-465b-b4f7-6517ac2bc994,4f834c38-add1-45e4-a9f3-cefe3efac5c9,5174ad3f-0569-42fd-8adf-011d8206db6c,5d41082e-9619-42ec-b96f-98b082b3a2f0,679b62d9-ff72-4329-bf3a-c0c32b311dd2,6886601d-276c-4d3f-af0a-05c586025608,71e0226e-ebb2-4e33-8745-0a94a01bbf15,952c2984-9955-415a-8235-5c710aabe732,96e0bc70-f8ff-4732-8119-060923203629,9758d344-4b1d-4dc9-80bd-81060bc18b2a,b520ca45-d8db-4982-b128-bb42a6afd911,bdefa701-6685-453e-a02a-3683d0cc16d3,d5c3842d-7252-4370-9174-756a6cc553e5,d603a249-6eb3-4e38-bb2d-a8a86a8ab156,d7e9e72c-8fa7-430c-a3e9-aeadfd57dfc7,f3613d5c-20c6-46e5-b4d5-7d712ece1296,fd8f031f-c168-4e1b-8b0c-15eb3057e688},1,{22,{-1,02023637-7868-4a5f-8576-835a76e0c9ba},0,0,0,9,"ФормаКоманднаяПанель",{1,0}}}"##;
+    let fields = split_1c_braced_fields(raw_layout, 0).unwrap();
+    let decoded = extract_form_command_set_excluded_commands(&fields, None);
 
     for command in [
         "Abort",
         "Cancel",
         "CancelSearch",
+        "Change",
+        "Copy",
+        "Create",
         "DynamicListStandardSettings",
         "Find",
         "FindByCurrentValue",
@@ -9165,7 +9228,37 @@ fn extracts_form_command_set_dynamic_list_standard_commands() {
         "SaveValues",
         "Yes",
     ] {
-        assert!(form_xml.contains(&format!("<ExcludedCommand>{command}</ExcludedCommand>")));
+        assert!(decoded.contains(&command), "missing decoded {command}: {decoded:?}");
+    }
+
+    // Without a main attribute, only form-window commands remain in the exported XML.
+    let form_body = deflate_for_test(format!("{{4,{raw_layout},\"\",{{0}}}}").as_bytes());
+    let form_xml = extract_form_body_xml(&form_body, &BTreeMap::new()).unwrap();
+    for window_cmd in [
+        "Abort",
+        "Cancel",
+        "Ignore",
+        "No",
+        "OK",
+        "RestoreValues",
+        "Retry",
+        "SaveValues",
+        "Yes",
+    ] {
+        assert!(form_xml.contains(&format!("<ExcludedCommand>{window_cmd}</ExcludedCommand>")));
+    }
+    for list_cmd in [
+        "CancelSearch",
+        "DynamicListStandardSettings",
+        "Find",
+        "FindByCurrentValue",
+        "ListSettings",
+        "LoadDynamicListSettings",
+        "OutputList",
+        "Refresh",
+        "SaveDynamicListSettings",
+    ] {
+        assert!(!form_xml.contains(&format!("<ExcludedCommand>{list_cmd}</ExcludedCommand>")));
     }
 }
 
@@ -10568,6 +10661,7 @@ fn formats_dynamic_list_server_state_xml_in_settings() {
                 dynamic_data_read_explicit: true,
                 query_text: Some("ВЫБРАТЬ".to_string()),
                 main_table: Some("Catalog.Товары".to_string()),
+                opaque_main_table_xml: None,
                 explicit_fields: Vec::new(),
                 fields: Vec::new(),
                 server_state_xml: Some(
@@ -10580,6 +10674,7 @@ fn formats_dynamic_list_server_state_xml_in_settings() {
                 key_type: None,
                 key_fields: Vec::new(),
                 list_settings: FormListSettings::default(),
+                inferred_projection_columns: BTreeMap::new(),
             }),
             spreadsheet_document_settings: None,
             type_description_settings: None,
@@ -10606,6 +10701,7 @@ fn fills_default_dynamic_list_list_settings_ids_and_view_modes() {
         dynamic_data_read_explicit: false,
         query_text: None,
         main_table: Some("Document.СчетНаОплату".to_string()),
+        opaque_main_table_xml: None,
         explicit_fields: Vec::new(),
         fields: Vec::new(),
         server_state_xml: None,
@@ -10615,6 +10711,7 @@ fn fills_default_dynamic_list_list_settings_ids_and_view_modes() {
         key_type: None,
         key_fields: Vec::new(),
         list_settings: FormListSettings::default(),
+        inferred_projection_columns: BTreeMap::new(),
     };
 
     apply_implicit_form_dynamic_list_settings(&mut settings);
@@ -11286,6 +11383,7 @@ fn adds_platform_default_filter_without_overwriting_custom_list_settings() {
         dynamic_data_read_explicit: false,
         query_text: None,
         main_table: Some("Document.ЖурналБилетовИБронирований".to_string()),
+        opaque_main_table_xml: None,
         explicit_fields: Vec::new(),
         fields: Vec::new(),
         server_state_xml: None,
@@ -11294,6 +11392,7 @@ fn adds_platform_default_filter_without_overwriting_custom_list_settings() {
         get_invisible_field_presentations: None,
         key_type: None,
         key_fields: Vec::new(),
+        inferred_projection_columns: BTreeMap::new(),
         list_settings: FormListSettings {
             filter: None,
             order: Some(FormListSettingsOrder::Typed(
@@ -11808,6 +11907,7 @@ fn formats_explicit_false_dynamic_data_read() {
             dynamic_data_read_explicit: true,
             query_text: None,
             main_table: Some("Catalog.Товары".to_string()),
+            opaque_main_table_xml: None,
             explicit_fields: Vec::new(),
             fields: Vec::new(),
             server_state_xml: None,
@@ -11817,6 +11917,7 @@ fn formats_explicit_false_dynamic_data_read() {
             key_type: None,
             key_fields: Vec::new(),
             list_settings: FormListSettings::default(),
+            inferred_projection_columns: BTreeMap::new(),
         }),
         spreadsheet_document_settings: None,
         type_description_settings: None,
@@ -12374,7 +12475,7 @@ fn extracts_form_attribute_use_always_default_picture_without_marker_when_list_h
             &BTreeMap::new(),
             &BTreeMap::from([(
                 "5b1477a3-2be9-4f71-90bf-58775552ee37".to_string(),
-                "Catalog.ПравилаИнтеграцииС1СДокументооборотом3".to_string(),
+                "Catalog.Пользователи".to_string(),
             )]),
         )
         .unwrap();
@@ -13122,7 +13223,7 @@ fn extracts_form_attribute_additional_columns_from_body_tail() {
             revision: crate::module_blob::FormBodyRevision::V4,
             layout: "{7,{0,\"OnOpen\",\"ПриОткрытии\"}}".to_string(),
             module_text: String::new(),
-            trailing: vec![r##"{4,1,{9,{3},0,"СписокЗаказов",{1,1,{"ru","Список заказов"}},{"Pattern",{"S"}},{0,{0,{"B",1},0}},{0,{0,{"B",1},0}},{0,0},{0,0},0,0,0,1,{5,8,0,"СтрокиЗаказа",{1,1,{"ru","Строки заказа"}},{"Pattern",{"S"}},{0,{0,{"B",1},0}},{0,{0,{"B",1},0}},{0,0},0}},1,{0,{2,{3},{8}},2,{5,1,0,"GTIN",{1,1,{"ru","GTIN"}},{"Pattern",{"S",50,1}},{0,{0,{"B",1},0}},{0,{0,{"B",1},0}},{0,0},0},{5,2,0,"КоличествоКодов",{1,1,{"ru","Количество кодов"}},{"Pattern",{"N",6,0,1}},{0,{0,{"B",1},0}},{0,{0,{"B",1},0}},{0,0},0}},0,{0}}"##.to_string()],
+            trailing: vec![r##"{4,1,{9,{3},0,"СписокЗаказов",{1,1,{"ru","Список заказов"}},{"Pattern",{"#",acf6192e-81ca-46ef-93a6-5a6968b78663}},{0,{0,{"B",1},0}},{0,{0,{"B",1},0}},{0,0},{0,0},0,0,0,1,{5,8,0,"СтрокиЗаказа",{1,1,{"ru","Строки заказа"}},{"Pattern",{"#",acf6192e-81ca-46ef-93a6-5a6968b78663}},{0,{0,{"B",1},0}},{0,{0,{"B",1},0}},{0,0},0}},1,{0,{2,{3},{8}},2,{5,1,0,"GTIN",{1,1,{"ru","GTIN"}},{"Pattern",{"S",50,1}},{0,{0,{"B",1},0}},{0,{0,{"B",1},0}},{0,0},0},{5,2,0,"КоличествоКодов",{1,1,{"ru","Количество кодов"}},{"Pattern",{"N",6,0,1}},{0,{0,{"B",1},0}},{0,{0,{"B",1},0}},{0,0},0}},0,{0}}"##.to_string()],
             trailing_fields: 1,
         };
 
@@ -13269,6 +13370,7 @@ fn table_schema_trace_completion_is_end_to_end_fail_closed_and_matches_renderer(
                 dynamic_data_read_explicit: false,
                 query_text: None,
                 main_table: None,
+                opaque_main_table_xml: None,
                 explicit_fields: Vec::new(),
                 fields: Vec::new(),
                 server_state_xml: None,
@@ -13278,6 +13380,7 @@ fn table_schema_trace_completion_is_end_to_end_fail_closed_and_matches_renderer(
                 key_type: None,
                 key_fields: Vec::new(),
                 list_settings: FormListSettings::default(),
+                inferred_projection_columns: BTreeMap::new(),
             }),
             spreadsheet_document_settings: None,
             type_description_settings: None,
@@ -13706,6 +13809,7 @@ fn formatter_spells_the_call_type_the_model_carries() {
     let command = FormCommand {
         use_rights: None,
         call_type: Some("Before"),
+        raw_call_type_code: Some(0),
         id: "1".to_string(),
         reference_uuid: "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa".to_string(),
         name: "Команда".to_string(),
@@ -13726,11 +13830,13 @@ fn formatter_spells_the_call_type_the_model_carries() {
             name: "BeforeClose".to_string(),
             handler: "Расш_ПередЗакрытиемВместо".to_string(),
             call_type: Some("Override"),
+            local_call_type: None,
         },
         FormBodyEvent {
             name: "OnOpen".to_string(),
             handler: "ПриОткрытии".to_string(),
             call_type: None,
+            local_call_type: None,
         },
     ];
     let form_xml = format_form_body_xml(
@@ -13766,6 +13872,7 @@ fn formatter_emits_form_command_children_in_native_order() {
     let commands = [FormCommand {
         use_rights: None,
         call_type: None,
+        raw_call_type_code: None,
         id: "1".to_string(),
         reference_uuid: "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa".to_string(),
         name: "ЗаписатьИЗакрыть".to_string(),
@@ -15372,16 +15479,19 @@ fn extracts_input_field_input_hint_from_extended_options_bag36() {
                 name: "OnChange".to_string(),
                 handler: "ОтборСрокВыполненияПриИзменении".to_string(),
                 call_type: None,
+                local_call_type: None,
             },
             FormBodyEvent {
                 name: "Clearing".to_string(),
                 handler: "ОтборСрокВыполненияОчистка".to_string(),
                 call_type: None,
+                local_call_type: None,
             },
             FormBodyEvent {
                 name: "ChoiceProcessing".to_string(),
                 handler: "ОтборСрокВыполненияОбработкаВыбора".to_string(),
                 call_type: None,
+                local_call_type: None,
             },
         ]
     );
@@ -15941,6 +16051,7 @@ fn keeps_nested_auto_command_bar_controls_and_table_order() {
         name: "Selection".to_string(),
         handler: "RowsSelection".to_string(),
         call_type: None,
+        local_call_type: None,
     });
 
     let xml = format_form_child_items_xml(&[table], 1);
@@ -21478,11 +21589,13 @@ fn parses_multiple_form_child_item_events_from_single_record() {
                 name: "OnChange".to_string(),
                 handler: "Changed".to_string(),
                 call_type: None,
+                local_call_type: None,
             },
             FormBodyEvent {
                 name: "ChoiceProcessing".to_string(),
                 handler: "Picked".to_string(),
                 call_type: None,
+                local_call_type: None,
             },
         ]
     );
@@ -21504,11 +21617,13 @@ fn collects_nested_form_child_item_events_from_extended_options() {
                     name: "OnChange".to_string(),
                     handler: "Changed".to_string(),
                     call_type: None,
+                    local_call_type: None,
                 },
                 FormBodyEvent {
                     name: "ChoiceProcessing".to_string(),
                     handler: "Picked".to_string(),
                     call_type: None,
+                    local_call_type: None,
                 },
             ]
         );
@@ -21530,11 +21645,13 @@ fn parses_uuid_clearing_and_choice_processing_events() {
                 name: "Clearing".to_string(),
                 handler: "ClearHandler".to_string(),
                 call_type: None,
+                local_call_type: None,
             },
             FormBodyEvent {
                 name: "ChoiceProcessing".to_string(),
                 handler: "ChoiceHandler".to_string(),
                 call_type: None,
+                local_call_type: None,
             },
         ]
     );
@@ -21554,6 +21671,7 @@ fn parses_uuid_before_row_change_event() {
             name: "BeforeRowChange".to_string(),
             handler: "BeforeChangeHandler".to_string(),
             call_type: None,
+            local_call_type: None,
         }]
     );
 }
@@ -22186,6 +22304,7 @@ fn extracts_table_service_child_items_from_layout_fields() {
     let commands = vec![FormCommand {
         use_rights: None,
         call_type: None,
+        raw_call_type_code: None,
         id: "15".to_string(),
         reference_uuid: command_uuid.to_string(),
         name: "Run".to_string(),
@@ -22274,6 +22393,11 @@ fn formats_table_search_additions_as_direct_sections() {
         footer_picture_transparent_pixel: None,
         picture_transparent_pixel: None,
         document_field_output: None,
+        column_group_header_data_path: None,
+        column_group_header_format: Vec::new(),
+        table_dcs_choose_excluded: false,
+        keep_when_main_server_unavailable: false,
+        choice_button_picture_file_name: None,
         graphical_scheme_edit: None,
         excluded_commands: Vec::new(),
         button_check: None,
@@ -22541,6 +22665,11 @@ fn formats_table_search_additions_as_direct_sections() {
                 footer_picture_transparent_pixel: None,
                 picture_transparent_pixel: None,
                 document_field_output: None,
+        column_group_header_data_path: None,
+        column_group_header_format: Vec::new(),
+        table_dcs_choose_excluded: false,
+        keep_when_main_server_unavailable: false,
+        choice_button_picture_file_name: None,
                 graphical_scheme_edit: None,
                 excluded_commands: Vec::new(),
                 button_check: None,
@@ -22809,6 +22938,11 @@ fn formats_table_search_additions_as_direct_sections() {
                 footer_picture_transparent_pixel: None,
                 picture_transparent_pixel: None,
                 document_field_output: None,
+        column_group_header_data_path: None,
+        column_group_header_format: Vec::new(),
+        table_dcs_choose_excluded: false,
+        keep_when_main_server_unavailable: false,
+        choice_button_picture_file_name: None,
                 graphical_scheme_edit: None,
                 excluded_commands: Vec::new(),
                 button_check: None,
@@ -23562,7 +23696,10 @@ fn omits_unresolved_and_ordinary_usual_group_title_style_slots() {
         &BTreeMap::new(),
     )
     .unwrap();
-    assert_eq!(item.title_text_color, None);
+    assert_eq!(
+        item.title_text_color.as_deref(),
+        Some("0:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+    );
     assert_eq!(item.title_font_xml, None);
 }
 
@@ -27320,10 +27457,15 @@ fn design_time_platform_values_are_spelled_as_the_platform_writes_them() {
         );
     }
 
+    assert_eq!(
+        form_choice_list_design_time_platform_value("dcbf2698-3c1f-4a22-997f-48070ae9bd64", "2"),
+        Some(("dcsset:DataCompositionComparisonType", "Less"))
+    );
+
     // An ordinal between two evidenced ones is still unevidenced: the table is
     // what the corpus spells out, not a range.
     for (type_id, ordinal) in [
-        ("dcbf2698-3c1f-4a22-997f-48070ae9bd64", "2"),
+        ("dcbf2698-3c1f-4a22-997f-48070ae9bd64", "6"),
         ("dcbf2698-3c1f-4a22-997f-48070ae9bd64", "10"),
         ("dcbf2698-3c1f-4a22-997f-48070ae9bd64", "16"),
         ("872f7198-7083-4e3e-b57e-a2a9802c769e", "3"),
@@ -32995,6 +33137,7 @@ fn spreadsheet_extract_formats_horizontal_unmerge_and_merge_columns_id() {
         value_types: Vec::new(),
         control_types: Vec::new(),
         mask_refs: Vec::new(),
+        dead_empty_note_formats: BTreeSet::new(),
         height: 15,
     };
 
@@ -33143,6 +33286,7 @@ fn spreadsheet_extract_omits_default_print_settings() {
         value_types: Vec::new(),
         control_types: Vec::new(),
         mask_refs: Vec::new(),
+        dead_empty_note_formats: BTreeSet::new(),
         height: 0,
     };
 
@@ -33630,6 +33774,7 @@ fn formats_moxel_renumbers_formats_by_usage_order() {
         value_types: Vec::new(),
         control_types: Vec::new(),
         mask_refs: Vec::new(),
+        dead_empty_note_formats: BTreeSet::new(),
         height: 1,
     };
 
@@ -33706,6 +33851,7 @@ fn formats_moxel_output_count_includes_sparse_referenced_indices() {
         value_types: Vec::new(),
         control_types: Vec::new(),
         mask_refs: Vec::new(),
+        dead_empty_note_formats: BTreeSet::new(),
         height: 0,
     };
 
@@ -34006,6 +34152,7 @@ fn parses_and_formats_moxel_vertical_groups() {
             style: "Solid",
             line_type: "v8ui:SpreadsheetDocumentCellLineType",
             width: 1,
+            gap: false,
         }],
         fonts: vec![MoxelFont {
             ref_name: None,
@@ -34028,6 +34175,7 @@ fn parses_and_formats_moxel_vertical_groups() {
         value_types: Vec::new(),
         control_types: Vec::new(),
         mask_refs: Vec::new(),
+        dead_empty_note_formats: BTreeSet::new(),
         height: 6,
     };
     let xml = format_moxel_spreadsheet_xml(&spreadsheet);
@@ -34738,6 +34886,7 @@ fn formats_moxel_zero_column_slots_emit_first_row_format_index() {
         value_types: Vec::new(),
         control_types: Vec::new(),
         mask_refs: Vec::new(),
+        dead_empty_note_formats: BTreeSet::new(),
         height: 0,
     });
 
@@ -34849,6 +34998,7 @@ fn moxel_palette_index_control_keeps_column_and_cell_references() {
         value_types: Vec::new(),
         control_types: Vec::new(),
         mask_refs: Vec::new(),
+        dead_empty_note_formats: BTreeSet::new(),
         height: 1,
     };
     let extracted = format_moxel_spreadsheet_xml(&spreadsheet);
@@ -34917,6 +35067,7 @@ fn moxel_zero_column_semantic_height_and_vertical_group_are_not_suppressed() {
         value_types: Vec::new(),
         control_types: Vec::new(),
         mask_refs: Vec::new(),
+        dead_empty_note_formats: BTreeSet::new(),
         height: 1,
     };
 
@@ -35705,6 +35856,7 @@ fn formats_moxel_embedded_f527_colors_resolve_by_property() {
             value_types: Vec::new(),
             control_types: Vec::new(),
             mask_refs: Vec::new(),
+        dead_empty_note_formats: BTreeSet::new(),
             height: 0,
         };
         let mut xml = String::new();
@@ -35826,6 +35978,7 @@ fn formats_moxel_minus21_slot_uses_button_text_color() {
         value_types: Vec::new(),
         control_types: Vec::new(),
         mask_refs: Vec::new(),
+        dead_empty_note_formats: BTreeSet::new(),
         height: 0,
     };
     let mut xml = String::new();
@@ -35879,6 +36032,7 @@ fn formats_moxel_minus14_slot_uses_field_selection_back_color_in_spreadsheets() 
         value_types: Vec::new(),
         control_types: Vec::new(),
         mask_refs: Vec::new(),
+        dead_empty_note_formats: BTreeSet::new(),
         height: 0,
     };
     let mut xml = String::new();
@@ -35932,6 +36086,7 @@ fn formats_moxel_minus13_slot_uses_field_alternative_back_color() {
         value_types: Vec::new(),
         control_types: Vec::new(),
         mask_refs: Vec::new(),
+        dead_empty_note_formats: BTreeSet::new(),
         height: 0,
     };
     let mut xml = String::new();
@@ -35985,6 +36140,7 @@ fn formats_moxel_field_selected_text_color_style() {
         value_types: Vec::new(),
         control_types: Vec::new(),
         mask_refs: Vec::new(),
+        dead_empty_note_formats: BTreeSet::new(),
         height: 0,
     };
     let mut xml = String::new();
@@ -36070,6 +36226,7 @@ fn formats_moxel_report_back_color_styles() {
         value_types: Vec::new(),
         control_types: Vec::new(),
         mask_refs: Vec::new(),
+        dead_empty_note_formats: BTreeSet::new(),
         height: 0,
     };
     let mut xml = String::new();
@@ -36220,6 +36377,7 @@ fn formats_moxel_preserve_hidden_false_and_legacy_bottom_alignment() {
         value_types: Vec::new(),
         control_types: Vec::new(),
         mask_refs: Vec::new(),
+        dead_empty_note_formats: BTreeSet::new(),
         height: 0,
     };
     let mut xml = String::new();
@@ -36275,6 +36433,7 @@ fn formats_moxel_preserve_explicit_empty_number_and_edit_formats() {
         value_types: Vec::new(),
         control_types: Vec::new(),
         mask_refs: vec![Vec::new()],
+        dead_empty_note_formats: BTreeSet::new(),
         height: 0,
     };
     let mut xml = String::new();
@@ -36527,7 +36686,8 @@ fn formats_moxel_picture_drawing_and_normalized_picture_index() {
     let drawings = parse_moxel_drawings(
         &["{{0,31},5,1,20,24,6,1,20,88,70,1,1,1,0}"],
         &BTreeMap::new(),
-    );
+    )
+    .unwrap();
     assert_eq!(drawings.len(), 1);
     let drawing = drawings.into_iter().next().unwrap();
 
@@ -36573,6 +36733,7 @@ fn formats_moxel_picture_drawing_and_normalized_picture_index() {
         &["{{0,137},5,7,1,6,3,11,3,66,54,2,1,0,0}"],
         &BTreeMap::new(),
     )
+    .unwrap()
     .into_iter()
     .next()
     .unwrap();
@@ -36591,6 +36752,7 @@ fn formats_moxel_picture_drawing_and_normalized_picture_index() {
         &["{{0,77},5,1,9,21,9,6,14,12,66,10,1,2,0}"],
         &BTreeMap::new(),
     )
+    .unwrap()
     .into_iter()
     .next()
     .unwrap();
@@ -36609,6 +36771,7 @@ fn formats_moxel_picture_drawing_and_normalized_picture_index() {
         &["{{0,44},5,5,26,27,30,37,26,15,720,1,1,4,0}"],
         &BTreeMap::new(),
     )
+    .unwrap()
     .into_iter()
     .next()
     .unwrap();
@@ -36686,21 +36849,111 @@ fn self_closes_empty_string_drawing_value() {
 #[test]
 fn rejects_malformed_or_unbounded_moxel_chart_drawings() {
     let chart_type = "a8b97779-1a4b-4059-b09c-807f86d2a461";
-    assert!(
-        parse_moxel_drawing(
-            &format!("{{{{0,60}},10,1,4,9,15,1,12,759,33,1,{chart_type},{{{{11}},{{74}}}},0}}"),
-            &BTreeMap::new()
-        )
-        .is_none()
-    );
+    let gantt_type = "e5fdc112-5c84-4a16-9728-72b85692b6e2";
+    let unknown_type = "11111111-2222-3333-4444-555555555555";
+    fn expect_err<T>(res: Result<T, MxlDiagnostic>) -> MxlDiagnostic {
+        match res {
+            Err(err) => err,
+            Ok(_) => panic!("expected MxlDiagnostic error"),
+        }
+    }
+
+    let err = expect_err(parse_moxel_drawing(
+        7,
+        &format!("{{{{0,60}},10,1,4,9,15,1,12,759,33,1,{chart_type},{{{{11}},{{74}}}},0}}"),
+        &BTreeMap::new(),
+    ));
+    assert_eq!(err.stage(), MxlDiagnosticStage::Decoder);
+    assert_eq!(err.code(), "mxl.decoder.drawing");
+    let msg = err.to_string();
+    assert!(msg.contains("root[7]"), "{msg}");
+    assert!(msg.contains("id=1"), "{msg}");
+    assert!(msg.contains("format=60"), "{msg}");
+    assert!(msg.contains("type=Chart"), "{msg}");
+    assert!(msg.contains("rev=74"), "{msg}");
+
     let oversized = "0".repeat(1024 * 1024 + 1);
+    let err = expect_err(parse_moxel_drawing(
+        9,
+        &format!("{{{{0,60}},10,1,4,9,15,1,12,759,33,2,{chart_type},{oversized},0}}"),
+        &BTreeMap::new(),
+    ));
+    assert_eq!(err.code(), "mxl.decoder.drawing");
+    assert!(err.to_string().contains("MAX_MOXEL_CHART_BYTES"), "{err}");
+
+    // Unknown UUID and unrelated tuples are not drawings -> Ok(None).
     assert!(
         parse_moxel_drawing(
-            &format!("{{{{0,60}},10,1,4,9,15,1,12,759,33,1,{chart_type},{oversized},0}}"),
-            &BTreeMap::new()
+            3,
+            &format!("{{{{0,60}},10,1,4,9,15,1,12,759,33,1,{unknown_type},{{{{11}},{{74}}}},0}}"),
+            &BTreeMap::new(),
         )
+        .unwrap()
         .is_none()
     );
+    assert!(
+        parse_moxel_drawing(4, "{1,2,3,4,5,6,7,8,9,10,11,12}", &BTreeMap::new())
+            .unwrap()
+            .is_none()
+    );
+
+    // Truncated/extended arity, bad trailing flag, and malformed GanttChart fail closed.
+    let truncated = format!("{{{{0,60}},10,1,4,9,15,1,12,759,33,5,{chart_type},{{{{11}},{{71}}}}}}");
+    let err = expect_err(parse_moxel_drawings(&[truncated.as_str()], &BTreeMap::new()));
+    assert!(err.to_string().contains("expected 14 fields"), "{err}");
+
+    let bad_flag =
+        format!("{{{{0,60}},10,1,4,9,15,1,12,759,33,6,{chart_type},{{{{11}},{{74}}}},1}}");
+    let err = expect_err(parse_moxel_drawing(1, &bad_flag, &BTreeMap::new()));
+    assert!(err.to_string().contains("trailing chart drawing flag"), "{err}");
+
+    let bad_gantt = format!(
+        "{{{{0,10}},10,1,4,9,15,1,12,759,33,3,{gantt_type},{{{{17,{{0,{{11}},{{61}}}}}}}},0}}"
+    );
+    let err = expect_err(parse_moxel_drawing(12, &bad_gantt, &BTreeMap::new()));
+    let msg = err.to_string();
+    assert!(msg.contains("type=GanttChart"), "{msg}");
+    assert!(msg.contains("rev=17"), "{msg}");
+    assert!(msg.contains("inner_rev=61"), "{msg}");
+
+    // Admitted Picture / Shape drawings with invalid size or autoSize fail closed.
+    let bad_pic_size = "{{0,31},5,1,20,24,6,1,20,88,70,1,1,99,0}";
+    assert_eq!(
+        expect_err(parse_moxel_drawing(2, bad_pic_size, &BTreeMap::new())).code(),
+        "mxl.decoder.drawing"
+    );
+    let bad_shape_bool = "{{0,31},3,1,20,24,6,1,20,88,70,1,2}";
+    assert_eq!(
+        expect_err(parse_moxel_drawing(2, bad_shape_bool, &BTreeMap::new())).code(),
+        "mxl.decoder.drawing"
+    );
+
+    // Good -> Bad -> Good fails the whole drawing sequence (no silent drop).
+    let good = "{{0,31},5,1,20,24,6,1,20,88,70,1,1,1,0}";
+    let err = expect_err(parse_moxel_drawings(
+        &[good, truncated.as_str(), good],
+        &BTreeMap::new(),
+    ));
+    assert!(err.to_string().contains("root[1]"), "{err}");
+
+    // End-to-end spreadsheet extraction (with RootShapesScope active) fails closed
+    // with mxl.decoder.drawing and returns no partial XML.
+    let invoice_raw = include_str!("../../tests/fixtures/moxel_invoice_1096_raw.txt").trim_end();
+    let sheet_with_bad_chart = format!(
+        "{},{truncated}}}",
+        invoice_raw.strip_suffix('}').expect("closing brace")
+    );
+    let err = expect_err(decode_moxel_spreadsheet_ir(
+        &sheet_with_bad_chart,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        None,
+    ));
+    assert_eq!(err.stage(), MxlDiagnosticStage::Decoder);
+    assert_eq!(err.code(), "mxl.decoder.drawing");
+    let msg = err.to_string();
+    assert!(msg.contains("id=5"), "{msg}");
+    assert!(msg.contains("rev=71"), "{msg}");
 }
 
 #[test]
@@ -37386,6 +37639,7 @@ fn formats_moxel_explicit_sparse_column_offset_preserves_internal_order() {
         value_types: Vec::new(),
         control_types: Vec::new(),
         mask_refs: Vec::new(),
+        dead_empty_note_formats: BTreeSet::new(),
         height: 1,
     };
 
@@ -37493,6 +37747,7 @@ fn formats_moxel_sparse_source_output_order_skips_when_explicit_default_format_e
         value_types: Vec::new(),
         control_types: Vec::new(),
         mask_refs: Vec::new(),
+        dead_empty_note_formats: BTreeSet::new(),
         height: 1,
     };
 
@@ -37588,6 +37843,7 @@ fn formats_moxel_sparse_source_output_order_leads_with_external_shared_default()
         value_types: Vec::new(),
         control_types: Vec::new(),
         mask_refs: Vec::new(),
+        dead_empty_note_formats: BTreeSet::new(),
         height: 1,
     };
 
@@ -37814,7 +38070,7 @@ fn debug_moxel_card_output_order() {
     let fields = split_1c_braced_fields(&raw, 0).unwrap();
     let (column_sets, _, _) = parse_moxel_column_sets(&fields);
     let style_refs = parse_moxel_style_refs(&fields, &BTreeMap::new());
-    let drawings = parse_moxel_drawings(&fields, &BTreeMap::new());
+    let drawings = parse_moxel_drawings(&fields, &BTreeMap::new()).unwrap();
     let drawing_format_indices = drawings
         .iter()
         .map(|drawing| (drawing.format_index, MoxelFormatRefKind::Drawing))
@@ -37928,7 +38184,7 @@ fn debug_moxel_bank_transfer_style_slots() {
     let fields = split_1c_braced_fields(&raw, 0).unwrap();
     let (column_sets, _, _) = parse_moxel_column_sets(&fields);
     let style_refs = parse_moxel_style_refs(&fields, &BTreeMap::new());
-    let drawings = parse_moxel_drawings(&fields, &BTreeMap::new());
+    let drawings = parse_moxel_drawings(&fields, &BTreeMap::new()).unwrap();
     let drawing_format_indices = drawings
         .iter()
         .map(|drawing| (drawing.format_index, MoxelFormatRefKind::Drawing))
@@ -38040,7 +38296,7 @@ fn debug_moxel_bank_purchase_style_slots() {
     let fields = split_1c_braced_fields(&raw, 0).unwrap();
     let (column_sets, _, _) = parse_moxel_column_sets(&fields);
     let style_refs = parse_moxel_style_refs(&fields, &BTreeMap::new());
-    let drawings = parse_moxel_drawings(&fields, &BTreeMap::new());
+    let drawings = parse_moxel_drawings(&fields, &BTreeMap::new()).unwrap();
     let drawing_format_indices = drawings
         .iter()
         .map(|drawing| (drawing.format_index, MoxelFormatRefKind::Drawing))
@@ -38140,7 +38396,7 @@ fn debug_moxel_invoice_1096_raw_format_slots() {
     let rows = parse_moxel_rows(&fields);
     let (column_sets, _, _) = parse_moxel_column_sets(&fields);
     let style_refs = parse_moxel_style_refs(&fields, &BTreeMap::new());
-    let drawings = parse_moxel_drawings(&fields, &BTreeMap::new());
+    let drawings = parse_moxel_drawings(&fields, &BTreeMap::new()).unwrap();
     let drawing_format_indices = drawings
         .iter()
         .map(|drawing| (drawing.format_index, MoxelFormatRefKind::Drawing))
@@ -38952,6 +39208,7 @@ fn moxel_line_table_refuses_an_unknown_line_descriptor() {
             style: "Solid",
             line_type: "v8ui:SpreadsheetDocumentCellLineType",
             width: 2,
+            gap: false,
         }])
     );
 
@@ -43765,7 +44022,7 @@ fn rejects_non_modal_information_register_standard_attribute_immutable_values() 
         (14, "{\"B\",1}".to_string()),
         (16, "{\"B\",1}".to_string()),
         (17, "{\"N\",0}".to_string()),
-        (19, "{\"S\",\"comment\"}".to_string()),
+        (19, "{\"N\",1}".to_string()),
         (
             21,
             format!(
@@ -62793,7 +63050,7 @@ fn document_attribute_layouts_collections_and_nested_omissions_fail_closed() {
         .is_none()
     );
     let invalid_nested =
-        document_attribute_wrapper_for_test(8, first_uuid, pattern, r#"{"U"}"#, "0", "1");
+        document_attribute_wrapper_for_test(8, first_uuid, pattern, r#"{"S","nonempty"}"#, "0", "1");
     let invalid_nested_collection = document_attribute_collection_for_test(
         DOCUMENT_TABULAR_ATTRIBUTE_GROUP_UUID,
         &[invalid_nested],
@@ -70140,6 +70397,7 @@ fn data_path_dynamic_list_settings(fields: Vec<FormDynamicListField>) -> FormDyn
         dynamic_data_read_explicit: false,
         query_text: None,
         main_table: None,
+        opaque_main_table_xml: None,
         explicit_fields: Vec::new(),
         fields,
         server_state_xml: None,
@@ -70149,6 +70407,7 @@ fn data_path_dynamic_list_settings(fields: Vec<FormDynamicListField>) -> FormDyn
         key_type: None,
         key_fields: Vec::new(),
         list_settings: FormListSettings::default(),
+        inferred_projection_columns: BTreeMap::new(),
     }
 }
 
@@ -70783,14 +71042,20 @@ fn resolves_standard_attribute_markers_against_the_owner_family() {
         );
     }
 
-    // A marker no slot of that family carries stays unresolved rather than
-    // borrowing another family's table: `-4` is `Parent` for a catalog and
-    // `DeletionMark` for a document, and no catalog-reference slot spells it.
+    // `-4` is `Parent` on a catalog reference; `-9` is unmapped and stays fail-closed.
     let catalog_ref = data_path_typed_form_attribute("1", "Объект", "cfg:CatalogRef.Валюты");
     assert_eq!(
         resolve_form_owner_scoped_standard_attribute_data_path(
             &form_attribute_metadata_owner(&catalog_ref),
             "-4"
+        )
+        .as_deref(),
+        Some("Объект.Parent")
+    );
+    assert_eq!(
+        resolve_form_owner_scoped_standard_attribute_data_path(
+            &form_attribute_metadata_owner(&catalog_ref),
+            "-9"
         ),
         None
     );
@@ -71852,9 +72117,23 @@ fn dereferences_a_metadata_field_through_its_declared_type() {
         );
     }
 
+    for (marker, expected) in [("-4", "Объект.Банк.Parent"), ("-8", "Объект.Банк.Ref")] {
+        assert_eq!(
+            resolve_form_bound_chain_member_path(
+                &format!("{{3,{{1}},{{0,{bank_uuid}}},{{{marker}}}}}"),
+                &names,
+                indexes.owner_scoped_bindings_for_test(),
+                &object_refs,
+                false,
+            )
+            .as_deref(),
+            Some(expected),
+            "marker {marker}"
+        );
+    }
     // A marker the declared type's table does not list stays fail-closed rather
     // than borrowing a name from a table that belongs to another family.
-    for marker in ["-4", "-8", "-9"] {
+    for marker in ["-9"] {
         assert_eq!(
             resolve_form_bound_chain_member_path(
                 &format!("{{3,{{1}},{{0,{bank_uuid}}},{{{marker}}}}}"),
@@ -72087,6 +72366,92 @@ fn dereferences_the_owner_of_a_field_reached_through_its_declared_type() {
             false,
         ),
         None
+    );
+}
+
+#[test]
+fn form_bound_chain_resolves_data_processor_accounting_register_record_set_attribute() {
+    let attr_uuid = "7253f059-ee56-45c8-8662-28002292e015";
+    let qty_uuid = "11111111-2222-3333-4444-555555555555";
+    let attributes = vec![data_path_form_attribute(
+        "1",
+        "Объект",
+        Some("cfg:DataProcessorObject.LedgerViewer"),
+    )];
+    let names = form_attribute_metadata_owners_by_id(&attributes);
+    let object_refs = BTreeMap::from([
+        (
+            attr_uuid.to_string(),
+            "DataProcessor.LedgerViewer.Attribute.Ledger".to_string(),
+        ),
+        (
+            qty_uuid.to_string(),
+            "AccountingRegister.Ledger.Resource.Qty".to_string(),
+        ),
+    ]);
+    let indexes = chain_walk_indexes_with_metadata_field_types(
+        &attributes,
+        BTreeMap::from([(
+            attr_uuid.to_string(),
+            "cfg:AccountingRegisterRecordSet.Ledger".to_string(),
+        )]),
+    );
+    let bindings = indexes.owner_scoped_bindings_for_test();
+
+    assert_eq!(
+        resolve_form_bound_chain_member_path(
+            &format!("{{3,{{1}},{{0,{attr_uuid}}},{{-2}}}}"),
+            &names,
+            bindings,
+            &object_refs,
+            false,
+        )
+        .as_deref(),
+        Some("Объект.Ledger.Period")
+    );
+    assert_eq!(
+        resolve_form_bound_chain_member_path(
+            &format!("{{3,{{1}},{{0,{attr_uuid}}},{{-6}}}}"),
+            &names,
+            bindings,
+            &object_refs,
+            false,
+        )
+        .as_deref(),
+        Some("Объект.Ledger.AccountDr")
+    );
+    assert_eq!(
+        resolve_form_bound_chain_member_path(
+            &format!("{{3,{{1}},{{0,{attr_uuid}}},{{0,1ab44b24-3315-40a9-b495-f1f1227ac205}}}}"),
+            &names,
+            bindings,
+            &object_refs,
+            false,
+        )
+        .as_deref(),
+        Some("Объект.Ledger.ExtDimensionDr1")
+    );
+    assert_eq!(
+        resolve_form_bound_chain_member_path(
+            &format!("{{3,{{1}},{{0,{attr_uuid}}},{{2,{qty_uuid}}}}}"),
+            &names,
+            bindings,
+            &object_refs,
+            false,
+        )
+        .as_deref(),
+        Some("Объект.Ledger.QtyDr")
+    );
+    assert_eq!(
+        resolve_form_bound_chain_member_path(
+            &format!("{{3,{{1}},{{0,{attr_uuid}}},{{3,{qty_uuid}}}}}"),
+            &names,
+            bindings,
+            &object_refs,
+            false,
+        )
+        .as_deref(),
+        Some("Объект.Ledger.QtyCr")
     );
 }
 
@@ -74073,6 +74438,7 @@ fn the_smaller_owners_write_their_moved_properties_in_the_native_order() {
             vertical_stretch: None,
             show_grid: None,
             show_groups: None,
+            pointer_type: None,
             drawing_selection_show_mode: None,
             show_headers: None,
             show_cell_names: None,
@@ -76044,7 +76410,9 @@ fn border_colour_of_picture_and_formatted_document_fields_keeps_its_place() {
 fn button_parameter_follows_the_command_name() {
     let mut item = form_child_item_for_order_test("Button");
     item.command_name = Some("Form.StandardCommand.ShowInList".to_string());
-    item.button_parameter = Some("Document.Встреча".to_string());
+    item.button_parameter = Some(FormButtonParameter::MdObjectRef(
+        "Document.Встреча".to_string(),
+    ));
     item.title = vec![("ru".to_string(), "Показать в списке".to_string())];
     let xml = format_form_child_item_xml(&item, 1, false);
     assert_xml_order(
@@ -79250,7 +79618,7 @@ fn renders_version_18_gantt_chart_with_elements_init_to_platform_proven_xml() {
 /// byte-identical against these two files
 /// (`docs/evidence/ut-diagram-remainder-20260825.md`).
 fn assert_platform_proven_moxel_gantt_drawing(raw_drawing_field: &str, native_drawing_xml: &str) {
-    let drawings = parse_moxel_drawings(&[raw_drawing_field], &BTreeMap::new());
+    let drawings = parse_moxel_drawings(&[raw_drawing_field], &BTreeMap::new()).unwrap();
     assert_eq!(
         drawings.len(),
         1,
@@ -79821,6 +80189,35 @@ fn ws_definition_publishes_schema_local_qnames_with_the_later_prefix() {
     assert!(normalize_ws_definition_own_namespace_prefixes(text.as_bytes()).is_none());
 }
 
+#[test]
+fn ws_definition_sorts_root_xsd_namespaces_and_preserves_schema_bindings() {
+    const WSDL: &[u8] = br#"<?xml version="1.0" encoding="UTF-8"?>
+<definitions xmlns="http://schemas.xmlsoap.org/wsdl/"
+		xmlns:xsd="http://www.w3.org/2001/XMLSchema"
+		xmlns:xsd1="http://tempuri.org/Imports"
+		xmlns:xsd2="http://schemas.example.test/Alpha"
+		targetNamespace="http://tempuri.org/">
+	<types>
+		<xsd:schema xmlns:wsdl="http://schemas.xmlsoap.org/wsdl/"
+				targetNamespace="http://tempuri.org/Imports">
+		</xsd:schema>
+	</types>
+</definitions>"#;
+    let normalized = normalize_ws_definition_xsd_namespace_order(WSDL)
+        .expect("unsorted root xsd1..2 should be reordered");
+    let text = String::from_utf8(normalized).expect("UTF-8");
+    assert!(
+        text.contains("xmlns:xsd1=\"http://schemas.example.test/Alpha\"\n\t\txmlns:xsd2=\"http://tempuri.org/Imports\""),
+        "{text}"
+    );
+    assert!(
+        text.contains("xmlns:wsdl=\"http://schemas.xmlsoap.org/wsdl/\"\n\t\t\t\txmlns:xsd1=\"http://tempuri.org/Imports\"\n\t\t\t\txmlns:xsd2=\"http://schemas.example.test/Alpha\"\n\t\t\t\ttargetNamespace=\"http://tempuri.org/Imports\""),
+        "{text}"
+    );
+    // Already-sorted root xsd1..2 is a no-op.
+    assert!(normalize_ws_definition_xsd_namespace_order(text.as_bytes()).is_none());
+}
+
 /// Platform 8.5 writes a style body one revision up (`{2,...}`, colours `{4,...}`,
 /// fonts `{8,...}`) and closes it with the brand colour, which the export
 /// prints as the last item `FirstBrand`. The body is the one the БСП 8.5
@@ -79954,6 +80351,9 @@ fn a_characteristic_without_a_source_reads_and_prints_empty() {
 
 // Tests of the onecdec fork, kept apart from the upstream file.
 mod configuration_rights_436;
+mod format_8_3_10;
+mod format_8_3_27;
+mod format_8_5_1;
 mod onecdec;
 
 /// Evidence: 1C:Документооборот's `Catalogs/ЗаписиРабочегоКалендаря` forms

@@ -120,18 +120,14 @@ pub(crate) const NUMBER_PERIODICITY: Codes = &[
     ("Month", 3),
     ("Day", 4),
 ];
-/// A business process spells its number type and periodicity its own way.
-pub(crate) const BP_NUMBER_TYPE: Codes = &[("String", 0), ("Number", 1)];
-pub(crate) const BP_NUMBER_PERIODICITY: Codes = &[
-    ("Year", 0),
-    ("Nonperiodical", 1),
-    ("Quarter", 2),
-    ("Month", 3),
-    ("Day", 4),
-];
 pub(crate) const TASK_NUMBER_AUTO_PREFIX: Codes = &[("BusinessProcessNumber", 0), ("DontUse", 1)];
 pub(crate) const DEPENDENCE_ON_CALCULATION_TYPES: Codes =
-    &[("DontUse", 0), ("OnActionPeriod", 1), ("OnBasePeriod", 2)];
+    &[
+        ("DontUse", 0),
+        ("OnActionPeriod", 1),
+        ("OnRegistrationPeriod", 2), // Native ERP/УАТ chart slot 27.
+        ("OnBasePeriod", 2), // Compatibility with older ibcmd-rs XML.
+    ];
 
 // Standard-attribute markers per family, root level.
 pub(crate) const CATALOG_STANDARD: Codes =
@@ -676,7 +672,9 @@ static CHART_OF_CALCULATION_TYPES: Layout = Layout {
         Generated("BaseCalculationTypesRow"),
         Generated("LeadingCalculationTypes"),
         Generated("LeadingCalculationTypesRow"),
-        Flag("UseStandardCommands"),
+        // Physical slot 24 is EditType, slot 35 is UseStandardCommands
+        // (verified on 4-way native 8.3.27.2490 and live CF rev 33/35).
+        Code("EditType", EDIT_TYPE),
         Number("CodeLength"),
         Code("CodeType", CODE_TYPE),
         // The chart of an extension separates slot 27 from EditType
@@ -694,7 +692,7 @@ static CHART_OF_CALCULATION_TYPES: Layout = Layout {
         Reference("DefaultObjectForm"),
         Reference("DefaultListForm"),
         Reference("DefaultChoiceForm"),
-        Code("EditType", EDIT_TYPE),
+        Flag("UseStandardCommands"),
         References("BasedOn"),
         Flag("IncludeHelpInContents"),
         Code("ChoiceMode", CHOICE_MODE),
@@ -757,12 +755,14 @@ static BUSINESS_PROCESS: Layout = Layout {
         Generated("Manager"),
         Generated("RoutePointRef"),
         References("BasedOn"),
-        Code("EditType", EDIT_TYPE),
-        Code("NumberType", BP_NUMBER_TYPE),
+        // Native 2×5 BusinessProcess enum fixture: physical 16 = type,
+        // 17 = periodicity; 19 = CheckUnique, 20 = Autonumbering, 21 = EditType.
+        Code("NumberType", CODE_TYPE),
+        Code("NumberPeriodicity", NUMBER_PERIODICITY),
         Number("NumberLength"),
-        Code("CreateOnInput", CREATE_ON_INPUT),
         Flag("CheckUnique"),
         Flag("Autonumbering"),
+        Code("EditType", EDIT_TYPE),
         Reference("DefaultObjectForm"),
         Reference("DefaultListForm"),
         Reference("DefaultChoiceForm"),
@@ -770,9 +770,9 @@ static BUSINESS_PROCESS: Layout = Layout {
         Flag("IncludeHelpInContents"),
         Fields("InputByString"),
         Code("DataLockControlMode", DATA_LOCK_CONTROL_MODE),
-        Flag("CreateTaskInPrivilegedMode"),
+        Code("FullTextSearch", USE),
         StandardAttributes(BUSINESS_PROCESS_STANDARD),
-        Code("NumberPeriodicity", BP_NUMBER_PERIODICITY),
+        Flag("CreateTaskInPrivilegedMode"),
         Reference("AuxiliaryObjectForm"),
         Reference("AuxiliaryListForm"),
         Reference("AuxiliaryChoiceForm"),
@@ -783,7 +783,7 @@ static BUSINESS_PROCESS: Layout = Layout {
         Localized("Explanation"),
         Code("NumberAllowedLength", ALLOWED_LENGTH),
         Characteristics,
-        Code("FullTextSearch", USE),
+        Code("CreateOnInput", CREATE_ON_INPUT),
         Fields("DataLockFields"),
         InputModes,
         Code("ChoiceHistoryOnInput", CHOICE_HISTORY_ON_INPUT),
@@ -828,10 +828,10 @@ static TASK: Layout = Layout {
         Reference("DefaultChoiceForm"),
         Code("NumberType", CODE_TYPE),
         Number("NumberLength"),
-        Code("EditType", EDIT_TYPE),
         Flag("CheckUnique"),
-        Number("DescriptionLength"),
         Flag("Autonumbering"),
+        Number("DescriptionLength"),
+        Code("EditType", EDIT_TYPE),
         Flag("IncludeHelpInContents"),
         Reference("Addressing"),
         Reference("MainAddressingAttribute"),

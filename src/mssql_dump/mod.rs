@@ -1981,10 +1981,22 @@ pub struct StorageImageSourceExportReport {
 }
 
 struct DirectStorageExportRecord {
+    empty_deletion_marker: bool,
     logical_name: String,
     logical_key: String,
     part_count: usize,
     packed_bytes: usize,
+}
+
+/// A fresh XML import on both native builds saves `deleted` = BOM + `0`.
+/// Nothing is deleted and no XML is expected. Other payloads remain opaque.
+fn empty_deletion_marker(name: &str, packed: &[u8]) -> bool {
+    name == "deleted" && packed.len() <= 64
+        && ibcmd_cf::payload::decode_payload(
+            ibcmd_cf::payload::PayloadEncoding::RawDeflate,
+            packed,
+            ibcmd_core::limits::ResourceLimits::default(),
+        ).is_ok_and(|data| data.bytes() == b"\xef\xbb\xbf0")
 }
 
 #[derive(Debug, Serialize)]
@@ -2929,6 +2941,7 @@ pub fn export_storage_image_to_source(
             )
         })?;
         let packed_bytes = payload.len();
+        let empty_deletion_marker = empty_deletion_marker(record.logical_name(), &payload);
         rows.push(config_row_from_binary(BinaryConfigRow {
             file_name: record.logical_name().to_owned(),
             part_no: 0,
@@ -2936,6 +2949,7 @@ pub fn export_storage_image_to_source(
             binary: payload.into_owned(),
         }));
         records.push(DirectStorageExportRecord {
+            empty_deletion_marker,
             logical_name: record.logical_name().to_owned(),
             logical_key: record.logical_key().to_owned(),
             part_count: record.part_count(),
@@ -3011,6 +3025,7 @@ pub fn export_packed_entries_to_source(
     let mut records = Vec::with_capacity(physical_entries);
     for (name, payload) in entries {
         let packed_bytes = payload.len();
+        let empty_deletion_marker = empty_deletion_marker(&name, &payload);
         let data_size = i64::try_from(packed_bytes)
             .with_context(|| format!("CF record `{name}` is too large for the row boundary"))?;
         rows.push(config_row_from_binary(BinaryConfigRow {
@@ -3020,6 +3035,7 @@ pub fn export_packed_entries_to_source(
             binary: payload,
         }));
         records.push(DirectStorageExportRecord {
+            empty_deletion_marker,
             logical_name: name.clone(),
             logical_key: name,
             part_count: 1,
@@ -3119,6 +3135,18 @@ fn export_direct_storage_rows_to_source(
         if is_partial && !successful.contains_key(&record.logical_name) && !failed.contains_key(&record.logical_name) {
             continue;
         }
+        if let Some(message) = dumped.unpublished_storage_rows.get(&record.logical_name) {
+            let mut entry = StorageExportEntryReport::supported_packed(
+                record.logical_name.clone(),
+                record.logical_key.clone(),
+                record.part_count,
+                record.packed_bytes,
+                Vec::new(),
+            );
+            entry.message = Some(message.clone());
+            entries.push(entry);
+            continue;
+        }
         if let Some(message) = failed.get(&record.logical_name) {
             entries.push(StorageExportEntryReport::failed_packed(
                 record.logical_name.clone(),
@@ -3145,7 +3173,7 @@ fn export_direct_storage_rows_to_source(
             .collect::<Vec<_>>();
         let note = export_entry_note(notes.get(&record.logical_name), &outputs);
         if outputs.is_empty() {
-            if note.is_none() && empty_asset_rows.contains(record.logical_name.as_str()) {
+            if record.empty_deletion_marker || (note.is_none() && empty_asset_rows.contains(record.logical_name.as_str())) {
                 entries.push(StorageExportEntryReport::supported_packed(
                     record.logical_name.clone(),
                     record.logical_key.clone(),
@@ -3317,6 +3345,7 @@ fn dump_table_rows_eager(
 
 struct DumpedTable {
     rows: Vec<MssqlDumpRowManifest>,
+    unpublished_storage_rows: BTreeMap<String, String>,
     failed_rows: Vec<FailedDumpRow>,
     binary_bytes: usize,
     inflated_rows: usize,
@@ -3578,8 +3607,12 @@ fn context_row_selected(
     }
     let id = &row.file_name;
     let primary_asset = context.source_assets.get(id).map(|asset| &asset.primary_path);
+    let model_descriptor = context
+        .model_export
+        .and_then(|model| model.descriptor_path(id));
     paths.iter().any(|want| {
-        primary_asset.is_some_and(|path| path == want || want.starts_with(path.with_extension("")))
+        model_descriptor.as_ref() == Some(want)
+            || primary_asset.is_some_and(|path| path == want || want.starts_with(path.with_extension("")))
             || context.module_text_paths.get(id) == Some(want)
             || context.form_refs.get(id).is_some_and(|form| &form.relative_path == want)
             || context.template_refs.get(id).is_some_and(|template| &template.relative_path == want)
@@ -3590,11 +3623,61 @@ fn context_row_selected(
     })
 }
 
+/// Native 8.3.27.2490 and 8.5.1.1343 both exclude an orphan WebSocketClient
+/// and its module from source XML, and leave the raw UUID in subsystem content.
+/// Apply that rule only with a valid, explicit ownership slot in the active
+/// configuration. An absent/unknown slot is not evidence that the rows are stale.
+fn unpublished_websocket_rows(
+    rows: &[ConfigRow],
+    metadata: &[MetadataTextRow],
+) -> Option<BTreeMap<String, String>> {
+    use ibcmd_schema::websocket_client::WebSocketClientLayout as Family;
+    use crate::metadata_model::{brace::parse_row, export::declared_configuration_family};
+    let mut clients = metadata
+        .iter()
+        .filter(|row| row.kind.as_deref() == Some(Family::KIND))
+        .peekable();
+    clients.peek()?;
+    let mut markers = rows.iter().filter(|row| row.file_name == "root");
+    let marker = markers.next()?;
+    if marker.part_no != 0 || markers.next().is_some() {
+        return None;
+    }
+    let pointer = parse_row(&inflate_raw_deflate(&marker.binary_bytes().ok()?).ok()?).ok()?;
+    let fields = pointer.as_list()?;
+    if fields.first()?.as_atom()? != "2" {
+        return None;
+    }
+    let root_uuid = parse_non_zero_uuid(fields.get(1)?.as_atom()?)?;
+    let root = metadata.iter().find(|row| row.file_name == root_uuid)?;
+    let root = parse_row(root.text.as_bytes()).ok()?;
+    let active = declared_configuration_family(&root, Family::KIND)
+        .ok()??
+        .into_iter()
+        .collect::<BTreeSet<_>>();
+    let mut unpublished = BTreeMap::new();
+    for client in clients {
+        if active.contains(&client.file_name) {
+            continue;
+        }
+        let message = format!(
+            "source_projection.unpublished_websocket_client: {} not declared by Configuration {root_uuid}; physical CF data retained",
+            client.file_name
+        );
+        let module = format!("{}{}", client.file_name, Family::MODULE_SUFFIX);
+        if rows.iter().any(|row| row.file_name == module) {
+            unpublished.insert(module, message.clone());
+        }
+        unpublished.insert(client.file_name.clone(), message);
+    }
+    Some(unpublished)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn dump_table_rows_with_options_mode(
     output_dir: &Path,
     table: &str,
-    rows: Vec<ConfigRow>,
+    mut rows: Vec<ConfigRow>,
     write_binary_rows: bool,
     inflate: bool,
     extract_module_text: bool,
@@ -3628,7 +3711,7 @@ fn dump_table_rows_with_options_mode(
         fs::create_dir_all(&module_text_dir)
             .with_context(|| format!("failed to create {}", module_text_dir.display()))?;
     }
-    let file_names_owned = rows
+    let mut file_names_owned = rows
         .iter()
         .map(|row| row.file_name.clone())
         .collect::<BTreeSet<_>>();
@@ -3640,7 +3723,7 @@ fn dump_table_rows_with_options_mode(
     } else {
         BTreeSet::new()
     };
-    let metadata_audit = if extract_metadata_xml
+    let mut metadata_audit = if extract_metadata_xml
         || extract_module_text
         || needs_standalone_refs
         || needs_source_layout_refs
@@ -3649,6 +3732,28 @@ fn dump_table_rows_with_options_mode(
     } else {
         MetadataTextRowsAudit::default()
     };
+    // Only the ordinary main-configuration projection follows this root
+    // ownership rule. The input CF archive and its physical inventory are
+    // unchanged, and the raw/debug and streamed SQL paths are not rewritten.
+    let unpublished_storage_rows = if !write_binary_rows
+        && extract_metadata_xml
+        && inventory_scope == RootMetadataInventoryScope::Full
+        && extension::active().is_none()
+    {
+        unpublished_websocket_rows(&rows, &metadata_audit.rows).unwrap_or_default()
+    } else {
+        BTreeMap::new()
+    };
+    if !unpublished_storage_rows.is_empty() {
+        rows.retain(|row| !unpublished_storage_rows.contains_key(&row.file_name));
+        metadata_audit
+            .rows
+            .retain(|row| !unpublished_storage_rows.contains_key(&row.file_name));
+        metadata_audit
+            .misses
+            .retain(|name, _| !unpublished_storage_rows.contains_key(name));
+        file_names_owned.retain(|name| !unpublished_storage_rows.contains_key(name));
+    }
     let metadata_texts = &metadata_audit.rows;
     let metadata_texts_by_file_name = metadata_texts
         .iter()
@@ -3805,7 +3910,7 @@ fn dump_table_rows_with_options_mode(
         extension.note_indexes(&type_index, &object_refs);
     }
     let (
-        ((configuration_root_object_refs, role_rights_object_refs), (metadata_order, field_refs)),
+        ((configuration_root_object_refs, mut role_rights_object_refs), (metadata_order, field_refs)),
         (
             (field_type_refs, type_set_leaves),
             (
@@ -4166,6 +4271,15 @@ fn dump_table_rows_with_options_mode(
         None
     };
     if let Some(model) = model.as_ref() {
+        // EDS Table/Field names are resolved by the owning model collections;
+        // the earlier legacy role snapshot does not contain those names.
+        for (uuid, name) in model.names().name_entries() {
+            if name.starts_with("ExternalDataSource.") && name.contains(".Table.") {
+                role_rights_object_refs
+                    .entry(uuid.to_ascii_lowercase())
+                    .or_insert_with(|| name.to_owned());
+            }
+        }
         let added_types = backfill_legacy_indexes_from_model(
             model.names(),
             &mut object_refs,
@@ -4393,6 +4507,12 @@ fn dump_table_rows_with_options_mode(
         // `dump_table_rows_streamed` with `VersionsBlobOrigin::MssqlConfigTable`
         // and the `Fail` partial-inventory policy).
         if let Some(versions_blob) = versions_blob {
+            let mut physical_file_names = Cow::Borrowed(&file_names_owned);
+            if !unpublished_storage_rows.is_empty() {
+                physical_file_names
+                    .to_mut()
+                    .extend(unpublished_storage_rows.keys().cloned());
+            }
             let written = write_config_dump_info(
                 &output,
                 output_dir,
@@ -4401,7 +4521,8 @@ fn dump_table_rows_with_options_mode(
                 versions_origin,
                 ConfigDumpInfoPartialInventoryPolicy::Skip,
                 ConfigDumpInfoInventory {
-                    file_names: &file_names_owned,
+                    file_names: &physical_file_names,
+                    unpublished_storage_rows: Some(&unpublished_storage_rows),
                     metadata_texts: &metadata_audit.rows,
                     object_refs: &object_refs,
                     form_refs: &form_refs,
@@ -4446,6 +4567,7 @@ fn dump_table_rows_with_options_mode(
                 ConfigDumpInfoPartialInventoryPolicy::Skip,
                 ConfigDumpInfoInventory {
                     file_names: &file_names_owned,
+                    unpublished_storage_rows: None,
                     metadata_texts: &metadata_audit.rows,
                     object_refs: &object_refs,
                     form_refs: &form_refs,
@@ -4482,6 +4604,7 @@ fn dump_table_rows_with_options_mode(
     output.finish()?;
     Ok(DumpedTable {
         rows: manifests,
+        unpublished_storage_rows,
         failed_rows,
         binary_bytes,
         inflated_rows,
@@ -5160,7 +5283,7 @@ fn dump_table_rows_streamed(
     } else {
         BTreeMap::new()
     };
-    let role_rights_object_refs =
+    let mut role_rights_object_refs =
         build_role_rights_object_reference_index(&object_refs, &form_refs);
     detail_ms(
         &mut timings,
@@ -5663,6 +5786,15 @@ fn dump_table_rows_streamed(
         None
     };
     if let Some(model) = model.as_ref() {
+        // EDS Table/Field names are resolved by the owning model collections;
+        // the earlier legacy role snapshot does not contain those names.
+        for (uuid, name) in model.names().name_entries() {
+            if name.starts_with("ExternalDataSource.") && name.contains(".Table.") {
+                role_rights_object_refs
+                    .entry(uuid.to_ascii_lowercase())
+                    .or_insert_with(|| name.to_owned());
+            }
+        }
         let added_types = backfill_legacy_indexes_from_model(
             model.names(),
             &mut object_refs,
@@ -5683,6 +5815,7 @@ fn dump_table_rows_streamed(
     if profile_indexes_only() {
         return Ok(DumpedTable {
             rows: Vec::new(),
+            unpublished_storage_rows: BTreeMap::new(),
             failed_rows: Vec::new(),
             binary_bytes: 0,
             inflated_rows: 0,
@@ -5719,6 +5852,7 @@ fn dump_table_rows_streamed(
             let no_emitted_paths = BTreeMap::new();
             let inventory = ConfigDumpInfoInventory {
                 file_names: &file_names,
+                unpublished_storage_rows: None,
                 metadata_texts: &index_metadata_texts,
                 object_refs: &object_refs,
                 form_refs: &form_refs,
@@ -6008,6 +6142,7 @@ fn dump_table_rows_streamed(
             ConfigDumpInfoPartialInventoryPolicy::Fail,
             ConfigDumpInfoInventory {
                 file_names: &file_names,
+                unpublished_storage_rows: None,
                 metadata_texts: &index_metadata_texts,
                 object_refs: &object_refs,
                 form_refs: &form_refs,
@@ -6055,6 +6190,7 @@ fn dump_table_rows_streamed(
     };
     Ok(DumpedTable {
         rows: manifests,
+        unpublished_storage_rows: BTreeMap::new(),
         failed_rows: Vec::new(),
         binary_bytes,
         inflated_rows,
@@ -7246,6 +7382,7 @@ struct FlowchartItemStyle {
     horizontal_align: &'static str,
     vertical_align: &'static str,
     picture_location: &'static str,
+    group_number: u32,
     z_order: String,
     hyperlink: bool,
     transparent: bool,
@@ -7352,6 +7489,7 @@ struct FlowchartConnectionEnd {
 struct FlowchartFont {
     reference: String,
     kind: &'static str,
+    face_name: Option<String>,
     height: Option<String>,
     bold: Option<bool>,
     italic: Option<bool>,
@@ -7997,19 +8135,33 @@ fn parse_flowchart_item_style(
     text: &str,
     object_refs: &BTreeMap<String, String>,
 ) -> Option<FlowchartItemStyle> {
+    parse_flowchart_item_style_with_layout(text, object_refs, false)
+}
+
+fn parse_flowchart_item_style_with_layout(
+    text: &str,
+    object_refs: &BTreeMap<String, String>,
+    allow_legacy_decoration: bool,
+) -> Option<FlowchartItemStyle> {
     let fields = split_1c_braced_fields(text, 0)?;
-    if fields.len() != 14
-        || fields.first()?.trim() != "7"
-        || fields.get(12)?.trim() != "0"
-        || fields.get(13)?.trim() != "0"
-    {
-        return None;
-    }
+    let legacy_decoration = match (fields.first()?.trim(), fields.len()) {
+        ("7", 14) if fields.get(13)?.trim() == "0" => false,
+        // Both independently paired pre-8.3.27 scheme bodies carry this exact
+        // older Decoration layout. Slot 12 is the ungrouped flag; slot 13
+        // does not exist in revision 6.
+        ("6", 13) if allow_legacy_decoration && fields.get(12)?.trim() == "0" => true,
+        _ => return None,
+    };
     Some(FlowchartItemStyle {
-        back_color: parse_flowchart_color(fields.get(1)?, object_refs)?,
+        back_color: if legacy_decoration && fields.get(1)?.trim() == "{3,4,{-14}}" {
+            // Old Decoration background: stock exports auto, unlike mode 3 style color -14.
+            "auto".to_owned()
+        } else {
+            parse_flowchart_color(fields.get(1)?, object_refs)?
+        },
         line_color: parse_flowchart_color(fields.get(2)?, object_refs)?,
         text_color: parse_flowchart_color(fields.get(3)?, object_refs)?,
-        font: parse_flowchart_font_tuple(fields.get(4)?)?,
+        font: parse_flowchart_font_tuple_with_layout(fields.get(4)?, legacy_decoration)?,
         tooltip: parse_flowchart_localized(fields.get(5)?)?,
         horizontal_align: match fields.get(6)?.trim() {
             "0" => "Left",
@@ -8028,6 +8180,9 @@ fn parse_flowchart_item_style(
             "5" => "Center",
             _ => return None,
         },
+        // Native grouped connection lines in БИТ.Строительство and independently
+        // controlled Decorations agree on style slot 12. Slot 13 is distinct.
+        group_number: fields.get(12)?.trim().parse().ok()?,
         z_order: parse_flowchart_number(fields.get(9)?)?,
         hyperlink: parse_flowchart_flag(fields.get(10)?)?,
         transparent: parse_flowchart_flag(fields.get(11)?)?,
@@ -8050,7 +8205,25 @@ fn parse_flowchart_picture_size(value: &str) -> Option<&'static str> {
 /// published beside the scheme as `Items/<item>/Picture.<ext>`. Any other
 /// kind refuses the whole scheme rather than dropping the picture.
 fn parse_flowchart_picture(text: &str) -> Option<FlowchartPicture> {
-    let fields = split_1c_braced_fields(text, 0)?;
+    parse_flowchart_picture_with_layout(text, false)
+}
+
+fn parse_flowchart_picture_with_layout(
+    text: &str,
+    allow_legacy_decoration: bool,
+) -> Option<FlowchartPicture> {
+    let mut fields = split_1c_braced_fields(text, 0)?;
+    // The two native revision-6 Decoration samples store an eight-member
+    // empty picture or nine-member embedded picture with tag 3 and without
+    // the final empty label. The paired native GIF and BMP sidecar bytes
+    // equal the embedded bytes exactly. Do not reinterpret other variants.
+    if allow_legacy_decoration
+        && fields.first()?.trim() == "3"
+        && matches!((fields.get(1)?.trim(), fields.len()), ("0", 8) | ("3", 9))
+    {
+        fields[0] = "4";
+        fields.push(r#""""#);
+    }
     if fields.first()?.trim() != "4"
         || fields.get(3)?.trim() != "\"\""
         || fields.get(4)?.trim() != "-1"
@@ -8114,8 +8287,8 @@ fn parse_flowchart_picture(text: &str) -> Option<FlowchartPicture> {
 }
 
 /// The sidecar file name the platform gives an inline picture follows the
-/// image's own format, not the item: PNG, JPEG and BMP are the three formats
-/// the ERP УХ corpus carries.
+/// image's own format, not the item. Native БИТ.Строительство .2490 serializes the
+/// embedded GIF alongside the same picture structure as PNG/JPEG/BMP.
 fn flowchart_picture_extension(data: &[u8]) -> Option<&'static str> {
     if data.starts_with(b"\x89PNG\r\n\x1a\n") {
         Some("png")
@@ -8123,6 +8296,8 @@ fn flowchart_picture_extension(data: &[u8]) -> Option<&'static str> {
         Some("jpg")
     } else if data.starts_with(b"BM") {
         Some("bmp")
+    } else if data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a") {
+        Some("gif")
     } else {
         None
     }
@@ -8221,7 +8396,9 @@ fn parse_flowchart_decoration_graphics(
     {
         return None;
     }
-    let style = parse_flowchart_item_style(geometry.first()?, object_refs)?;
+    let style_row = geometry.first()?;
+    let style = parse_flowchart_item_style_with_layout(style_row, object_refs, true)?;
+    let legacy = split_1c_braced_fields(style_row, 0)?.first()?.trim() == "6";
     let mut properties = flowchart_item_properties(style);
     properties.location = Some(FlowchartLocation {
         left: parse_flowchart_number(geometry.get(2)?)?,
@@ -8230,14 +8407,10 @@ fn parse_flowchart_decoration_graphics(
         bottom: parse_flowchart_number(geometry.get(5)?)?,
     });
     properties.picture_size = parse_flowchart_picture_size(geometry.get(6)?)?;
-    properties.picture = parse_flowchart_picture(geometry.get(7)?)?;
-    properties.shape = Some(match geometry.get(9)?.trim() {
-        "0" => "None",
-        "10" => "Document",
-        "11" => "Block",
-        "12" => "HorizontalBrackets",
-        _ => return None,
-    });
+    properties.picture = parse_flowchart_picture_with_layout(geometry.get(7)?, legacy)?;
+    properties.shape = Some(crate::metadata_model::bodies_flowchart::decoration_shape_name(
+        geometry.get(9)?.trim().parse().ok()?,
+    )?);
     Some(properties)
 }
 
@@ -8323,6 +8496,7 @@ impl Default for FlowchartFont {
         Self {
             reference: "sys:DefaultGUIFont".to_string(),
             kind: "WindowsFont",
+            face_name: None,
             height: None,
             bold: None,
             italic: None,
@@ -8336,12 +8510,33 @@ impl Default for FlowchartFont {
 /// Font tuple `{7, kind, ...}`: kind 1 is the system default GUI font, kind
 /// 2 a style item with member fields, kind 3 the automatic font, which is
 /// written with no reference at all.
+#[cfg(test)]
 fn parse_flowchart_font_tuple(text: &str) -> Option<FlowchartFont> {
-    let fields = split_1c_braced_fields(text, 0)?;
-    if fields.first()?.trim() != "7" {
+    parse_flowchart_font_tuple_with_layout(text, false)
+}
+
+fn parse_flowchart_font_tuple_with_layout(
+    text: &str,
+    allow_legacy_decoration: bool,
+) -> Option<FlowchartFont> {
+    let mut fields = split_1c_braced_fields(text, 0)?;
+    // Legacy AutoFont and WindowsFont tuples end in the ordinary flag with
+    // no scale member; the same native decorations publish no Scale.
+    if allow_legacy_decoration
+        && fields.first()?.trim() == "6"
+        && matches!(fields.get(1)?.trim(), "1" | "3")
+        && fields.last()?.trim() == "1"
+    {
+        fields[0] = "7";
+        fields.push("100");
+    }
+    let revision = fields.first()?.trim();
+    let kind = fields.get(1)?.trim();
+    // 8.5.1.1343 also widens AutoFont's tag in graphical schemes,
+    // not only in spreadsheets; its measured member tuple is identical.
+    if revision != "7" && !(revision == "8" && kind == "3") {
         return None;
     }
-    let kind = fields.get(1).map(|field| field.trim()).unwrap_or("1");
     let (reference, kind_xml) = match kind {
         "1" => {
             if split_1c_braced_fields(fields.get(3)?, 0)? != vec!["0"] {
@@ -8358,25 +8553,23 @@ fn parse_flowchart_font_tuple(text: &str) -> Option<FlowchartFont> {
             (reference, "StyleItem")
         }
         "3" => {
-            if fields.len() != 5
-                || fields.get(2)?.trim() != "0"
-                || fields.get(3)?.trim() != "1"
-                || fields.get(4)?.trim() != "100"
-            {
-                return None;
-            }
+            let (height, bold) = moxel::parse_native_automatic_font_members(&fields)?;
             return Some(FlowchartFont {
                 reference: String::new(),
                 kind: "AutoFont",
+                height,
+                bold,
                 ..FlowchartFont::default()
             });
         }
         _ => return None,
     };
     let mask = fields.get(2)?.trim().parse::<u32>().ok()?;
-    // Only the five member bits below are evidenced; any other bit is a
-    // member layout nothing in the corpus describes, so the font refuses.
-    if mask & !0b11_1110 != 0 {
+    // Native .2490 WindowsFont controls differ only in bit 0 and the
+    // final quoted member (missing, "Arial", or "Tahoma"). Other font
+    // kinds still refuse this bit until their own layouts are measured.
+    let allowed = if kind == "1" { 0b11_1111 } else { 0b11_1110 };
+    if mask & !allowed != 0 {
         return None;
     }
     let mut index = 4usize;
@@ -8393,6 +8586,10 @@ fn parse_flowchart_font_tuple(text: &str) -> Option<FlowchartFont> {
     let italic = member(8)?;
     let underline = member(16)?;
     let strikeout = member(32)?;
+    let face_name = match member(1)? {
+        Some(raw) => Some(parse_1c_string(raw)?),
+        None => None,
+    };
     if fields.len() != index + 2 || fields.get(index)?.trim() != "1" {
         return None;
     }
@@ -8407,6 +8604,7 @@ fn parse_flowchart_font_tuple(text: &str) -> Option<FlowchartFont> {
     Some(FlowchartFont {
         reference,
         kind: kind_xml,
+        face_name,
         height: font_height_xml(height),
         bold: match weight {
             None => None,
@@ -8566,6 +8764,40 @@ pub(super) fn order_flowchart_addressing_attributes(
         else {
             continue;
         };
+        // The native XML projects every declared addressing attribute, even
+        // when an older flowchart's serialized activity predates a new
+        // attribute. This is measured in both ERP/УАТ diagrams: their tasks
+        // declare five entries, older activities store four, and exported XML
+        // fills the fifth with xsi:nil. Do not invent entries unless the
+        // entire declaration collection and its reference names are known.
+        const ADDRESSING_COLLECTION: &str = "{e97c0570-251c-4566-b0f1-10686820f143,";
+        let prefix = format!("Task.{owner}.AddressingAttribute.");
+        if let Some(declared_count) = text
+            .find(ADDRESSING_COLLECTION)
+            .and_then(|offset| split_1c_braced_fields(text, offset))
+            .and_then(|collection| {
+                let count = collection.get(1)?.trim().parse::<usize>().ok()?;
+                (collection.len().checked_sub(2)? == count).then_some(count)
+            })
+            && attributes.len() < declared_count
+        {
+            let declared = object_refs.iter().filter(|(uuid, reference)| {
+                reference.starts_with(&prefix)
+                    && text.find(&format!("1,0,{uuid}}}")).is_some_and(|offset| {
+                        refs::is_offset_inside_task_addressing_attribute_list(text, offset)
+                    })
+            }).map(|(_, reference)| reference).collect::<Vec<_>>();
+            if declared.len() == declared_count {
+                for reference in declared {
+                    if !attributes.iter().any(|attribute| &attribute.reference == reference) {
+                        attributes.push(FlowchartAddressingAttribute {
+                            reference: reference.clone(),
+                            value: FlowchartAddressingAttributeValue::Nil,
+                        });
+                    }
+                }
+            }
+        }
         let positions = attributes
             .iter()
             .map(|attribute| {
@@ -8777,8 +9009,13 @@ fn format_exchange_plan_content_xml_with_extension(
 ) -> String {
     let mut xml = String::from(
         "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n\
-<ExchangePlanContent xmlns=\"http://v8.1c.ru/8.3/xcf/extrnprops\" xmlns:xr=\"http://v8.1c.ru/8.3/xcf/readable\" xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" version=\"2.20\">\r\n",
+<ExchangePlanContent xmlns=\"http://v8.1c.ru/8.3/xcf/extrnprops\" xmlns:xr=\"http://v8.1c.ru/8.3/xcf/readable\" xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" version=\"2.20\"",
     );
+    if items.is_empty() && extension.is_empty() {
+        xml.push_str("/>");
+        return xml;
+    }
+    xml.push_str(">\r\n");
     for item in items {
         xml.push_str(&format!(
             "\t<Item>\r\n\
@@ -8921,7 +9158,10 @@ fn push_flowchart_item_xml(xml: &mut String, item: &FlowchartItem) {
         "\t\t\t\t<LineColor>{}</LineColor>\r\n",
         escape_xml_element_text(&style.line_color)
     ));
-    xml.push_str("\t\t\t\t<GroupNumber>0</GroupNumber>\r\n");
+    xml.push_str(&format!(
+        "\t\t\t\t<GroupNumber>{}</GroupNumber>\r\n",
+        style.group_number
+    ));
     xml.push_str(&format!(
         "\t\t\t\t<ZOrder>{}</ZOrder>\r\n",
         escape_xml_element_text(&style.z_order)
@@ -9002,15 +9242,16 @@ fn push_flowchart_localized_indented_xml(
 }
 
 fn push_flowchart_font_xml(xml: &mut String, font: &FlowchartFont) {
-    if font.kind == "AutoFont" {
-        xml.push_str("\t\t\t\t<Font kind=\"AutoFont\"/>\r\n");
-        return;
-    }
     xml.push_str("\t\t\t\t<Font");
     if font.reference.starts_with("sys:") {
         xml.push_str(" xmlns:sys=\"http://v8.1c.ru/8.1/data/ui/fonts/system\"");
     }
-    xml.push_str(&format!(" ref=\"{}\"", escape_xml_text(&font.reference)));
+    if !font.reference.is_empty() {
+        xml.push_str(&format!(" ref=\"{}\"", escape_xml_text(&font.reference)));
+    }
+    if let Some(face_name) = &font.face_name {
+        xml.push_str(&format!(" faceName=\"{}\"", escape_xml_text(face_name)));
+    }
     if let Some(height) = &font.height {
         xml.push_str(&format!(" height=\"{}\"", escape_xml_text(height)));
     }
@@ -11127,7 +11368,7 @@ struct MetadataStandardAttribute {
 
 struct TaskAddressingAttribute {
     child: MetadataChildObject,
-    addressing_dimension: String,
+    addressing_dimension: Option<String>,
 }
 
 struct SettingsStorageProperties {
@@ -11544,6 +11785,7 @@ struct ConfigurationProperties {
     default_report_variant_form: Option<ConfigurationRootReference>,
     default_report_settings_form: Option<ConfigurationRootReference>,
     /// `<DefaultSearchForm>`, decoded from tuple field 37 on the same terms.
+    default_dynamic_list_settings_form: Option<ConfigurationRootReference>,
     default_search_form: Option<ConfigurationRootReference>,
     /// `<DefaultConstantsForm>`, decoded from the directory section's second uuid.
     default_constants_form: Option<String>,
@@ -12415,7 +12657,43 @@ const RAW_GENERATED_TYPE_SCHEMAS: &[RawGeneratedTypeSchema] = &[
         ],
     },
     RawGeneratedTypeSchema {
-        object_codes: &[32, 36, 37],
+        object_codes: &[40],
+        conditions: &[],
+        slots: &[
+            RawGeneratedTypeSlot {
+                field_index: 1,
+                generated_type: "DocumentObject",
+            },
+            RawGeneratedTypeSlot {
+                field_index: 3,
+                generated_type: "DocumentRef",
+            },
+            RawGeneratedTypeSlot {
+                field_index: 26,
+                generated_type: "DocumentManager",
+            },
+        ],
+    },
+    RawGeneratedTypeSchema {
+        object_codes: &[37],
+        conditions: &[RawGeneratedTypeCondition::HeaderIndex(9)],
+        slots: &[
+            RawGeneratedTypeSlot {
+                field_index: 1,
+                generated_type: "DocumentObject",
+            },
+            RawGeneratedTypeSlot {
+                field_index: 3,
+                generated_type: "DocumentRef",
+            },
+            RawGeneratedTypeSlot {
+                field_index: 26,
+                generated_type: "DocumentManager",
+            },
+        ],
+    },
+    RawGeneratedTypeSchema {
+        object_codes: &[32],
         conditions: &[RawGeneratedTypeCondition::HeaderIndex(12)],
         slots: &[
             RawGeneratedTypeSlot {
@@ -12441,25 +12719,33 @@ const RAW_GENERATED_TYPE_SCHEMAS: &[RawGeneratedTypeSchema] = &[
         ],
     },
     RawGeneratedTypeSchema {
-        object_codes: &[37, 40],
-        conditions: &[RawGeneratedTypeCondition::HeaderIndex(9)],
+        object_codes: &[36, 37],
+        conditions: &[],
         slots: &[
             RawGeneratedTypeSlot {
                 field_index: 1,
-                generated_type: "DocumentObject",
+                generated_type: "ExchangePlanObject",
             },
             RawGeneratedTypeSlot {
                 field_index: 3,
-                generated_type: "DocumentRef",
+                generated_type: "ExchangePlanRef",
             },
             RawGeneratedTypeSlot {
-                field_index: 26,
-                generated_type: "DocumentManager",
+                field_index: 5,
+                generated_type: "ExchangePlanSelection",
+            },
+            RawGeneratedTypeSlot {
+                field_index: 7,
+                generated_type: "ExchangePlanList",
+            },
+            RawGeneratedTypeSlot {
+                field_index: 9,
+                generated_type: "ExchangePlanManager",
             },
         ],
     },
     RawGeneratedTypeSchema {
-        object_codes: &[17],
+        object_codes: &[16, 17],
         conditions: &[],
         slots: &[
             RawGeneratedTypeSlot {
@@ -12853,9 +13139,20 @@ fn respell_any_ib_ref_by_compatibility(
     texts: &[MetadataTextRow],
     source_version: InfobaseConfigSourceVersion,
 ) {
-    if compatibility_mode_spells_any_ref(
-        configuration_compatibility_mode_from_texts(texts, source_version).as_deref(),
-    ) {
+    let compatibility_mode = configuration_compatibility_mode_from_texts(texts, source_version)
+        .or_else(|| {
+            extension::active()
+                .and_then(|ctx| ctx.compatibility())
+                .map(|packed| {
+                    format!(
+                        "Version{}_{}_{}",
+                        packed / 10000,
+                        (packed / 100) % 100,
+                        packed % 100
+                    )
+                })
+        });
+    if compatibility_mode_spells_any_ref(compatibility_mode.as_deref()) {
         merge_foreign_type_references(
             indexes,
             &ForeignReferences {
@@ -17396,10 +17693,11 @@ fn parse_register_standard_attribute_with_comment_and_choice_parameter_links<'a>
         link_by_type,
         INFORMATION_REGISTER_STANDARD_ATTRIBUTE_LINK_BY_TYPE_UUID,
         &["3", "0", "0"],
-    ) || parse_information_register_standard_attribute_nested_enum(
-        create_on_input,
-        INFORMATION_REGISTER_STANDARD_ATTRIBUTE_CREATE_ON_INPUT_UUID,
-    )? != "0"
+    ) || (create_on_input.trim() != r#"{"U"}"#
+        && parse_information_register_standard_attribute_nested_enum(
+            create_on_input,
+            INFORMATION_REGISTER_STANDARD_ATTRIBUTE_CREATE_ON_INPUT_UUID,
+        )? != "0")
         || (bag.has_type_reduction_mode
             && parse_information_register_standard_attribute_nested_enum(
                 type_reduction_mode?,
@@ -17436,13 +17734,17 @@ fn parse_register_standard_attribute_with_comment_and_choice_parameter_links<'a>
         "1" => "ShowError",
         _ => return None,
     };
-    let data_history = match parse_information_register_standard_attribute_nested_enum(
-        data_history,
-        INFORMATION_REGISTER_STANDARD_ATTRIBUTE_DATA_HISTORY_UUID,
-    )? {
-        "0" => "DontUse",
-        "1" => "Use",
-        _ => return None,
+    let data_history = if data_history.trim() == r#"{"U"}"# {
+        "Use"
+    } else {
+        match parse_information_register_standard_attribute_nested_enum(
+            data_history,
+            INFORMATION_REGISTER_STANDARD_ATTRIBUTE_DATA_HISTORY_UUID,
+        )? {
+            "0" => "DontUse",
+            "1" => "Use",
+            _ => return None,
+        }
     };
     let full_text_search = match parse_information_register_standard_attribute_nested_enum(
         full_text_search,
@@ -17452,12 +17754,16 @@ fn parse_register_standard_attribute_with_comment_and_choice_parameter_links<'a>
         "1" => "Use",
         _ => return None,
     };
-    let choice_history_on_input = metadata_choice_history_on_input_xml(
-        parse_information_register_standard_attribute_direct_enum(
-            choice_history,
-            INFORMATION_REGISTER_STANDARD_ATTRIBUTE_CHOICE_HISTORY_UUID,
-        )?,
-    )?;
+    let choice_history_on_input = if choice_history.trim() == r#"{"U"}"# {
+        "Auto"
+    } else {
+        metadata_choice_history_on_input_xml(
+            parse_information_register_standard_attribute_direct_enum(
+                choice_history,
+                INFORMATION_REGISTER_STANDARD_ATTRIBUTE_CHOICE_HISTORY_UUID,
+            )?,
+        )?
+    };
     Some((
         RegisterStandardAttribute {
             name,
@@ -17545,7 +17851,9 @@ fn parse_register_standard_attribute<'a>(
 ) -> Option<RegisterStandardAttribute> {
     let (attribute, comment) =
         parse_register_standard_attribute_with_comment(name, bag, fill_value, "0")?;
-    comment.is_empty().then_some(attribute)
+    // Information registers and exchange plans carry design-time comments
+    // in the same slot as charts and documents. Keep them on XML export.
+    Some(RegisterStandardAttribute { comment, ..attribute })
 }
 
 fn parse_information_register_standard_attribute<'a>(
@@ -17652,6 +17960,13 @@ fn parse_information_register_standard_attributes(
     Some(attributes)
 }
 
+fn legacy_standard_bag(text: &str, allowed: &[(&str, &str)]) -> bool {
+    split_information_register_braced_fields(text).is_some_and(|fields| {
+        matches!(fields.as_slice(), [revision, count, ..]
+            if allowed.contains(&(revision.trim(), count.trim())))
+    })
+}
+
 fn parse_exchange_plan_standard_attributes(value: &str) -> Option<Vec<RegisterStandardAttribute>> {
     let outer = split_information_register_braced_fields(value)?;
     if outer.len() == 1 && outer.first()?.trim() == "0" {
@@ -17671,6 +17986,8 @@ fn parse_exchange_plan_standard_attributes(value: &str) -> Option<Vec<RegisterSt
     ) {
         ("1", "8", 26) => 0,
         ("1", "7", 23) => 1,
+        // The pre-ThisNode revisions have exactly six ordered triplets.
+        ("1", "6", 20) if legacy_standard_bag(payload[4], &[("8", "21"), ("11", "23")]) => 2,
         _ => return None,
     };
     let definitions = [
@@ -17684,6 +18001,9 @@ fn parse_exchange_plan_standard_attributes(value: &str) -> Option<Vec<RegisterSt
         ("-2", "Code"),
     ];
     let mut attributes = Vec::with_capacity(definitions.len());
+    if skip == 2 {
+        attributes.push(register_standard_attribute("ThisNode", "DontCheck", &BTreeMap::new(), None));
+    }
     let mut bag_shape = None;
     for ((marker, name), fields) in definitions
         .into_iter()
@@ -18286,7 +18606,7 @@ fn register_standard_attributes(
                 "DontCheck",
                 accounting_overrides,
                 Some(RegisterStandardAttributeLinkByType {
-                    data_path: account_data_path,
+                    data_path: account_data_path.clone(),
                     link_item: 3,
                 }),
             ),
@@ -18297,6 +18617,28 @@ fn register_standard_attributes(
                 None,
             ),
         ]);
+        // A fourth pair is owned by the register only if its stored
+        // standard-attribute collection says so. A three-dimension chart
+        // must not acquire this pair from the projection.
+        if accounting_attributes.present.contains("ExtDimension4") {
+            attributes.push(register_standard_attribute(
+                "ExtDimension4",
+                "DontCheck",
+                accounting_overrides,
+                Some(RegisterStandardAttributeLinkByType {
+                    data_path: account_data_path,
+                    link_item: 4,
+                }),
+            ));
+        }
+        if accounting_attributes.present.contains("ExtDimensionType4") {
+            attributes.push(register_standard_attribute(
+                "ExtDimensionType4",
+                "DontCheck",
+                accounting_overrides,
+                None,
+            ));
+        }
         return attributes;
     }
     if kind == "AccumulationRegister" {
@@ -18501,19 +18843,21 @@ fn accounting_register_standard_attribute_name(marker_fields: &[&str]) -> Option
         ["-4"] => Some("LineNumber"),
         ["-3"] => Some("Recorder"),
         ["-2"] => Some("Period"),
-        [marker, family] if matches!(marker.trim(), "0" | "1" | "2") => {
+        [marker, family] if matches!(marker.trim(), "0" | "1" | "2" | "3") => {
             let item = marker.trim().parse::<u32>().ok()? + 1;
             match family.trim() {
                 "91162600-3161-4326-89a0-4a7cecd5092a" => match item {
                     1 => Some("ExtDimension1"),
                     2 => Some("ExtDimension2"),
                     3 => Some("ExtDimension3"),
+                    4 => Some("ExtDimension4"),
                     _ => None,
                 },
                 "b3b48b29-d652-47ab-9d21-7e06768c31b5" => match item {
                     1 => Some("ExtDimensionType1"),
                     2 => Some("ExtDimensionType2"),
                     3 => Some("ExtDimensionType3"),
+                    4 => Some("ExtDimensionType4"),
                     _ => None,
                 },
                 _ => None,
@@ -21603,6 +21947,40 @@ fn parse_information_register_child_payload(
     Some(value)
 }
 
+/// Reads a register dimension's `<Master>` flag directly from the dimension
+/// wrapper without resolving unrelated choice-parameter references in the
+/// common property block.
+///
+/// The master-dimension index is built before predefined-value references are
+/// merged into `object_refs`, so requiring a full property decode drops any
+/// dimension whose choice parameters reference a predefined item and truncates
+/// the positional master prefix for every later dimension of that register.
+pub(super) fn parse_information_register_dimension_master_flag(
+    text: &str,
+    marker_start: usize,
+    child_header: &MetadataHeader,
+) -> Option<bool> {
+    let mut parsed =
+        metadata_object_field_candidates_around_header(text, marker_start, &child_header.uuid)
+            .into_iter()
+            .filter_map(|fields| {
+                let fields = information_register_child_fields_current(&fields)?;
+                if !matches!((fields.first()?.trim(), fields.len()), ("9", 8) | ("10", 9)) {
+                    return None;
+                }
+                let common_fields = split_1c_braced_fields(fields.get(1)?, 0)?;
+                if !register_common_child_header_matches(&common_fields, child_header) {
+                    return None;
+                }
+                information_register_bool(fields.get(2)?)
+            });
+    let master = parsed.next()?;
+    if parsed.next().is_some() {
+        return None;
+    }
+    Some(master)
+}
+
 /// Older information-register child wrappers respelled as the current ones.
 ///
 /// One 8.3.27 corpus (version 29 and 30 owners) writes a resource as
@@ -21623,6 +22001,9 @@ fn information_register_child_fields_current<'a>(fields: &[&'a str]) -> Option<V
             current.push("1");
             "4"
         }
+        // The intermediate Attribute revision already stores DataHistory.
+        // Its enclosing collection must still resolve to Attribute.
+        ("3", 5) => "4",
         ("6", 7) => {
             current.push("1");
             "9"
@@ -22888,9 +23269,12 @@ fn parse_catalog_child_properties(
     let fill_value =
         parse_information_register_fill_value(payload.get(19)?, type_index, metadata_object_refs)?;
     let fill_from_filling_value = information_register_bool(payload.get(20)?)?;
+    // A real legacy nil and an empty string both mean no inherited fill;
+    // a nonempty value or an enabled fill flag is still not this layout.
     if nested
         && (fill_from_filling_value
-            || !matches!(&fill_value, MetadataChildFillValue::String(value) if value.is_empty()))
+            || (!matches!(&fill_value, MetadataChildFillValue::Nil)
+                && !matches!(&fill_value, MetadataChildFillValue::String(value) if value.is_empty())))
     {
         return None;
     }
@@ -22930,7 +23314,7 @@ fn parse_catalog_child_properties(
         choice_folders_and_items: Some(choice_folders_and_items),
         choice_parameter_links: Some(choice_parameter_links),
         choice_parameters: Some(choice_parameters),
-        self_close_empty_choice_parameter_refs: false,
+        self_close_empty_choice_parameter_refs: true,
         quick_choice: Some(quick_choice),
         create_on_input: Some(create_on_input),
         choice_form: Some(choice_form),
@@ -23264,9 +23648,12 @@ fn parse_document_child_properties(
         form_refs,
     )?;
     let fill_from_filling_value = information_register_bool(payload.get(20)?)?;
+    // A real legacy nil and an empty string both mean no inherited fill;
+    // a nonempty value or an enabled fill flag is still not this layout.
     if nested
         && (fill_from_filling_value
-            || !matches!(&fill_value, MetadataChildFillValue::String(value) if value.is_empty()))
+            || (!matches!(&fill_value, MetadataChildFillValue::Nil)
+                && !matches!(&fill_value, MetadataChildFillValue::String(value) if value.is_empty())))
     {
         return None;
     }
@@ -23338,7 +23725,10 @@ fn parse_document_fill_value(
     }
     let owner_type = type_index.get(&owner_uuid)?;
     let owner = parse_generated_metadata_reference_owner(owner_type)?;
-    if owner.kind() != GeneratedMetadataReferenceOwnerKind::Enum {
+    if !matches!(
+        owner.kind(),
+        GeneratedMetadataReferenceOwnerKind::Enum | GeneratedMetadataReferenceOwnerKind::ChartOfAccounts
+    ) {
         return None;
     }
     if !matches!(
@@ -24960,6 +25350,10 @@ fn attribute_tabular_section_child_object_tag(
     // writes nowhere, carrying the object's own name and an empty `<Type/>`.
     if owner_kind != "DataProcessor"
         && is_offset_inside_metadata_object_code(text, marker_start, 8)
+        // A trailing document command can itself have revision 8. Its
+        // header must not become an attribute of the last section.
+        && (owner_kind != "Document"
+            || is_offset_inside_tabular_section_attribute_list(text, marker_start))
         && let Some(tabular_section) = preceding_metadata_header_for_code(text, marker_start, 11)
     {
         return Some(("Attribute", Some(tabular_section)));
@@ -25549,16 +25943,12 @@ fn parse_chart_of_calculation_types_properties(
     }
 
     let input_modes = parse_catalog_input_modes(fields.get(58)?)?;
-    // Fields 27 and 55 are `1` on every chart of calculation types of the stand
-    // and used to be read as `<CodeAllowedLength>` and `<DataLockControlMode>`,
-    // whose separating carriers are fields 53 and 41. Both are kept as
-    // validated constants so an unobserved value fails closed.
-    if fields.get(35)?.trim() != "1" || fields.get(55)?.trim() != "1" {
-        return None;
-    }
+    // Slot coordinates match `metadata_model::objects::CHART_OF_CALCULATION_TYPES`:
+    // 24 = EditType, 35 = UseStandardCommands, 38 = ChoiceMode, 39 = QuickChoice,
+    // 55 = CreateOnInput.
     Some(ChartOfCalculationTypesProperties {
         generated_types,
-        use_standard_commands: information_register_bool(fields.get(24)?)?,
+        use_standard_commands: information_register_bool(fields.get(35)?)?,
         code_length: parse_exchange_plan_u32(fields.get(25)?)?,
         description_length: parse_exchange_plan_u32(fields.get(30)?)?,
         code_type: match fields.get(26)?.trim() {
@@ -25566,10 +25956,7 @@ fn parse_chart_of_calculation_types_properties(
             "1" => "String",
             _ => return None,
         },
-        // `<CodeAllowedLength>` rides field 53, not field 27: one ERP УХ chart
-        // writes `0` there and exports `Fixed`, while the other and the БСП
-        // demo chart write `1` and export `Variable`; field 27 is `1` on all
-        // three and is kept as a checked constant below.
+        // `<CodeAllowedLength>` rides field 53, not field 27.
         code_allowed_length: match fields.get(53)?.trim() {
             "0" => "Fixed",
             "1" => "Variable",
@@ -25580,31 +25967,35 @@ fn parse_chart_of_calculation_types_properties(
             "1" => "AsDescription",
             _ => return None,
         },
-        edit_type: parse_chart_edit_type(fields.get(38)?)?,
-        // No chart of calculation types of the stand separates `<QuickChoice>`:
-        // all three export `false`. Field 37, against which this used to be
-        // read, carries `<IncludeHelpInContents>` and is `1` on the two charts
-        // that include help.
-        quick_choice: false,
-        // No chart of calculation types of the stand separates `<ChoiceMode>`:
-        // all three export `BothWays`. Field 41, against which this used to be
-        // pinned, carries `<DataLockControlMode>` below.
-        choice_mode: "BothWays",
+        edit_type: match fields.get(24)?.trim() {
+            "0" => "InList",
+            "1" => "InDialog",
+            "2" => "BothWays",
+            _ => return None,
+        },
+        quick_choice: information_register_bool(fields.get(39)?)?,
+        choice_mode: match fields.get(38)?.trim() {
+            "0" => "FromForm",
+            "1" => "QuickChoice",
+            "2" => "BothWays",
+            _ => return None,
+        },
         input_by_string: parse_chart_input_by_string(
             fields.get(40)?,
             "ChartOfCalculationTypes",
             &header.name,
             &[("-3", "Description"), ("-2", "Code")],
-            // A chart of calculation types whose strict root reads has an
-            // empty attribute collection by construction (the gate above), so
-            // it can own no attribute for `<InputByString>` to name; a
-            // `{0,<uuid>}` member therefore still refuses the object.
             &BTreeMap::new(),
         )?,
         search_string_mode_on_input_by_string: input_modes.0,
         full_text_search_on_input_by_string: input_modes.1,
         choice_data_get_mode_on_input_by_string: input_modes.2,
-        create_on_input: (fields.get(39)?.trim() == "0").then_some("DontUse")?,
+        create_on_input: match fields.get(55)?.trim() {
+            "0" => "Auto",
+            "1" => "DontUse",
+            "2" => "Use",
+            _ => return None,
+        },
         choice_history_on_input: metadata_choice_history_on_input_xml(fields.get(59)?.trim())?,
         default_object_form: parse_strict_chart_owned_form_ref(
             fields.get(32)?,
@@ -25656,7 +26047,7 @@ fn parse_chart_of_calculation_types_properties(
         dependence_on_calculation_types: match fields.get(27)?.trim() {
             "0" => "DontUse",
             "1" => "OnActionPeriod",
-            "2" => "OnBasePeriod",
+            "2" => "OnRegistrationPeriod", // Native ERP/УАТ calculation chart.
             _ => return None,
         },
         base_calculation_types: if cct_pair_is(fields.get(28)?, "0", "0") {
@@ -26847,7 +27238,12 @@ fn parse_cct_input_by_string(value: &str, owner_name: &str) -> Option<Vec<String
         .iter()
         .filter_map(|field| field.rsplit('.').next())
         .collect::<Vec<_>>();
-    matches!(names.as_slice(), ["Description"] | ["Description", "Code"]).then_some(fields)
+    // Preserve the native list order rather than imposing the order of its markers.
+    // Codes and descriptions are distinct, checked above; none, unknown or duplicate
+    // are outside this measured subset.
+    matches!(names.as_slice(),
+        ["Description"] | ["Code"] | ["Code", "Description"] | ["Description", "Code"]
+    ).then_some(fields)
 }
 
 fn parse_cct_owned_form_ref(
@@ -26946,18 +27342,21 @@ fn parse_cct_standard_attributes(
         return None;
     }
     let payload = split_information_register_braced_fields(outer.get(1)?)?;
-    if payload.first()?.trim() != "1"
-        || parse_information_register_usize(payload.get(1)?)? != CCT_STANDARD_ATTRIBUTES.len()
-        || payload.len()
-            != CCT_STANDARD_ATTRIBUTES
-                .len()
-                .checked_mul(3)?
-                .checked_add(2)?
-    {
+    let count = parse_information_register_usize(payload.get(1)?)?;
+    if payload.first()?.trim() != "1" || payload.len() != count.checked_mul(3)?.checked_add(2)? {
         return None;
     }
-
     let mut attributes = Vec::with_capacity(CCT_STANDARD_ATTRIBUTES.len());
+    let skip = match CCT_STANDARD_ATTRIBUTES.len().checked_sub(count)? {
+        0 => 0,
+        1 if legacy_standard_bag(payload[4], &[("8", "21")]) => {
+            attributes.push(register_standard_attribute(
+                "PredefinedDataName", "DontCheck", &BTreeMap::new(), None,
+            ));
+            1
+        }
+        _ => return None,
+    };
     // The attribute-property bag comes in two shapes that differ only by
     // whether the platform build carries the "type reduction" property
     // (`INFORMATION_REGISTER_STANDARD_ATTRIBUTE_TYPE_REDUCTION_PROPERTY_UUID`,
@@ -26973,6 +27372,7 @@ fn parse_cct_standard_attributes(
     for ((expected_marker, name), triplet) in CCT_STANDARD_ATTRIBUTES
         .iter()
         .copied()
+        .skip(skip)
         .zip(payload[2..].chunks_exact(3))
     {
         let marker = split_information_register_braced_fields(triplet[0])?;
@@ -30589,12 +30989,14 @@ fn parse_business_process_properties_from_text(
         generated_types,
         characteristics,
         use_standard_commands: information_register_bool(fields.get(2)?)?,
-        edit_type: match fields.get(16)?.trim() {
+        edit_type: match fields.get(21)?.trim() {
+            "0" => "InList",
             "1" => "InDialog",
+            "2" => "BothWays",
             _ => return None,
         },
         input_by_string,
-        create_on_input: metadata_create_on_input_xml(fields.get(19)?.trim())?,
+        create_on_input: metadata_create_on_input_xml(fields.get(42)?.trim())?,
         search_string_mode_on_input_by_string,
         choice_data_get_mode_on_input_by_string,
         full_text_search_on_input_by_string,
@@ -30635,30 +31037,35 @@ fn parse_business_process_properties_from_text(
             form_refs,
         )?,
         choice_history_on_input: metadata_choice_history_on_input_xml(fields.get(45)?.trim())?,
-        number_type: match fields.get(17)?.trim() {
-            "0" => "String",
+        number_type: match fields.get(16)?.trim() {
+            "0" => "Number",
+            "1" => "String",
             _ => return None,
         },
         number_length: parse_exchange_plan_u32(fields.get(18)?)?,
         number_allowed_length: parse_business_process_number_allowed_length(fields)?,
-        check_unique: information_register_bool(fields.get(20)?)?,
+        check_unique: information_register_bool(fields.get(19)?)?,
         standard_attributes: parse_business_process_standard_attributes(
             fields.get(30)?,
             type_index,
             metadata_object_refs,
         )?,
-        autonumbering: information_register_bool(fields.get(21)?)?,
+        autonumbering: information_register_bool(fields.get(20)?)?,
         based_on: parse_business_process_based_on(fields.get(15)?, object_refs)?,
-        number_periodicity: match fields.get(31)?.trim() {
-            "1" => "Nonperiodical",
+        number_periodicity: match fields.get(17)?.trim() {
+            "0" => "Nonperiodical",
+            "1" => "Year",
+            "2" => "Quarter",
+            "3" => "Month",
+            "4" => "Day",
             _ => return None,
         },
         task: parse_owner_optional_reference(fields.get(25)?, object_refs, "Task.")?,
-        create_task_in_privileged_mode: information_register_bool(fields.get(29)?)?,
+        create_task_in_privileged_mode: information_register_bool(fields.get(31)?)?,
         data_lock_fields,
         data_lock_control_mode: parse_business_process_data_lock_control_mode(fields)?,
         include_help_in_contents: information_register_bool(fields.get(26)?)?,
-        full_text_search: register_child_full_text_search_xml(fields.get(42)?.trim())?,
+        full_text_search: register_child_full_text_search_xml(fields.get(29)?.trim())?,
         object_presentation: parse_information_register_owner_localized_value(fields.get(35)?)?,
         extended_object_presentation: parse_information_register_owner_localized_value(
             fields.get(36)?,
@@ -31270,11 +31677,6 @@ fn parse_task_properties_from_text(
         .collect::<BTreeSet<_>>();
     let main_addressing_attribute =
         parse_task_member_reference(fields.get(26)?, object_refs, &addressing_references)?;
-    if addressing.is_none()
-        && (main_addressing_attribute.is_some() || !addressing_attributes.is_empty())
-    {
-        return None;
-    }
 
     let attribute_references = child_attributes
         .iter()
@@ -31330,17 +31732,7 @@ fn parse_task_properties_from_text(
     // which lives at field 24 (see below). Kept as a validated reserved
     // constant rather than invented XML: unknown values fail closed.
     //
-    // Field 20 joins the same reserved-constant treatment: it used to be
-    // read directly as the `NumberAllowedLength` slot, but it is `"1"` on
-    // every native `Task` object traced (`ЗадачаИсполнителя` across three
-    // editions and the synthetic `CorpusTask` fixture alike) regardless of
-    // which `<NumberAllowedLength>` the platform actually writes -- see
-    // `task_number_allowed_length_from_auto_prefix` for the slot that
-    // really carries it. Kept validated rather than dropped, so a future
-    // corpus record where it varies fails closed instead of silently
-    // reusing a stale assumption.
     if fields.get(45)?.trim() != "1"
-        || fields.get(20)?.trim() != "1"
         || !owner_graph::task_reserved_tail_is_zero(&fields)
     {
         return None;
@@ -31391,8 +31783,8 @@ fn parse_task_properties_from_text(
         },
         number_length: parse_exchange_plan_u32(fields.get(19)?)?,
         number_allowed_length: parse_task_number_allowed_length_slot(fields.get(43)?)?.xml_value(),
-        check_unique: information_register_bool(fields.get(21)?)?,
-        autonumbering: information_register_bool(fields.get(23)?)?,
+        check_unique: information_register_bool(fields.get(20)?)?,
+        autonumbering: information_register_bool(fields.get(21)?)?,
         task_number_auto_prefix: task_number_auto_prefix.xml_value(),
         description_length: parse_exchange_plan_u32(fields.get(22)?)?,
         addressing,
@@ -31412,11 +31804,11 @@ fn parse_task_properties_from_text(
             "1" => "AsDescription",
             _ => return None,
         },
-        // No corpus slot varies with EditType across the five cross-edition
-        // captures; it is a fixed structural constant for Task objects, the
-        // same way the encoder validates it (`require_enum_value(..,
-        // "EditType", "InDialog")`) without ever writing a field for it.
-        edit_type: "InDialog",
+        edit_type: match fields.get(23)?.trim() {
+            "0" => "InList",
+            "1" => "InDialog",
+            _ => return None,
+        },
         input_by_string,
         search_string_mode_on_input_by_string,
         full_text_search_on_input_by_string,
@@ -31674,10 +32066,9 @@ fn parse_task_addressing_attributes(
                 metadata_object_refs,
                 form_refs,
             )?;
-            let addressing_dimension = addressing_dimension?;
             if !seen_uuids.insert(child.header.uuid.to_ascii_lowercase())
                 || !seen_names.insert(child.header.name.to_lowercase())
-                || !seen_dimensions.insert(addressing_dimension.to_lowercase())
+                || addressing_dimension.as_ref().is_some_and(|dim| !seen_dimensions.insert(dim.to_lowercase()))
             {
                 return None;
             }
@@ -31768,8 +32159,13 @@ fn parse_task_wrapped_child(
     )?);
 
     let addressing_dimension = if addressing {
-        let uuid = parse_information_register_non_zero_uuid(wrapper.get(3)?)?;
-        Some(resolve_exchange_plan_index_reference(&uuid, object_refs)?)
+        let raw_dim = wrapper.get(3)?.trim();
+        if raw_dim == "00000000-0000-0000-0000-000000000000" {
+            None
+        } else {
+            let uuid = parse_information_register_non_zero_uuid(raw_dim)?;
+            Some(resolve_exchange_plan_index_reference(&uuid, object_refs)?)
+        }
     } else {
         None
     };
@@ -31806,7 +32202,9 @@ fn validate_task_addressing_dimensions(
     attributes: &[TaskAddressingAttribute],
 ) -> bool {
     let Some(addressing) = addressing else {
-        return attributes.is_empty();
+        return attributes
+            .iter()
+            .all(|attribute| attribute.addressing_dimension.is_none());
     };
     let Some(register_name) = addressing.strip_prefix("InformationRegister.") else {
         return false;
@@ -31816,10 +32214,10 @@ fn validate_task_addressing_dimensions(
     }
     let prefix = format!("InformationRegister.{register_name}.Dimension.");
     attributes.iter().all(|attribute| {
-        attribute
-            .addressing_dimension
-            .strip_prefix(&prefix)
-            .is_some_and(|name| !name.is_empty() && !name.contains('.'))
+        attribute.addressing_dimension.as_deref().is_some_and(|dim| {
+            dim.strip_prefix(&prefix)
+                .is_some_and(|name| !name.is_empty() && !name.contains('.'))
+        })
     })
 }
 
@@ -33992,18 +34390,16 @@ fn parse_metadata_child_choice_parameter_links(
             if trimmed.chars().all(|ch| ch.is_ascii_digit()) {
                 break;
             }
-            // A one-member `{0}` segment names no metadata child at all, and
-            // the platform writes the atom back as the data path itself --
-            // the same reading `parse_information_register_data_path` already
-            // gives this segment. `uh`
-            // `DataProcessors/КорректировкиЗначенийПоказателей` stores
-            // `{5006,1,"Отбор.Владелец",1,{0},0}` on its
-            // `ПодразделениеОрганизации` attribute and the platform publishes
-            // `<xr:DataPath xsi:type="xs:string">0</xr:DataPath>`.
-            if split_1c_braced_fields(trimmed, 0)
-                .is_some_and(|segment| segment.len() == 1 && segment[0].trim() == "0")
+            // A one-member signed-integer segment (`{0}`, `{-8}`, ...) names
+            // a standard-attribute code or unnamed target, and the platform
+            // writes the atom back as the data path itself -- matching
+            // `parse_information_register_data_path`.
+            if let Some(atom) = split_1c_braced_fields(trimmed, 0)
+                .filter(|segment| segment.len() == 1)
+                .map(|segment| segment[0].trim())
+                .filter(|atom| atom.parse::<i64>().is_ok())
             {
-                segments.push(ResolvedDataPathSegment::Foreign("0".to_string()));
+                segments.push(ResolvedDataPathSegment::Foreign(atom.to_string()));
                 index += 1;
                 continue;
             }
@@ -36249,6 +36645,7 @@ fn parse_common_command_shortcut_value_with_style(
     let key = match key_code {
         8 => "BackSpace".to_string(),
         13 => "Enter".to_string(),
+        32 => "Space".to_string(),
         48..=57 => char::from_u32(u32::from(key_code))?.to_string(),
         65..=90 => char::from_u32(u32::from(key_code))?.to_string(),
         96..=105 => format!("Num {}", key_code - 96),
@@ -37068,9 +37465,15 @@ fn parse_style_border_value_xml(value: &str) -> Option<String> {
 /// does not hold platform-wide).
 pub(crate) fn style_web_color_name(code: i32) -> Option<&'static str> {
     match code {
+        5 => Some("web:Azure"),
+        88 => Some("web:MediumGreen"),
+        138 => Some("web:Tomato"),
+        124 => Some("web:SandyBrown"),
         6 => Some("web:Beige"),
         8 => Some("web:Black"),
         10 => Some("web:Blue"),
+        12 => Some("web:Brown"),
+        59 => Some("web:Ivory"),
         20 => Some("web:Cream"),
         21 => Some("web:Crimson"),
         26 => Some("web:DarkGray"),
@@ -37078,7 +37481,9 @@ pub(crate) fn style_web_color_name(code: i32) -> Option<&'static str> {
         31 => Some("web:DarkGreen"),
         23 => Some("web:DarkBlue"),
         33 => Some("web:DarkRed"),
+        36 => Some("web:DarkSlateBlue"),
         37 => Some("web:DarkSlateGray"),
+        41 => Some("web:DeepSkyBlue"),
         // Four indexes the style items of the stand attest and this table did
         // not carry. Each is read off the platform's own `<Value>` for the
         // same object: `43` on `do` `StyleItems/ИзбранныйЭлемент` and two more,
@@ -37114,6 +37519,7 @@ pub(crate) fn style_web_color_name(code: i32) -> Option<&'static str> {
         // the platform writes `web:LightSalmon` for it; one unmapped code
         // refuses the whole StyleItem, which is why that object was missing.
         73 => Some("web:LightSalmon"),
+        75 => Some("web:LightSkyBlue"),
         77 => Some("web:LightSlateGray"),
         78 => Some("web:LightSteelBlue"),
         79 => Some("web:LightYellow"),
@@ -37144,6 +37550,7 @@ pub(crate) fn style_web_color_name(code: i32) -> Option<&'static str> {
         143 => Some("web:White"),
         144 => Some("web:WhiteSmoke"),
         145 => Some("web:Yellow"),
+        146 => Some("web:YellowGreen"),
         _ => None,
     }
 }
@@ -37394,6 +37801,20 @@ fn parse_form_metadata_type_pattern(
                 type_index,
                 form_builtin_type_reference,
             )
+            .map(|value_type| match value_type {
+                ConstantValueType::TypeId { type_id } => {
+                    if let Some(reference) =
+                        crate::form_schema::form_attribute_column_builtin_type_reference(&type_id)
+                    {
+                        ConstantValueType::Reference {
+                            reference: reference.to_owned(),
+                        }
+                    } else {
+                        ConstantValueType::TypeId { type_id }
+                    }
+                }
+                other => other,
+            })
             .or_else(|| {
                 let element = split_1c_braced_fields(field, 0)?;
                 let type_id = (element.first()?.trim() == r##""#""## && element.len() >= 2)
@@ -37602,6 +38023,7 @@ pub(super) fn builtin_type_reference(type_id: &str) -> Option<&'static str> {
         "5e268c17-8035-458f-8041-daf9b15d05c9" => Some("cfg:TaskManager"),
         "7612de75-8b10-466a-b235-68572c605d92" => Some("cfg:ChartOfCharacteristicTypesManager"),
         "82faabf3-7f9b-4b2e-b499-98876415f270" => Some("cfg:CatalogManager"),
+        "b63dd3d0-6d1b-4c66-bdb2-b065e282a777" => Some("cfg:ReportManager"),
         "92e7f73f-bd66-4d9e-bc43-bae2acfadfd5" => Some("cfg:DocumentJournalManager"),
         "e61ef7b8-f3e1-4f4b-8ac7-676e90524997" => Some("cfg:CatalogRef"),
         // Same reference family as `cfg:CatalogRef` above.
@@ -37643,6 +38065,7 @@ fn form_builtin_type_reference(type_id: &str) -> Option<&'static str> {
                 .eq_ignore_ascii_case(type_id)
                 .then_some(*reference)
         })
+        .or_else(|| crate::form_schema::form_declared_platform_type_qname(type_id))
         .or_else(|| platform_reference_family_type_reference(type_id))
 }
 
@@ -38819,13 +39242,16 @@ fn format_configuration_source_xml(
             push_optional_root_reference_xml(&mut insert, name, reference.as_ref());
         }
         let segment = policy.default_forms_and_permissions_segment();
-        let mut search_form = String::new();
-        push_optional_root_reference_xml(
-            &mut search_form,
-            "DefaultSearchForm",
-            properties.default_search_form.as_ref(),
-        );
-        insert.push_str(&segment.replacen("\t\t\t<DefaultSearchForm/>\r\n", &search_form, 1));
+        let mut segment = segment.to_string();
+        for (name, reference) in [
+            ("DefaultDynamicListSettingsForm", &properties.default_dynamic_list_settings_form),
+            ("DefaultSearchForm", &properties.default_search_form),
+        ] {
+            let mut field = String::new();
+            push_optional_root_reference_xml(&mut field, name, reference.as_ref());
+            segment = segment.replacen(&format!("\t\t\t<{name}/>\r\n"), &field, 1);
+        }
+        insert.push_str(&segment);
         push_used_mobile_application_functionalities_xml(
             &mut insert,
             &properties.used_mobile_application_functionalities,
@@ -41695,14 +42121,20 @@ fn push_task_addressing_attribute_xml(
         &child.value_types,
         type_set_leaves,
     );
+    let addressing_dimension_xml = match attribute.addressing_dimension.as_deref() {
+        Some(dim) if !dim.is_empty() => format!(
+            "\t\t\t\t\t<AddressingDimension>{}</AddressingDimension>\r\n",
+            escape_xml_element_text(dim)
+        ),
+        _ => "\t\t\t\t\t<AddressingDimension/>\r\n".to_string(),
+    };
     xml.push_str(&format!(
         "\t\t\t\t\t<Indexing>{indexing}</Indexing>\r\n\
-\t\t\t\t\t<AddressingDimension>{}</AddressingDimension>\r\n\
+{addressing_dimension_xml}\
 \t\t\t\t\t<FullTextSearch>{full_text_search}</FullTextSearch>\r\n\
 \t\t\t\t\t<DataHistory>{data_history}</DataHistory>\r\n\
 \t\t\t\t</Properties>\r\n\
 \t\t\t</AddressingAttribute>\r\n",
-        escape_xml_element_text(&attribute.addressing_dimension),
     ));
 }
 
@@ -47088,3 +47520,71 @@ mod tests;
 
 #[cfg(test)]
 mod external_data_source_tests;
+
+#[cfg(test)]
+mod native_flowchart_picture_extension_tests {
+    use super::{
+        flowchart_picture_extension, parse_flowchart_font_tuple, parse_flowchart_item_style,
+        push_flowchart_font_xml,
+    };
+
+    #[test]
+    fn native_flowchart_gif_has_its_own_sidecar_extension() {
+        assert_eq!(flowchart_picture_extension(b"GIF89a"), Some("gif"));
+        assert_eq!(flowchart_picture_extension(b"GIF87a"), Some("gif"));
+        assert_eq!(flowchart_picture_extension(b"BM"), Some("bmp"));
+        assert_eq!(flowchart_picture_extension(b"GIF90a"), None);
+    }
+
+    #[test]
+    fn native_flowchart_automatic_font_preserves_explicit_weight_without_ref() {
+        for (raw, expected) in [
+            ("{7,3,0,1,100}", "<Font kind=\"AutoFont\"/>"),
+            ("{7,3,2,90,1,100}", "<Font height=\"9\" kind=\"AutoFont\"/>"),
+            ("{7,3,4,400,1,100}", "<Font bold=\"false\" kind=\"AutoFont\"/>"),
+            (
+                "{7,3,6,120,700,1,100}",
+                "<Font height=\"12\" bold=\"true\" kind=\"AutoFont\"/>",
+            ),
+        ] {
+            let mut xml = String::new();
+            push_flowchart_font_xml(&mut xml, &parse_flowchart_font_tuple(raw).unwrap());
+            assert_eq!(xml.trim(), expected);
+        }
+        assert!(parse_flowchart_font_tuple("{7,3,8,1,1,100}").is_none());
+        assert!(parse_flowchart_font_tuple("{7,3,2,90,1,200}").is_none());
+        let wide = parse_flowchart_font_tuple("{8,3,4,400,1,100}").unwrap();
+        assert_eq!(wide.bold, Some(false));
+        assert!(parse_flowchart_font_tuple("{8,3,8,1,1,100}").is_none());
+    }
+
+    #[test]
+    fn native_flowchart_group_number_does_not_consume_the_next_slot() {
+        let decode = |group, tail| {
+            parse_flowchart_item_style(
+                &format!("{{7,{{3,4,{{0}}}},{{3,4,{{0}}}},{{3,4,{{0}}}},{{7,3,0,1,100}},{{1,0}},1,1,1,9,0,0,{group},{tail}}}"),
+                &std::collections::BTreeMap::new(),
+            )
+        };
+        assert_eq!(decode(0, 0).unwrap().group_number, 0);
+        assert_eq!(decode(7, 0).unwrap().group_number, 7);
+        assert!(decode(-1, 0).is_none());
+        assert!(decode(7, 1).is_none());
+    }
+
+    #[test]
+    fn native_flowchart_windows_font_face_name_is_optional() {
+        let g = "{7,1,62,{0},200,700,0,0,0,1,100}";
+        let a = "{7,1,63,{0},200,700,0,0,0,\"Arial\",1,100}";
+        let t = "{7,1,63,{0},200,700,0,0,0,\"Tahoma\",1,100}";
+        assert_eq!(parse_flowchart_font_tuple(g).unwrap().face_name, None);
+        let mut xml = String::new();
+        push_flowchart_font_xml(&mut xml, &parse_flowchart_font_tuple(a).unwrap());
+        assert!(xml.contains(" ref=\"sys:DefaultGUIFont\" faceName=\"Arial\" height=\"20\""));
+        assert_eq!(
+            parse_flowchart_font_tuple(t).unwrap().face_name.as_deref(),
+            Some("Tahoma"),
+        );
+        assert!(parse_flowchart_font_tuple("{7,1,63,{0},200,700,0,0,0,1,100}").is_none());
+    }
+}

@@ -107,7 +107,7 @@ pub(crate) fn decode_inflated_compatible_mxl(plain: &[u8]) -> Result<MxlBody, Mx
     decode_plain(plain.to_vec(), false, true)
 }
 
-fn decode_strict(blob: &[u8]) -> Result<MxlBody, MxlCodecError> {
+pub(super) fn decode_strict(blob: &[u8]) -> Result<MxlBody, MxlCodecError> {
     decode(blob, true)
 }
 
@@ -150,13 +150,14 @@ fn decode_plain(
         })?
     };
 
-    // Only the root's first four and last six fields are read below, so the
+    // Only the root's first four and last seven fields are read below, so the
     // body is checked the way the full parse checks it without building the
-    // tree of the rest.
+    // tree of the rest (ordinary trailer is 6 scalars; an adopted extension
+    // `<baseSheet>` trailer is 7 fields `[0, 1, <base>, 1, 0, 0, 0]`).
     let native = if strict {
-        outline(&plain[MOXCEL_HEADER.len()..], 4, 6)?
+        outline(&plain[MOXCEL_HEADER.len()..], 4, 7)?
     } else {
-        outline_without_bom(&plain[body_start..], 4, 6)?
+        outline_without_bom(&plain[body_start..], 4, 7)?
     };
     let Some(field_count) = native.len else {
         return Err(NativeError::Shape {
@@ -217,13 +218,39 @@ fn decode_plain(
         // БСП) opens `{8,1,12,`: the third member is a constant of the
         // format, not a column count.
         exact_token(&fields[2], "12", "MOXCEL root revision")?;
-        // The platform closes every body with the same six scalars: all 14 046
-        // ERP УХ and 61 БСП stored spreadsheet rows end `…,0,0,1,0,0,0}`.
-        let tail = Some(native.tail.as_slice())
-            .filter(|tail| tail.len() == 6)
-            .ok_or_else(|| MxlCodecError::InvalidShape("MOXCEL root has no trailer".to_string()))?;
-        for (field, expected) in tail.iter().zip(["0", "0", "1", "0", "0", "0"]) {
-            exact_token(field, expected, "MOXCEL trailer")?;
+        // The platform closes every ordinary body with six scalars
+        // `…,0,0,1,0,0,0}`, and an adopted extension `<baseSheet>` body with
+        // seven fields `…,0,1,<base_sheet>,1,0,0,0}`.
+        let tail = native.tail.as_slice();
+        if tail.len() < 6 {
+            return Err(MxlCodecError::InvalidShape(
+                "MOXCEL root has no trailer".to_string(),
+            ));
+        }
+        let is_adopted_merge_tail = tail.len() == 7
+            && tail[0].as_token() == Some("0")
+            && tail[1].as_token() == Some("1")
+            && tail[3].as_token() == Some("1")
+            && tail[4].as_token() == Some("0")
+            && tail[5].as_token() == Some("0")
+            && tail[6].as_token() == Some("0")
+            && required_list(&tail[2], "MOXCEL baseSheet").is_ok_and(|base| {
+                base.len() >= 10
+                    && base[0].as_token() == Some("8")
+                    && base[1].as_token() == Some("1")
+                    && base[2].as_token() == Some("12")
+                    && base[base.len() - 6..]
+                        .iter()
+                        .zip(["0", "0", "1", "0", "0", "0"])
+                        .all(|(field, expected)| field.as_token() == Some(expected))
+            });
+        if !is_adopted_merge_tail {
+            for (field, expected) in tail[tail.len() - 6..]
+                .iter()
+                .zip(["0", "0", "1", "0", "0", "0"])
+            {
+                exact_token(field, expected, "MOXCEL trailer")?;
+            }
         }
     }
 

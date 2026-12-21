@@ -79,8 +79,11 @@ const CONFIGURATION_COMMAND_INTERFACE_UUID: &str = "00000000-0000-0000-0000-0000
 /// `scratchpad/evidence-batch/session12`): each has `root`/`version`/`versions`
 /// as their own top-level storage records (verified via `cf inspect`), but the
 /// `versions` element's own parsed pairs are exclusively per-object uuid keys,
-/// never those three names -- and states its count exactly, which a CF
-/// reader still checks.
+/// never those three names. A saved V76 import can keep valid uncounted
+/// trailing pairs (the Configuration in native-matrix-01; 36 physical
+/// UUID rows in the independent native .1343 БИТ.Строительство CF). The 2.21 exporter
+/// validates the whole physical inventory before projecting the native
+/// counted prefix into ConfigDumpInfo.xml.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum VersionsBlobOrigin {
     MssqlConfigTable,
@@ -133,6 +136,8 @@ struct ConfigDumpChildMetadata {
 
 pub(super) struct ConfigDumpInfoInventory<'a> {
     pub(super) file_names: &'a BTreeSet<String>,
+    /// Physically present rows an explicitly declared root does not publish.
+    pub(super) unpublished_storage_rows: Option<&'a BTreeMap<String, String>>,
     pub(super) metadata_texts: &'a [MetadataTextRow],
     pub(super) object_refs: &'a BTreeMap<String, String>,
     pub(super) form_refs: &'a BTreeMap<String, FormSourceReference>,
@@ -174,11 +179,40 @@ pub(super) fn write_config_dump_info(
     partial_inventory_policy: ConfigDumpInfoPartialInventoryPolicy,
     inventory: ConfigDumpInfoInventory<'_>,
 ) -> Result<bool> {
-    let versions = without_unstored_nil_versions(
-        parse_versions_blob(versions_blob, versions_blob_origin)?,
+    let allow_v76_staged_tail = versions_blob_origin == VersionsBlobOrigin::CfStorageImage
+        && source_version == InfobaseConfigSourceVersion::V2_21;
+    let mut versions = without_unstored_nil_versions(
+        parse_versions_blob_with_staged_v76_tail(
+            versions_blob,
+            versions_blob_origin,
+            allow_v76_staged_tail,
+        )?,
         inventory.file_names,
     );
+    if versions_blob_origin == VersionsBlobOrigin::CfStorageImage {
+        remove_stale_cf_generations(&mut versions, inventory.file_names, inventory.metadata_texts);
+    }
     validate_versions_inventory(&versions, inventory.file_names, versions_blob_origin)?;
+    if versions_blob_origin == VersionsBlobOrigin::CfStorageImage {
+        let tails = || versions.iter().filter(|v| !v.counted);
+        // .1343 writes full valid UUID[.part] rows held in the archive, but
+        // omits uncounted ones from native ConfigDumpInfo. The lexical
+        // parser does not grant this exception to a different root schema.
+        let fully_matched_v76 = tails().next().is_some()
+            && allow_v76_staged_tail
+            && tails().all(|row| is_staged_v76_physical_name(&row.id))
+            && has_configuration_root(inventory.metadata_texts, &["76"]);
+        if !fully_matched_v76 {
+            for tail in tails() {
+                ensure_native_configuration_tail(tail, &inventory)?;
+            }
+        }
+        // Validate the actual CF and its full versions blob first. Only the
+        // subsequent published XML projection omits these proved physical rows.
+        if let Some(unpublished) = inventory.unpublished_storage_rows {
+            versions.retain(|entry| !unpublished.contains_key(&entry.id));
+        }
+    }
     write_config_dump_info_entries(
         output,
         output_dir,
@@ -187,6 +221,75 @@ pub(super) fn write_config_dump_info(
         partial_inventory_policy,
         inventory,
     )
+}
+
+/// On both 8.3.27 and 8.5.1 the stock exporter drops a counted,
+/// standalone UUID with no physical owner, child rows or metadata references.
+/// This is not permission to lose the stamp of a stored row, an uncounted
+/// version, or an asset: the inventory equality check still follows.
+fn remove_stale_cf_generations(
+    versions: &mut Vec<ConfigVersionEntry>,
+    file_names: &BTreeSet<String>,
+    metadata_texts: &[MetadataTextRow],
+) {
+    let mut stale: BTreeSet<_> = versions.iter()
+        .filter(|entry| !file_names.contains(&entry.id))
+        .filter(|entry| entry.counted && entry.id.len() == 36 && Uuid::parse_str(&entry.id).is_ok())
+        .map(|entry| entry.id.to_ascii_lowercase()).collect();
+    if stale.is_empty() || !has_configuration_root(metadata_texts, &["68", "76"]) {
+        return;
+    }
+    for row in metadata_texts {
+        // The text audit can include the service rows themselves. A key
+        // mentioned in `versions` is not a reference from an object.
+        if MANIFEST_SERVICE_NAMES.contains(&row.file_name.as_str()) {
+            continue;
+        }
+        for token in row.text.split(|c: char| !c.is_ascii_hexdigit() && c != '-') {
+            if token.len() == 36 {
+                stale.remove(&token.to_ascii_lowercase());
+            }
+        }
+        if stale.is_empty() {
+            return;
+        }
+    }
+    for name in file_names {
+        let owner = name.split('.').next().unwrap_or_default();
+        stale.remove(&owner.to_ascii_lowercase());
+    }
+    versions.retain(|entry| !stale.contains(&entry.id.to_ascii_lowercase()));
+}
+
+/// Match both the self-referencing root UUID and the wire schema.
+fn has_configuration_root(metadata_texts: &[MetadataTextRow], revisions: &[&str]) -> bool {
+    metadata_texts.iter().any(|row| {
+        row.text.trim_start_matches('\u{feff}').starts_with("{2,")
+            && crate::metadata_model::brace::parse_row(row.text.as_bytes()).is_ok_and(|record| {
+                record.at(&[1, 0]).and_then(|v| v.as_atom()).is_some_and(|id| {
+                    id.eq_ignore_ascii_case(&row.file_name)
+                })
+                    && record.at(&[3, 0]).and_then(|v| v.as_atom()) == Some("9cd510cd-abfc-11d4-9434-004095e12fc7")
+                    && record.at(&[3, 1, 1, 0]).and_then(|v| v.as_atom())
+                        .is_some_and(|revision| revisions.contains(&revision))
+            })
+    })
+}
+
+fn ensure_native_configuration_tail(tail: &ConfigVersionEntry, inventory: &ConfigDumpInfoInventory<'_>) -> Result<()> {
+    // This exception is not a general permission to drop the last object.
+    // The only witnessed CF tail is the V76 Configuration itself.
+    let matched = inventory.metadata_texts.iter().any(|row| {
+        row.file_name.eq_ignore_ascii_case(&tail.id)
+            && crate::metadata_model::brace::parse_row(row.text.as_bytes()).is_ok_and(|record| {
+                record.at(&[1, 0]).and_then(|v| v.as_atom()).is_some_and(|id| id.eq_ignore_ascii_case(&tail.id))
+                    && record.at(&[3, 1, 1, 0]).and_then(|v| v.as_atom()) == Some("76")
+            })
+    });
+    if !matched {
+        bail!("unrecognized uncounted CF versions tail: {}", tail.id);
+    }
+    Ok(())
 }
 
 /// `ConfigDumpInfo.xml` of an extension: the entries are the CAS rows, stamped
@@ -350,9 +453,8 @@ fn write_config_dump_info_entries(
     let mut unresolved_top_routes = Vec::<String>::new();
     for entry in versions {
         // The platform lists the first `count` pairs of the row and no more
-        // (see [`VersionsBlobOrigin`]): what lies beyond it -- the last entries
-        // of a row a native import staged, at most a few, which may be a whole
-        // object -- is left out with its children. Its files are written all
+        // (see [`VersionsBlobOrigin`]): what lies beyond it in a native
+        // staged row is left out with its children. Its files are written all
         // the same.
         if !entry.counted {
             children_by_owner.remove(&entry.id);
@@ -482,6 +584,30 @@ pub(super) fn current_config_versions(
 }
 
 fn parse_versions_blob(blob: &[u8], origin: VersionsBlobOrigin) -> Result<Vec<ConfigVersionEntry>> {
+    parse_versions_blob_with_staged_v76_tail(blob, origin, false)
+}
+
+/// Physical native CF object names and their numeric parts, not paths or
+/// arbitrary service keys. All names are independently reconciled against
+/// the native storage inventory before the XML omits the uncounted tail.
+fn is_staged_v76_physical_name(name: &str) -> bool {
+    let (uuid, part) = name
+        .split_once('.')
+        .map_or((name, None), |(uuid, part)| (uuid, Some(part)));
+    uuid.len() == 36
+        && Uuid::parse_str(uuid).is_ok()
+        && part.is_none_or(|part| {
+            !part.is_empty()
+                && part.bytes().all(|byte| byte.is_ascii_digit())
+                && part.parse::<u32>().is_ok()
+        })
+}
+
+fn parse_versions_blob_with_staged_v76_tail(
+    blob: &[u8],
+    origin: VersionsBlobOrigin,
+    allow_staged_v76_tail: bool,
+) -> Result<Vec<ConfigVersionEntry>> {
     let plain = inflate_raw_deflate(blob).context("failed to inflate Config versions row")?;
     let text = std::str::from_utf8(&plain).context("Config versions row is not valid UTF-8")?;
     let text = text.trim_start_matches('\u{feff}');
@@ -505,7 +631,22 @@ fn parse_versions_blob(blob: &[u8], origin: VersionsBlobOrigin) -> Result<Vec<Co
                     .ok_or_else(|| anyhow!("Config versions pair count overflows"))?,
             )
             .ok_or_else(|| anyhow!("Config versions field count overflows"))?;
-        if fields.len() != expected_fields {
+        let staged_tail = count > 0
+            && expected_fields.checked_add(2) == Some(fields.len())
+            && fields[2].trim() == "\"\""
+            && parse_1c_quoted_string(fields[expected_fields].trim())
+                .is_some_and(|id| Uuid::parse_str(&id).is_ok());
+        let staged_v76_rows = allow_staged_v76_tail
+            && count > 0
+            && fields.len() > expected_fields
+            && fields.len() % 2 == 0
+            && fields[2].trim() == "\"\""
+            && fields[expected_fields..].chunks_exact(2).all(|pair| {
+                parse_1c_quoted_string(pair[0].trim())
+                    .is_some_and(|name| is_staged_v76_physical_name(&name))
+                    && Uuid::parse_str(pair[1].trim()).is_ok_and(|stamp| !stamp.is_nil())
+            });
+        if fields.len() != expected_fields && !staged_tail && !staged_v76_rows {
             bail!(
                 "Config versions row declares {count} pairs but contains {} fields",
                 fields.len()
@@ -532,13 +673,19 @@ fn parse_versions_blob(blob: &[u8], origin: VersionsBlobOrigin) -> Result<Vec<Co
         let version = Uuid::parse_str(version_text)
             .with_context(|| format!("Config versions entry {name:?} has invalid UUID"))?;
         if name.is_empty() {
-            if pair_index != 0 || generation_seen {
-                bail!("Config versions generation entry is not the first pair");
+            // The physical CF inventory is unordered. Native 8.3.27.2490
+            // puts the single generation pair first, last or in the middle.
+            // Admit the latter only in a complete CF inventory, not in an
+            // ambiguous prefix plus a staged tail or a database-origin row.
+            let complete_cf = origin == VersionsBlobOrigin::CfStorageImage
+                && (fields.len() - 2) / 2 == count;
+            if generation_seen || (pair_index != 0 && !complete_cf) {
+                bail!("Config versions generation entry is misplaced or duplicated");
             }
             generation_seen = true;
             continue;
         }
-        // The generation entry is the first of the `count` pairs.
+        // Only the declared prefix contributes to ConfigDumpInfo.xml.
         if named
             .insert(name.clone(), (version, pair_index < count))
             .is_some()
@@ -1107,6 +1254,61 @@ mod tests {
     use super::*;
 
     #[test]
+    fn complete_cf_generation_can_be_anywhere_but_only_once() {
+        let id = "00000000-0000-0000-0000-000000000001";
+        let parse = |names: &[&str]| {
+            let mut row = format!("{{1,{}", names.len());
+            for name in names {
+                row.push_str(&format!(",\"{name}\",{id}"));
+            }
+            row.push('}');
+            parse_versions_blob(&crate::module_blob::deflate_raw(row.as_bytes()).unwrap(),
+                VersionsBlobOrigin::CfStorageImage)
+        };
+        assert_eq!(parse(&["one", "two", ""]).unwrap().len(), 2);
+        assert_eq!(parse(&["one", "", "two"]).unwrap().len(), 2);
+        assert!(parse(&["", "one", ""]).is_err());
+        assert!(parse(&["one", "two"]).is_err());
+    }
+
+    #[test]
+    fn stock_cf_ignores_only_unreferenced_counted_generation_without_owner() {
+        let owner = "acd488c8-81fe-4860-9d62-2a108f3abd15";
+        let absent = "38a0c73f-d573-4d54-a76c-37bc0ccf0552";
+        for (schema, referenced, child, counted, expected) in [
+            ("68", false, false, true, 0),
+            ("76", false, false, true, 0),
+            ("67", false, false, true, 1),
+            ("68", true, false, true, 1),
+            ("68", false, true, true, 1),
+            ("68", false, false, false, 1),
+        ] {
+            let uid = if referenced { absent } else { owner };
+            let root = MetadataTextRow {
+                file_name: owner.into(),
+                text: format!(
+                    "{{2,{{{owner}}},7,{{9cd510cd-abfc-11d4-9434-004095e12fc7,{{1,{{{schema},{uid}}}}}}}}}"
+                ),
+                object_code: None,
+                header: None,
+                kind: None,
+                folder: None,
+            };
+            let mut versions = vec![ConfigVersionEntry {
+                id: absent.into(),
+                version: config_version(Uuid::from_u128(2)),
+                counted,
+            }];
+            let mut names = BTreeSet::from([owner.to_owned()]);
+            if child {
+                names.insert(format!("{absent}.0"));
+            }
+            remove_stale_cf_generations(&mut versions, &names, &[root]);
+            assert_eq!(versions.len(), expected, "schema {schema}");
+        }
+    }
+
+    #[test]
     fn dynamic_update_service_marker_is_not_an_object_inventory_entry() {
         let versions = vec![ConfigVersionEntry {
             id: "object.0".to_owned(),
@@ -1253,6 +1455,34 @@ mod tests {
             unlisted_entries(&row, ["kept", "removed", "root", "versions"]).unwrap(),
             BTreeSet::from(["removed".to_owned()])
         );
+    }
+
+    #[test]
+    fn v76_staged_tail_allows_only_reconciled_physical_uuid_shape() {
+        let one = "49c0a8e2-a592-432e-ae6b-fb46ba32b820";
+        let two = "c4b62032-6205-4402-a105-f9bf1863602f.0";
+        let stamp = "00000000-0000-0000-0000-000000000001";
+        let row = |part: &str| {
+            let s = format!("{{1,1,\"\",{stamp},\"{one}\",{stamp},\"{part}\",{stamp}}}");
+            crate::module_blob::deflate_raw(s.as_bytes()).unwrap()
+        };
+        let entries = parse_versions_blob_with_staged_v76_tail(
+            &row(two), VersionsBlobOrigin::CfStorageImage, true,
+        ).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert!(entries.iter().all(|v| !v.counted));
+        let names = [one, two, "root", "version", "versions"].into_iter()
+            .map(str::to_owned).collect::<BTreeSet<_>>();
+        assert!(validate_versions_inventory(&entries, &names, VersionsBlobOrigin::CfStorageImage).is_ok());
+        let mut absent = names;
+        absent.remove(two);
+        assert!(validate_versions_inventory(&entries, &absent, VersionsBlobOrigin::CfStorageImage).is_err());
+        assert!(parse_versions_blob(&row(two), VersionsBlobOrigin::CfStorageImage).is_err());
+        for r in [one, "not-a-native-id", "c4b62032-6205-4402-a105-f9bf1863602f.zz"] {
+            assert!(parse_versions_blob_with_staged_v76_tail(
+                &row(r), VersionsBlobOrigin::CfStorageImage, true,
+            ).is_err());
+        }
     }
 
     #[test]

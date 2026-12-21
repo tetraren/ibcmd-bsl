@@ -502,6 +502,9 @@ impl Resolver<'_> {
         if name == "0" {
             return Ok(CommandReference::Empty);
         }
+        if name == "100" {
+            return Ok(CommandReference::Bare100);
+        }
         if let Some((code, uuid)) = name.split_once(':')
             && !code.is_empty()
             && code.bytes().all(|byte| byte.is_ascii_digit())
@@ -520,9 +523,22 @@ impl Resolver<'_> {
                 0,
                 self.nested_command(name, class, owner, command)?,
             )),
+            ["ExternalDataSource", owner, "Table", table, "StandardCommand", standard] => {
+                let code = standard_command_code("ExternalDataSourceTable", standard)?;
+                Ok(CommandReference::resolved(code, self.eds_table_command_owner(name, owner, table)?))
+            }
             [class, owner, "StandardCommand", standard] => {
                 self.source(name)?;
                 let code = standard_command_code(class, standard)?;
+                if *class == "ExchangePlan" {
+                    use crate::metadata_model::xml::MetadataXml;
+                    let source = self.source(name)?;
+                    let path = source.source_root.join("ExchangePlans").join(format!("{owner}.xml"));
+                    let descriptor = MetadataXml::parse(&source.read_source(&path)?)?;
+                    let properties = descriptor.object()?.child("Properties");
+                    let use_standard_commands = properties.and_then(|props| props.child_text("UseStandardCommands"));
+                    ensure!(matches!(use_standard_commands, None | Some("true")), "`{name}` names a plan without standard commands");
+                }
                 let owner = self
                     .object(&format!("{class}.{owner}"))
                     .with_context(|| format!("the command `{name}`"))?;
@@ -530,6 +546,26 @@ impl Resolver<'_> {
             }
             _ => bail!("the writer cannot name the command `{name}`"),
         }
+    }
+
+    /// The table's own UUID is the OpenList target, not its parent's UUID or
+    /// a synthesized object name. Verify the parent declares this table.
+    fn eds_table_command_owner(&self, name: &str, owner: &str, table: &str) -> Result<ObjectUuid> {
+        use crate::metadata_model::xml::MetadataXml;
+        let source = self.source(name)?;
+        let folder = source.source_root.join("ExternalDataSources");
+        let parent = MetadataXml::parse(&source.read_source(&folder.join(format!("{owner}.xml")))?)?;
+        let parent = parent.object()?;
+        ensure!(parent.name == "ExternalDataSource" && parent.path(&["Properties", "Name"]).map(|n| n.text.as_str()) == Some(owner), "wrong table owner for `{name}`");
+        let listed = parent.child("ChildObjects").into_iter().flat_map(|children| children.children_named("Table"));
+        ensure!(listed.filter(|child| child.text == table).count() == 1, "`{name}` is not a uniquely declared table");
+        let child_path = folder.join(owner).join("Tables").join(format!("{table}.xml"));
+        let child = MetadataXml::parse(&source.read_source(&child_path)?)?;
+        let child = child.object()?;
+        ensure!(child.name == "Table" && child.path(&["Properties", "Name"]).map(|n| n.text.as_str()) == Some(table), "wrong table declaration for `{name}`");
+        ensure!(child.path(&["Properties", "UseStandardCommands"]).map(|n| n.text.trim()) == Some("true"), "`{name}` names a table without standard commands");
+        let uuid = child.attr("uuid").ok_or_else(|| anyhow!("missing table UUID for `{name}`"))?;
+        ObjectUuid::parse(uuid).map_err(|_| anyhow!("malformed table UUID for `{name}`"))
     }
 
     fn command_group(&self, name: &str) -> Result<ObjectUuid> {
@@ -1064,8 +1100,17 @@ fn client_application_panel(panel: &Node) -> Result<ClientApplicationNode> {
     let text = uuid.leaf()?.trim();
     let uuid =
         parse_raw_uuid(text).ok_or_else(|| anyhow!("<panel> uuid `{text}` is not a uuid"))?;
+    let height = match children.optional("height") {
+        Some(height) => {
+            height.only_attributes(&[])?;
+            let text = height.leaf()?.trim();
+            text.parse::<u32>()
+                .map_err(|_| anyhow!("<panel> height `{text}` is not a non-negative integer"))?
+        }
+        None => 0,
+    };
     children.finish()?;
-    Ok(ClientApplicationNode::Panel { id, uuid })
+    Ok(ClientApplicationNode::Panel { id, uuid, height })
 }
 
 // ---------------------------------------------------------------------------
@@ -1277,5 +1322,37 @@ mod tests {
                 .is_err()
         );
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn writes_client_application_interface_panel_height() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<ClientApplicationInterface xmlns="http://v8.1c.ru/8.2/managed-application/core" xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:type="InterfaceLayouter">
+	<top>
+		<group id="f58b0d86-b5f6-464a-b1c0-255d0a0013df">
+			<group>
+				<panel id="3d626a13-6b82-4d60-be8f-57f1bd3f8968">
+					<uuid>8e10648b-f52d-4ec2-b4dd-87de33778d95</uuid>
+				</panel>
+			</group>
+			<group>
+				<panel id="37ced796-d124-4da4-a6a0-55f2e3b26fd7">
+					<uuid>cbab57f2-a0f3-4f0a-89ea-4cb19570ab75</uuid>
+					<height>1</height>
+				</panel>
+			</group>
+		</group>
+	</top>
+	<panelDef id="cbab57f2-a0f3-4f0a-89ea-4cb19570ab75"/>
+</ClientApplicationInterface>"#;
+        let plain = interface_asset_plaintext(
+            InterfaceAssetSource::ClientApplicationInterface,
+            xml.as_bytes(),
+            None,
+        )
+        .unwrap();
+        let text = String::from_utf8(plain).unwrap();
+        assert!(text.contains("{0,3d626a13-6b82-4d60-be8f-57f1bd3f8968,8e10648b-f52d-4ec2-b4dd-87de33778d95,2,0}"));
+        assert!(text.contains("{0,37ced796-d124-4da4-a6a0-55f2e3b26fd7,cbab57f2-a0f3-4f0a-89ea-4cb19570ab75,2,1}"));
     }
 }

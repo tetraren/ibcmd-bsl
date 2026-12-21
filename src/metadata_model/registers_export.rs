@@ -9,13 +9,13 @@
 
 use std::collections::HashMap;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{anyhow, bail, Context, Result};
 
 use super::{
     ACCOUNTING_ATTRIBUTES, ACCOUNTING_COMMANDS, ACCOUNTING_DIMENSIONS, ACCOUNTING_FORMS,
     ACCOUNTING_RESOURCES, ACCUM_ATTRIBUTES, ACCUM_COMMANDS, ACCUM_DIMENSIONS, ACCUM_FORMS,
-    ACCUM_RESOURCES, CALC_ATTRIBUTES, CALC_COMMANDS, CALC_DIMENSIONS, CALC_FORMS,
-    CALC_RECALCULATIONS, CALC_RESOURCES, CALCULATION_REGISTER_PERIODICITY, EXT_DIMENSION,
+    ACCUM_RESOURCES, CALCULATION_REGISTER_PERIODICITY, CALC_ATTRIBUTES, CALC_COMMANDS,
+    CALC_DIMENSIONS, CALC_FORMS, CALC_RECALCULATIONS, CALC_RESOURCES, EXT_DIMENSION,
     EXT_DIMENSION_TYPE, IR_ATTRIBUTES, IR_COMMANDS, IR_DIMENSIONS, IR_FORMS, IR_RESOURCES,
     JOURNAL_COLUMNS, JOURNAL_COMMANDS, JOURNAL_FORMS, RECALCULATION_DIMENSIONS,
     SEQUENCE_DIMENSIONS, TEMPLATES,
@@ -27,12 +27,12 @@ use super::{
 };
 use crate::metadata_model::brace::Brace;
 use crate::metadata_model::export::values::{
-    Header, Owner, attribute_header, attribute_properties, bool_text, code_text, header,
-    header_elements, localized_element, reference_name, standard_attribute_codes,
-    standard_attribute_elements, type_element,
+    attribute_header, attribute_properties, bool_text, code_text, header, header_elements,
+    localized_element, reference_name, standard_attribute_codes, standard_attribute_elements,
+    type_element, Header, Owner,
 };
 use crate::metadata_model::export::{
-    Build, ExportContext, GeneratedTypeName, ObjectNames, atom, el, item, leaf, list, number, short,
+    atom, el, item, leaf, list, number, short, Build, ExportContext, GeneratedTypeName, ObjectNames,
 };
 use crate::metadata_model::objects::parts::Compat;
 use crate::metadata_model::standard_pictures::standard_picture_name;
@@ -204,12 +204,21 @@ fn standard_attributes(
         if let [number_node, class] = marker {
             let position = number(number_node)?;
             let (names, class_code): (&[&'static str], i64) = match atom(class)? {
-                EXT_DIMENSION => (&["ExtDimension1", "ExtDimension2", "ExtDimension3"], 1000),
+                EXT_DIMENSION => (
+                    &[
+                        "ExtDimension1",
+                        "ExtDimension2",
+                        "ExtDimension3",
+                        "ExtDimension4",
+                    ],
+                    1000,
+                ),
                 EXT_DIMENSION_TYPE => (
                     &[
                         "ExtDimensionType1",
                         "ExtDimensionType2",
                         "ExtDimensionType3",
+                        "ExtDimensionType4",
                     ],
                     2000,
                 ),
@@ -516,6 +525,24 @@ pub(crate) fn decode(kind: &str, row: &Brace, context: &ExportContext) -> Result
     .with_context(|| format!("{kind} row"))
 }
 
+/// The `<UseStandardCommands>` flag read from the register owner record using
+/// the same typed `Row` and `wrapped_header` layout as full metadata export.
+pub(crate) fn use_standard_commands(kind: &str, row: &Brace) -> Option<bool> {
+    let row = Row::new(row).ok()?;
+    let slot = match kind {
+        "InformationRegister" => {
+            wrapped_header(row.slot(15).ok()?).ok()?;
+            row.slot(21).ok()?
+        }
+        "AccumulationRegister" => {
+            wrapped_header(row.slot(13).ok()?).ok()?;
+            row.slot(16).ok()?
+        }
+        _ => return None,
+    };
+    Some(bool_text(slot).ok()? == "true")
+}
+
 /// `<Kind uuid=..>` with its InternalInfo, Properties and ChildObjects.
 fn object(
     kind: &str,
@@ -568,14 +595,19 @@ fn information_register(row: &Brace, context: &ExportContext) -> Result<Element>
     if let Some(block) = standard_attributes(row.slot(26)?, owner, context)? {
         properties.children.push(block);
     }
+    let periodicity = code_text(row.slot(18)?, INFORMATION_REGISTER_PERIODICITY)?;
+    let write_mode = code_text(row.slot(19)?, WRITE_MODE)?;
+    // Validate the stored bit even when the native XML suppresses its value.
+    let filter = bool_text(row.slot(23)?)?;
+    let effective = if periodicity == "Nonperiodical" || write_mode == "RecorderSubordinate" {
+        "false"
+    } else {
+        filter
+    };
     let properties = properties
-        .child(code(
-            "InformationRegisterPeriodicity",
-            row.slot(18)?,
-            INFORMATION_REGISTER_PERIODICITY,
-        )?)
-        .child(code("WriteMode", row.slot(19)?, WRITE_MODE)?)
-        .child(flag("MainFilterOnPeriod", row.slot(23)?)?)
+        .child(leaf("InformationRegisterPeriodicity", periodicity))
+        .child(leaf("WriteMode", write_mode))
+        .child(leaf("MainFilterOnPeriod", effective))
         .child(flag("IncludeHelpInContents", row.slot(22)?)?)
         .child(code(
             "DataLockControlMode",
@@ -1346,7 +1378,7 @@ pub(crate) fn names(kind: &str, row: &Brace) -> Result<ObjectNames> {
                     let record = list(item(list(stored)?, 0)?)?;
                     header(item(list(item(record, 1)?)?, 1)?)?
                 }
-                _ => attribute_header(item(list(item(list(stored)?, 0)?)?, 1)?)?,
+                _ => crate::metadata_model::attribute::export::attribute_header_for_index(item(list(item(list(stored)?, 0)?)?, 1)?)?,
             };
             out.children
                 .push((format!("{full_name}.{tag}.{}", child.name), child.uuid));

@@ -138,6 +138,21 @@ const FORM_COLUMN_BUILTIN_TYPE_REFERENCES: &[(&str, &str)] = &[
     ),
 ];
 
+/// Declared form scalar/column QNames with paired .2490/.1343 Pattern
+/// records. This table is shared by the writer and the form reader.
+const MEASURED_FORM_DECLARED_TYPES: &[(&str, &str)] = &[
+    ("ent:AccountType", crate::metadata_model::types::ACCOUNT_TYPE_TYPE),
+    ("v8ui:SizeChangeMode", "7a0135c7-5b77-4de2-839e-25c5e63a2142"),
+];
+
+pub(crate) fn form_declared_platform_type_id(qname: &str) -> Option<&'static str> {
+    MEASURED_FORM_DECLARED_TYPES.iter().find_map(|(name, id)| (*name == qname).then_some(*id))
+}
+
+pub(crate) fn form_declared_platform_type_qname(type_id: &str) -> Option<&'static str> {
+    MEASURED_FORM_DECLARED_TYPES.iter().find_map(|(name, id)| id.eq_ignore_ascii_case(type_id).then_some(*name))
+}
+
 pub(crate) fn form_attribute_column_builtin_type_reference(type_id: &str) -> Option<&'static str> {
     FORM_COLUMN_BUILTIN_TYPE_REFERENCES
         .iter()
@@ -177,6 +192,11 @@ pub(crate) fn form_attribute_column_builtin_type_reference(type_id: &str) -> Opt
 //   spells the same three ordinals and the platform writes the same three
 //   members.  No other configuration of the eight writes a design-time
 //   platform value at all.
+//
+// An additional paired .2490/.1343 corpus shows the DCS comparison members
+// Less through GreaterOrEqual and an independent enterprise ComparisonType
+// with a different GUID and ordinal table. A small native control with
+// reordered values confirms both tables and an adjacent string list.
 const FORM_DESIGN_TIME_PLATFORM_VALUE_TYPES: &[(&str, &str, &[(&str, &str)])] = &[
     (
         "dcbf2698-3c1f-4a22-997f-48070ae9bd64",
@@ -184,6 +204,10 @@ const FORM_DESIGN_TIME_PLATFORM_VALUE_TYPES: &[(&str, &str, &[(&str, &str)])] = 
         &[
             ("0", "Equal"),
             ("1", "NotEqual"),
+            ("2", "Less"),
+            ("3", "LessOrEqual"),
+            ("4", "Greater"),
+            ("5", "GreaterOrEqual"),
             ("7", "InList"),
             ("8", "InListByHierarchy"),
             ("9", "InHierarchy"),
@@ -193,11 +217,40 @@ const FORM_DESIGN_TIME_PLATFORM_VALUE_TYPES: &[(&str, &str, &[(&str, &str)])] = 
         ],
     ),
     (
+        "b1b064f3-ae38-49bf-8c6d-390c65fd94af",
+        "ent:ComparisonType",
+        &[
+            ("0", "Equal"),
+            ("1", "NotEqual"),
+            ("11", "InList"),
+            ("13", "NotInList"),
+            ("15", "InHierarchy"),
+            ("16", "NotInHierarchy"),
+        ],
+    ),
+    (
         "872f7198-7083-4e3e-b57e-a2a9802c769e",
         "ent:AccountType",
         &[("0", "Active"), ("1", "Passive"), ("2", "ActivePassive")],
     ),
 ];
+
+/// Known native type and ordinal for a design-time member, from the same
+/// evidence-backed table used when decoding the binary form.
+pub(crate) fn form_choice_list_design_time_platform_member(
+    reference: &str,
+    member: &str,
+) -> Option<(&'static str, &'static str)> {
+    FORM_DESIGN_TIME_PLATFORM_VALUE_TYPES
+        .iter()
+        .find(|(_, candidate, _)| *candidate == reference)
+        .and_then(|(type_id, _, members)| {
+            members
+                .iter()
+                .find(|(_, candidate)| *candidate == member)
+                .map(|(ordinal, _)| (*type_id, *ordinal))
+        })
+}
 
 /// The QName and member spelling the platform writes for one design-time value
 /// of a platform-defined type, or `None` when the corpus has never shown what
@@ -1413,6 +1466,7 @@ pub(crate) enum FormUsualGroupXmlProperty {
     ShowLeftMargin,
     United,
     ChildItemsWidth,
+    TitleDataPath,
     BackColor,
     HiddenStateTitleBackColor,
     ThroughAlign,
@@ -1439,6 +1493,10 @@ pub(crate) const FORM_USUAL_GROUP_XML_ORDER: &[FormUsualGroupXmlProperty] = &[
     FormUsualGroupXmlProperty::ShowLeftMargin,
     FormUsualGroupXmlProperty::United,
     FormUsualGroupXmlProperty::ChildItemsWidth,
+    // UAT/ERP native forms put the title binding before the visual tail:
+    // it precedes BackColor in five groups per corpus and precedes ThroughAlign
+    // both with a colour (handover act) and without one (warehouse stock).
+    FormUsualGroupXmlProperty::TitleDataPath,
     FormUsualGroupXmlProperty::BackColor,
     // The one native usual group that carries `HiddenStateTitleBackColor`
     // writes it behind `Title`, `Behavior`, `Representation` and `ShowTitle`
@@ -1474,7 +1532,8 @@ impl FormUsualGroupXmlProperty {
             Self::Format | Self::ShowLeftMargin | Self::United | Self::ChildItemsWidth => {
                 FormUsualGroupXmlAnchor::AfterRepresentation
             }
-            Self::BackColor
+            Self::TitleDataPath
+            | Self::BackColor
             | Self::HiddenStateTitleBackColor
             | Self::ThroughAlign
             | Self::CurrentRowUse => FormUsualGroupXmlAnchor::AfterShowTitle,
@@ -1920,8 +1979,11 @@ impl<'a> FormCommandSchema<'a> {
             let handler = fields.get(17 + index * 2)?.trim();
             if !handler.starts_with('"')
                 || !handler.ends_with('"')
-                || handler.len() < 3
-                || fields.get(18 + index * 2).map(|field| field.trim()) != Some("1")
+                || handler.len() < 2
+                || !matches!(
+                    fields.get(18 + index * 2).map(|field| field.trim()),
+                    Some("0" | "1" | "2")
+                )
             {
                 return None;
             }
@@ -2435,18 +2497,30 @@ impl FormExtendedTooltipSchema {
     }
 
     fn event_fields_are_exact(fields: &[&str]) -> bool {
-        (fields.len() == 3
-            && fields.first().map(|field| field.trim()) == Some("0")
-            && fields.get(1).map(|field| field.trim()) == Some("1")
-            && fields.get(2).map(|field| field.trim()) == Some("0"))
-            || (fields.len() == 8
-                && fields.first().map(|field| field.trim()) == Some("1")
-                && fields.get(3).map(|field| field.trim()) == Some("1")
-                && fields.get(4).map(|field| field.trim()) == Some("0")
-                && fields.get(6).map(|field| field.trim()) == Some("0")
-                && fields.get(7).map(|field| field.trim()) == Some("1")
-                && fields.get(1).map(|field| field.trim())
-                    == fields.get(5).map(|field| field.trim()))
+        let Some(count) = fields
+            .first()
+            .and_then(|field| field.trim().parse::<usize>().ok())
+        else {
+            return false;
+        };
+        let Some(expected_len) = count.checked_mul(5).and_then(|n| n.checked_add(3)) else {
+            return false;
+        };
+        if fields.len() != expected_len {
+            return false;
+        }
+        let marker_at = 1 + 2 * count;
+        if fields.get(marker_at).map(|f| f.trim()) != Some("1")
+            || fields.get(marker_at + 1).map(|f| f.trim()) != Some("0")
+        {
+            return false;
+        }
+        (0..count).all(|j| {
+            let call_at = marker_at + 2 + 3 * j;
+            fields.get(1 + 2 * j).map(|f| f.trim()) == fields.get(call_at).map(|f| f.trim())
+                && fields.get(call_at + 1).map(|f| f.trim()) == Some("0")
+                && fields.get(call_at + 2).map(|f| f.trim()) == Some("1")
+        })
     }
 
     pub(crate) const fn width_slot(self) -> usize {
@@ -2581,6 +2655,7 @@ pub(crate) enum FormControlBorderStyle {
     Embossed,
     Indented,
     Underline,
+    DoubleUnderline,
     Overline,
     Double,
 }
@@ -2611,6 +2686,9 @@ impl FormControlBorderStyle {
             "2" => Some(Self::Embossed),
             "3" => Some(Self::Indented),
             "4" => Some(Self::Underline),
+            // Single-property stock controls on LabelField and PictureDecoration
+            // in .2490 and .1343 distinguish DoubleUnderline from both neighbours.
+            "5" => Some(Self::DoubleUnderline),
             "7" => Some(Self::Overline),
             "200" => Some(Self::Double),
             _ => None,
@@ -2624,6 +2702,7 @@ impl FormControlBorderStyle {
             Self::Embossed => "2",
             Self::Indented => "3",
             Self::Underline => "4",
+            Self::DoubleUnderline => "5",
             Self::Overline => "7",
             Self::Double => "200",
         }
@@ -2636,6 +2715,7 @@ impl FormControlBorderStyle {
             "Embossed" => Some(Self::Embossed),
             "Indented" => Some(Self::Indented),
             "Underline" => Some(Self::Underline),
+            "DoubleUnderline" => Some(Self::DoubleUnderline),
             "Overline" => Some(Self::Overline),
             "Double" => Some(Self::Double),
             _ => None,
@@ -2649,6 +2729,7 @@ impl FormControlBorderStyle {
             Self::Embossed => "Embossed",
             Self::Indented => "Indented",
             Self::Underline => "Underline",
+            Self::DoubleUnderline => "DoubleUnderline",
             Self::Overline => "Overline",
             Self::Double => "Double",
         }
@@ -2668,6 +2749,7 @@ pub(crate) struct FormControlBorder {
 pub(crate) struct FormControlBorderSchema {
     border_option_slot: usize,
     default_style: FormControlBorderStyle,
+    allow_zero_reference: bool,
 }
 
 impl FormControlBorderSchema {
@@ -2728,6 +2810,7 @@ impl FormControlBorderSchema {
         Some(Self {
             border_option_slot,
             default_style,
+            allow_zero_reference: item_tag == "LabelField",
         })
     }
 
@@ -2763,7 +2846,16 @@ impl FormControlBorderSchema {
     /// exact tuple `{3,1,{-18},1,1,0}` occurs seven times; the native trees
     /// contain exactly seven matching `<Border ref="style:ControlBorder"/>`
     /// elements. No other reference code is claimed.
-    fn reference_border(tuple: &[&str]) -> Option<FormControlBorder> {
+    fn reference_border(self, tuple: &[&str]) -> Option<FormControlBorder> {
+        if self.allow_zero_reference && tuple.len() == 6
+            && tuple.iter().map(|field| field.trim()).eq(["3", "1", "{0}", "0", "0", "0"])
+        {
+            return Some(FormControlBorder {
+                style: FormControlBorderStyle::WithoutBorder,
+                width: 0,
+                reference: Some("0"),
+            });
+        }
         (tuple.len() == 6
             && tuple.first().map(|field| field.trim()) == Some("3")
             && tuple.get(1).map(|field| field.trim()) == Some("1")
@@ -2783,7 +2875,7 @@ impl FormControlBorderSchema {
     /// `<Border>` satisfies one of the two and every record satisfying neither
     /// carries none, with no counter-example on any of the five owners.
     pub(crate) fn non_default_tuple_border(self, tuple: &[&str]) -> Option<FormControlBorder> {
-        Self::reference_border(tuple).or_else(|| {
+        self.reference_border(tuple).or_else(|| {
             self.tuple_border(tuple)
                 .filter(|border| border.style != self.default_style || border.width != 1)
         })
@@ -3052,7 +3144,7 @@ impl FormChildItemDisplayImportanceSchema {
             ("31", 52, "Button", 0) | ("31", 53, "Button", 1) => field_count.checked_sub(4)?,
             (
                 "37",
-                59,
+                field_count,
                 "LabelField"
                 | "InputField"
                 | "CheckBoxField"
@@ -3067,10 +3159,11 @@ impl FormChildItemDisplayImportanceSchema {
                 | "PlannerField"
                 | "ProgressBarField"
                 | "TrackBarField"
-                | "ChartField",
-                0,
-            )
-            | ("37", 60, "LabelField" | "InputField" | "CheckBoxField" | "PictureField", 1) => {
+                | "ChartField"
+                | "GanttChartField"
+                | "PeriodField",
+                top_level_offset,
+            ) if matches!((field_count, top_level_offset), (59, 0) | (60, 1)) => {
                 field_count.checked_sub(4)?
             }
             ("55", field_count, "Table", 0) if field_count >= 99 && (field_count - 99) % 2 == 0 => {
@@ -3468,6 +3561,16 @@ impl FormWarningOnEditRepresentation {
     }
 }
 
+// Native .2490 writes this exact kind-18 option tuple on the independent
+// default, titled, disabled and hidden controls and on the БИТ.Строительство control.
+// .1343 has the same 14 slots and upgrades only the nested font/colour tuples.
+pub(crate) const FORM_PERIOD_FIELD_BASE_OPTIONS: &str =
+    "{2,0,0,{7,3,0,1,100},{3,4,{0}},{0,1,0},1,1,{3,0,{0},1,1,0,48312c09-257f-4b29-b280-284dd89efc1e},1,0,0,1,0}";
+
+pub(crate) fn supports_period_field_base_options(raw: &str) -> bool {
+    raw.bytes().filter(|b| !b.is_ascii_whitespace()).eq(FORM_PERIOD_FIELD_BASE_OPTIONS.bytes())
+}
+
 impl FormFieldTitleLocationSchema {
     pub(crate) fn from_raw_layout(
         wrapper: &str,
@@ -3500,6 +3603,7 @@ impl FormFieldTitleLocationSchema {
             "GraphicalSchemaField" => "14",
             "HTMLDocumentField" => "15",
             "FormattedDocumentField" => "17",
+            "PeriodField" => "18",
             // Slot 7 reads `0` on all five `PDFDocumentField` items of UT
             // 11.5.27.75 and the platform writes `<TitleLocation>None</TitleLocation>`
             // on all five, the same code-to-value pair the other field kinds use.
@@ -3543,7 +3647,7 @@ impl FormFieldTitleLocationSchema {
     }
 
     pub(crate) fn follows_title_in_xml(item_tag: &str, has_title: bool) -> bool {
-        item_tag == "FormattedDocumentField" && has_title
+        item_tag == "PeriodField" || (item_tag == "FormattedDocumentField" && has_title)
     }
 }
 
@@ -3726,6 +3830,7 @@ pub(crate) struct FormFieldSchema {
     input_field_options: bool,
     spreadsheet_document_options: bool,
     html_document_options: bool,
+    text_document_options: bool,
     picture_field_options: bool,
     title_slot: usize,
     footer_text_slot: usize,
@@ -3775,6 +3880,7 @@ pub(crate) struct FormSpreadsheetDocumentFieldProperties {
     pub(crate) enable_drag: Option<bool>,
     pub(crate) view_scaling_mode: Option<&'static str>,
     pub(crate) show_groups: Option<bool>,
+    pub(crate) pointer_type: Option<&'static str>,
     pub(crate) drawing_selection_show_mode: Option<&'static str>,
 }
 
@@ -3825,6 +3931,29 @@ const FORM_CALENDAR_ON_PERIOD_OUTPUT_EVENT_UUID: &str = "1490ede6-6f33-4c6d-b971
 const FORM_CALENDAR_SELECTION_EVENT_UUID: &str = "2feb1ee9-b750-4352-bb4c-67ba1c608dc6";
 const FORM_CALENDAR_ON_ACTIVATE_DATE_EVENT_UUID: &str = "3793cac5-9f9a-4b7c-adda-386e5cccf794";
 const FORM_GRAPHICAL_SCHEMA_SELECTION_EVENT_UUID: &str = "3c3da18f-fc18-4f77-8c2d-96c25bec40a5";
+// Form-root events whose native name is scoped to the main attribute's extension.
+pub(crate) const FORM_SCOPED_ROOT_EVENTS: &[(&str, &str, &[&str])] = &[
+    (
+        "BeforeStart",
+        "36205ca4-af87-4708-b594-00ffb647b887",
+        &["BusinessProcessObject"],
+    ),
+    (
+        "ValueChoice",
+        "0bf5cb1e-85d7-4344-8e8e-e8e131006339",
+        &[
+            "BusinessProcessObject",
+            "CatalogObject",
+            "DocumentObject",
+            "TaskObject",
+        ],
+    ),
+];
+
+pub(crate) const FORM_CHART_ON_ACTIVATE_EVENT_UUID: &str =
+    "97b47b15-7987-4fb4-915f-3ed53d69adfa";
+pub(crate) const FORM_PLANNER_COMMAND_GENERATE_EVENT_UUID: &str =
+    "b34abb58-ee89-4119-945c-6432e9ef04a9";
 const FORM_CHART_SELECTION_EVENT_UUID: &str = "515cd17b-dd4c-4181-bbbf-8676467acf49";
 const FORM_CHART_DETAIL_PROCESSING_EVENT_UUID: &str = "650da4af-3233-4ce0-a1ae-23f87a226eee";
 // The Gantt chart's own three identifiers, named by the whole population the
@@ -3970,7 +4099,7 @@ impl FormChildItemEventCollectionSchema {
             && declared_members
                 .and_then(|declared| declared.checked_add(2))
                 .is_some_and(|declared| declared == container.len())
-            && container.get(3).map(|field| field.trim()) == Some("2")
+            && matches!(container.get(3).map(|field| field.trim()), Some("1" | "2"))
             && container.get(4).map(|field| field.trim()) == Some("0"))
         .then_some(Self {
             owner: FormChildItemEventCollectionOwner::Pages,
@@ -4081,6 +4210,7 @@ impl FormChildItemEventCollectionSchema {
                 (FORM_GRAPHICAL_SCHEMA_ON_ACTIVATE_EVENT_UUID, "OnActivate"),
             ],
             FormChildItemEventCollectionOwner::PlannerField => &[
+                (FORM_ITEM_DRAG_EVENT_UUID, "Drag"),
                 (FORM_ITEM_DRAG_CHECK_EVENT_UUID, "DragCheck"),
                 (FORM_ITEM_DRAG_START_EVENT_UUID, "DragStart"),
                 (FORM_ITEM_DRAG_END_EVENT_UUID, "DragEnd"),
@@ -4098,10 +4228,15 @@ impl FormChildItemEventCollectionSchema {
                 ),
                 (FORM_PLANNER_SELECTION_EVENT_UUID, "Selection"),
                 (FORM_PLANNER_ON_ACTIVATE_EVENT_UUID, "OnActivate"),
+                (
+                    FORM_PLANNER_COMMAND_GENERATE_EVENT_UUID,
+                    "CommandGenerateProcessing",
+                ),
             ],
             FormChildItemEventCollectionOwner::ChartField => &[
                 (FORM_CHART_SELECTION_EVENT_UUID, "Selection"),
                 (FORM_CHART_DETAIL_PROCESSING_EVENT_UUID, "DetailProcessing"),
+                (FORM_CHART_ON_ACTIVATE_EVENT_UUID, "OnActivate"),
             ],
             FormChildItemEventCollectionOwner::GanttChartField => &[
                 (FORM_GANTT_CHART_SELECTION_EVENT_UUID, "Selection"),
@@ -4146,14 +4281,18 @@ pub(crate) fn form_output_code(value: Option<&str>) -> Option<&'static str> {
 impl FormFieldSchema {
     pub(crate) const OPTIONS_BASE_SLOT: usize = 39;
 
-    /// The `<Output>` of an `HTMLDocumentField`, option member 4 of its own
-    /// 13-member tuple.  The member has no meaning in any other field kind's
-    /// tuple, which is why the schema gates it on the kind rather than reading
-    /// the same index everywhere.
+    /// The `<Output>` of an `HTMLDocumentField` (option member 4 of its
+    /// 13-member kind-3 tuple) or a `TextDocumentField` (option member 5 of
+    /// its 16-member kind-5 tuple).
     pub(crate) fn document_field_output(self, options: &[&str]) -> Option<&'static str> {
-        self.html_document_options
-            .then(|| form_output_code(options.get(4).copied()))
-            .flatten()
+        let slot = if self.html_document_options {
+            4
+        } else if self.text_document_options {
+            5
+        } else {
+            return None;
+        };
+        form_output_code(options.get(slot).copied())
     }
 
     pub(crate) const fn options_slot(self) -> usize {
@@ -4243,7 +4382,7 @@ impl FormFieldSchema {
             // `Catalogs/БланкиОтчетов/Forms/МастерСозданияНовыхСтрок` -- with no
             // counter-example on any corpus. Members 2 and 6 read the unset
             // shape on every check box of every corpus, so neither is claimed.
-            "CheckBoxField" => ("3", 13, "11", None, Some(3), None),
+            "CheckBoxField" => ("3", 13, "11", None, Some(3), Some(2)),
             // Option slot 10 holds the text colour on all 2 212 native
             // `PictureField` items: unset on the 2 195 without a `<TextColor>`,
             // readable on all 17 that carry one.
@@ -4252,7 +4391,7 @@ impl FormFieldSchema {
             // items.
             "RadioButtonField" => ("5", 12, "8", Some(3), None, None),
             "SpreadSheetDocumentField" => ("6", 32, "13", None, None, Some(15)),
-            "TextDocumentField" => ("7", 16, "5", None, None, None),
+            "TextDocumentField" => ("7", 16, "5", Some(6), None, None),
             "CalendarField" => ("8", 24, "6", None, None, None),
             "GraphicalSchemaField" => ("14", 14, "3", None, None, None),
             "HTMLDocumentField" => ("15", 13, "3", None, None, Some(3)),
@@ -4360,8 +4499,11 @@ impl FormFieldSchema {
         // seed writes `<Events><Event name="Selection">СхемаВыбор</Event>`;
         // the prefixed one is written the same way by the platform and was
         // written empty by this decoder.
+        let expected_field_count = field_count == field_count_base + top_level_offset
+            || (item_tag == "SpreadSheetDocumentField"
+                && field_count == field_count_base + top_level_offset + 1);
         if wrapper != "37"
-            || field_count != field_count_base + top_level_offset
+            || !expected_field_count
             || top_level_offset > 1
             || direct_discriminator != Some(discriminator)
             || options.len() != options_len
@@ -4374,6 +4516,7 @@ impl FormFieldSchema {
             input_field_options: item_tag == "InputField",
             spreadsheet_document_options: item_tag == "SpreadSheetDocumentField",
             html_document_options: item_tag == "HTMLDocumentField",
+            text_document_options: item_tag == "TextDocumentField",
             picture_field_options: item_tag == "PictureField",
             title_slot: 9 + top_level_offset,
             // The footer's own caption sits ten slots past the title's, in the
@@ -4437,12 +4580,21 @@ impl FormFieldSchema {
             .then_some(14 + top_level_offset),
             title_height_slot: matches!(
                 item_tag,
-                "InputField" | "LabelField" | "CheckBoxField" | "PictureField" | "RadioButtonField"
+                "InputField"
+                    | "LabelField"
+                    | "CheckBoxField"
+                    | "PictureField"
+                    | "RadioButtonField"
+                    | "FormattedDocumentField"
             )
             .then_some(8 + top_level_offset),
             horizontal_align_slot: matches!(
                 item_tag,
-                "InputField" | "LabelField" | "CheckBoxField" | "PictureField"
+                "InputField"
+                    | "LabelField"
+                    | "CheckBoxField"
+                    | "PictureField"
+                    | "RadioButtonField"
             )
             .then_some(23 + top_level_offset),
             fixing_in_table_slot: matches!(
@@ -4768,12 +4920,9 @@ impl FormFieldSchema {
 
     pub(crate) fn choice_button_picture(self, value: &[&str]) -> Option<FormPictureValueSchema> {
         self.input_field_options.then_some(())?;
-        let picture = FormPictureValueSchema::from_raw_layout(value)?;
-        matches!(
-            picture.kind(),
-            FormPictureValueKind::Empty | FormPictureValueKind::Reference
-        )
-        .then_some(picture)
+        // Native УАТ 2.2.39.1 stores inline PNGs in this exact slot as
+        // ordinary embedded picture records, alongside reference pictures.
+        FormPictureValueSchema::from_raw_layout(value)
     }
 
     pub(crate) const fn text_color_option_slot(self) -> Option<usize> {
@@ -5078,6 +5227,7 @@ pub(crate) struct FormSearchStringAdditionSchema {
     auto_max_width_option_slot: Option<usize>,
     max_width_option_slot: Option<usize>,
     group_horizontal_align_slot: Option<usize>,
+    group_vertical_align_slot: Option<usize>,
     tooltip_representation_slot: Option<usize>,
 }
 
@@ -5102,6 +5252,7 @@ impl FormSearchStringAdditionSchema {
                 auto_max_width_option_slot: Some(8),
                 max_width_option_slot: Some(9),
                 group_horizontal_align_slot: Some(21),
+                group_vertical_align_slot: Some(22),
                 tooltip_representation_slot: Some(Self::TOOLTIP_REPRESENTATION_SLOT),
             }),
             // The search control's own tuple is 11 members like the search
@@ -5119,6 +5270,7 @@ impl FormSearchStringAdditionSchema {
                 auto_max_width_option_slot: Some(7),
                 max_width_option_slot: None,
                 group_horizontal_align_slot: None,
+                group_vertical_align_slot: None,
                 tooltip_representation_slot: None,
             }),
             _ => None,
@@ -5166,6 +5318,15 @@ impl FormSearchStringAdditionSchema {
         )
     }
 
+    pub(crate) fn group_vertical_align(self, fields: &[&str]) -> Option<&'static str> {
+        match fields.get(self.group_vertical_align_slot?)?.trim() {
+            "0" => Some("Top"),
+            "1" => Some("Center"),
+            "2" => Some("Bottom"),
+            _ => None,
+        }
+    }
+
     pub(crate) fn tooltip_representation(self, fields: &[&str]) -> Option<&'static str> {
         decode_form_tooltip_representation(fields.get(self.tooltip_representation_slot?)?.trim())
     }
@@ -5183,6 +5344,7 @@ impl FormSearchStringAdditionSchema {
             group_horizontal_align: self
                 .group_horizontal_align(fields)
                 .map(FormFieldGroupHorizontalAlign::xml_value),
+            group_vertical_align: self.group_vertical_align(fields),
             tooltip_representation: self.tooltip_representation(fields),
         }
     }
@@ -5195,6 +5357,7 @@ pub(crate) struct FormSearchStringAdditionProperties {
     pub(crate) horizontal_stretch: Option<bool>,
     pub(crate) auto_max_width: Option<bool>,
     pub(crate) group_horizontal_align: Option<&'static str>,
+    pub(crate) group_vertical_align: Option<&'static str>,
     pub(crate) tooltip_representation: Option<&'static str>,
 }
 
@@ -5818,9 +5981,12 @@ impl FormChildItemVisibleSchema {
             ("37", "ProgressBarField", Some("9"))
             | ("37", "TrackBarField", Some("10"))
             | ("37", "ChartField", Some("11"))
-                if field_count == 59 && top_level_offset == 0 =>
+            | ("37", "GanttChartField", Some("12"))
+            | ("37", "PeriodField", Some("18"))
+            | ("37", "PlannerField", Some("19"))
+                if matches!((field_count, top_level_offset), (59, 0) | (60, 1)) =>
             {
-                43
+                43 + top_level_offset
             }
             // The three list additions share one 24-member wrapper-`5` layout
             // and keep the flag in slot 9. All 13 942 of them in UT
@@ -7029,7 +7195,8 @@ impl FormSpecialFieldSchema {
             ) {
                 ("37", 59, 0, Some("9"), 16, Some("4"))
                 | ("37", 60, 1, Some("9"), 16, Some("4")) => FormSpecialFieldKind::ProgressBar,
-                ("37", 59, 0, Some("10"), 18, Some("2")) => FormSpecialFieldKind::TrackBar,
+                ("37", 59, 0, Some("10"), 18, Some("2"))
+                | ("37", 60, 1, Some("10"), 18, Some("2")) => FormSpecialFieldKind::TrackBar,
                 ("37", _, _, Some("11"), 11, Some("1")) => FormSpecialFieldKind::Chart,
                 ("37", _, _, Some("12"), 16, Some("3"))
                 | ("37", _, _, Some("12"), 12, Some("2")) => FormSpecialFieldKind::GanttChart,
@@ -7186,8 +7353,7 @@ impl FormSpecialFieldSchema {
             // Gantt option member 6: `1` on every chart the platform writes no
             // `AutoMaxWidth` for, `0` on Монитор `Catalogs/Блокировки` whose
             // two charts publish `<AutoMaxWidth>false</AutoMaxWidth>`.
-            FormSpecialFieldKind::GanttChart => 6,
-            FormSpecialFieldKind::Chart => return None,
+            FormSpecialFieldKind::Chart | FormSpecialFieldKind::GanttChart => 6,
         };
         (options.get(slot).map(|field| field.trim()) == Some("0")).then_some(false)
     }
@@ -7202,6 +7368,8 @@ impl FormSpecialFieldSchema {
     pub(crate) fn auto_max_height(self, options: &[&str]) -> Option<bool> {
         let slot = match self.kind {
             FormSpecialFieldKind::ProgressBar => 14,
+            FormSpecialFieldKind::TrackBar => 16,
+            FormSpecialFieldKind::Chart => 9,
             FormSpecialFieldKind::GanttChart if !self.gantt_short_option_revision => 9,
             _ => return None,
         };
@@ -7247,6 +7415,18 @@ impl FormSpecialFieldSchema {
             .flatten()
     }
 
+    pub(crate) fn horizontal_align(self, fields: &[&str]) -> Option<&'static str> {
+        if self.kind != FormSpecialFieldKind::TrackBar {
+            return None;
+        }
+        match fields.get(23 + self.top_level_offset)?.trim() {
+            "0" => Some("Left"),
+            "1" => Some("Center"),
+            "2" => Some("Right"),
+            _ => None,
+        }
+    }
+
     /// Slot 53 belongs to the shared wrapper-`37` field layout, not to any
     /// kind-specific option tuple. Census of all 215 special fields in the
     /// eight native stand trees (`148` progress bars, `27` track bars, `23`
@@ -7290,10 +7470,18 @@ impl FormSpecialFieldSchema {
         let slot = match self.kind {
             FormSpecialFieldKind::ProgressBar => 12,
             FormSpecialFieldKind::TrackBar => 14,
+            FormSpecialFieldKind::Chart => 7,
             _ => return None,
         };
         let value = options.get(slot)?.trim();
         (value != "0" && value.parse::<u32>().is_ok()).then(|| value.to_string())
+    }
+
+    pub(crate) fn max_height(self, options: &[&str]) -> Option<String> {
+        if self.kind == FormSpecialFieldKind::GanttChart {
+            return self.gantt_dimension(options, 10, "0");
+        }
+        None
     }
 
     pub(crate) fn max_value(self, options: &[&str]) -> Option<String> {
@@ -9136,7 +9324,12 @@ impl FormSpreadsheetDocumentFieldProperties {
     /// all (`OPTIONS_BASE_SLOT + offset`); the *option* slots do not shift,
     /// because the shift is on the record, not inside the tuple.
     fn from_raw_layout(fields: &[&str], options: &[&str], top_level_offset: usize) -> Option<Self> {
-        if fields.len() != 59 + top_level_offset
+        let has_trailing_addition = fields.len() == 60 + top_level_offset
+            && fields.get(57 + top_level_offset).map(|field| field.trim()) == Some("1")
+            && fields
+                .get(58 + top_level_offset)
+                .is_some_and(|field| field.trim_start().starts_with("{5,"));
+        if (fields.len() != 59 + top_level_offset && !has_trailing_addition)
             || fields.get(5 + top_level_offset).map(|field| field.trim()) != Some("6")
             || options.len() != 32
             || options.first().map(|field| field.trim()) != Some("13")
@@ -9215,6 +9408,10 @@ impl FormSpreadsheetDocumentFieldProperties {
             // platform writes `<ShowGroups>false</ShowGroups>` on.  No other
             // code occurs.
             show_groups: explicit_false(14),
+            pointer_type: match option(27) {
+                Some("1") => Some("Regular"),
+                _ => None,
+            },
             // The last slot of the tuple: `2` on the 221 items with no
             // `<DrawingSelectionShowMode>` and `0` on the one that says
             // `Show`.  No other code occurs, so the two remaining codes are
@@ -9977,10 +10174,40 @@ mod track_bar_extent_tests {
     }
 }
 
-/// List row operations belong to a main attribute even when the raw form
-/// command set retains them on a form without one (LIMS selection forms).
+/// List, object, and exchange-plan operations belong to a main attribute
+/// even when the raw form command set retains them on a form without one.
 pub(crate) fn form_list_row_command_requires_main_attribute(command: &str) -> bool {
-    matches!(command, "Change" | "Choose" | "Copy" | "Create" | "Delete")
+    matches!(
+        command,
+        "CancelSearch"
+            | "Change"
+            | "ChangeHistory"
+            | "Choose"
+            | "Copy"
+            | "CopyToClipboard"
+            | "Create"
+            | "CreateFolder"
+            | "Delete"
+            | "DynamicListStandardSettings"
+            | "Find"
+            | "FindByCurrentValue"
+            | "GetURL"
+            | "HierarchicalList"
+            | "LevelDown"
+            | "LevelUp"
+            | "List"
+            | "ListSettings"
+            | "LoadDynamicListSettings"
+            | "MoveItem"
+            | "OutputList"
+            | "ReadChanges"
+            | "Refresh"
+            | "SaveDynamicListSettings"
+            | "SetDeletionMark"
+            | "ShowMultipleSelection"
+            | "Tree"
+            | "WriteChanges"
+    )
 }
 
 /// Font mask revisions 7 and 8 have the same member ordering. Revision 8
@@ -10096,13 +10323,25 @@ impl FormStandardBindingMember {
     }
 }
 
-/// Planner standard commands are an item-scoped registry, independent of the
-/// actual form name or item id. The dated planner corpus records Preview.
+/// PlannerField item commands. Individual exclusions in seven 8.3.27.2490
+/// forms (six commands and the empty control) pin each UUID in slot 48.
+const PLANNER_COMMANDS: &[(&str, &str)] = &[
+    ("Back", "8e2632b7-adee-4525-9254-7c4d971944de"),
+    ("Begin", "4bc313f4-a302-4147-b095-a590f2049253"),
+    ("End", "6d89d147-5c33-41c1-b23e-282f3f6d7545"),
+    ("Forward", "1a2d66b8-f9e7-4aa8-bb03-dd83d3259299"),
+    ("Preview", "2c75e90f-36f0-48c8-913d-0d92afdb4b93"),
+    // Same native item id as the sibling Preview button of the УАТ order.
+    ("Print", "52712954-ebf3-4b33-bdec-905ec26c72db"),
+    ("Today", "8480b02c-2c1d-4f46-9b35-0d9144c066b6"),
+];
+
 pub(crate) fn form_planner_standard_command_suffix(uuid: &str) -> Option<&'static str> {
-    match uuid {
-        "2c75e90f-36f0-48c8-913d-0d92afdb4b93" => Some("Preview"),
-        _ => None,
-    }
+    PLANNER_COMMANDS.iter().find_map(|&(name, candidate)| uuid.eq_ignore_ascii_case(candidate).then_some(name))
+}
+
+pub(crate) fn form_planner_standard_command_uuid(name: &str) -> Option<&'static str> {
+    PLANNER_COMMANDS.iter().find_map(|&(candidate, uuid)| (name == candidate).then_some(uuid))
 }
 
 /// Chart revision 75 adds eight color tuples after the revision 74 payload.
@@ -10193,6 +10432,20 @@ mod form_layout_policy_tests {
         assert_eq!(group.decode(&usual), Some("DontUse"));
         usual[25] = "2";
         assert_eq!(group.decode(&usual), None);
+    }
+
+    #[test]
+    fn measured_declared_form_platform_types_are_exact() {
+        for (name, id) in [
+            ("ent:AccountType", "872f7198-7083-4e3e-b57e-a2a9802c769e"),
+            ("v8ui:SizeChangeMode", "7a0135c7-5b77-4de2-839e-25c5e63a2142"),
+        ] {
+            assert_eq!(form_declared_platform_type_id(name), Some(id));
+            assert_eq!(form_declared_platform_type_qname(id), Some(name));
+        }
+        assert_eq!(form_declared_platform_type_id("cfg:AccountType"), None);
+        assert_eq!(form_declared_platform_type_id("xs:string"), None);
+        assert_eq!(form_declared_platform_type_qname("00000000-0000-0000-0000-000000000000"), None);
     }
 
     #[test]

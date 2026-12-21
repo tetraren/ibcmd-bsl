@@ -89,13 +89,26 @@ pub(super) fn parse_role_rights_blob(
     object_refs: &BTreeMap<String, String>,
     field_refs: &BTreeMap<String, String>,
 ) -> Option<RoleRights> {
-    let inflated = crate::compiler::bodies::rights::decode_compatible_role_rights(bytes)
-        .ok()?
-        .plaintext()
-        .ok()?;
+    let historical_owner = |id: &str| {
+        object_refs.get(id).is_some_and(|name| {
+            name.split_once('.').is_some_and(|(kind, leaf)| {
+                matches!(kind, "Catalog" | "Configuration")
+                    && !leaf.is_empty()
+                    && !leaf.contains('.')
+            })
+        })
+    };
+    let inflated = crate::compiler::bodies::rights::decode_compatible_role_rights(
+        bytes,
+        &historical_owner,
+    )
+    .ok()?
+    .plaintext()
+    .ok()?;
     let text = String::from_utf8(inflated).ok()?;
     let fields = split_1c_braced_fields(text.trim_start_matches('\u{feff}'), 0)?;
-    if !matches!(fields.first().map(|s| s.trim()), Some("9" | "10")) {
+    let revision = fields.first()?.trim();
+    if !matches!(revision, "8" | "9" | "10") {
         return None;
     }
     let object_fields = split_1c_braced_fields(fields.get(1)?, 0)?;
@@ -146,16 +159,33 @@ pub(super) fn parse_role_rights_blob(
             // behaviour on a dangling reference, not a guess about ours.
             continue;
         }
+        // The UUID of a tabular section is not the UUID of its owner.
+        // Old snapshots still contain paths such as Details.Predefined,
+        // which are not rights on the parent catalog or processor.
+        if obsolete_section_standard_right(&object_refs[object_uuid], &object_ref, entry[1]) {
+            continue;
+        }
         let object_name = role_object_ref_name(&object_ref, object_refs)?;
-
+        let direct_history = revision == "10"
+            && fields[3].trim() == "4294967295"
+            && super::extension::active().is_none()
+            && matches!(object_ref.as_slice(), [_, _, a, b] if a.trim() == "0" && b.trim() == "0")
+            && historical_owner(object_uuid);
         let (rights, mut has_conditionless_restrictions) =
             if is_configuration_root_rights_object(&object_name) {
                 (
-                    parse_configuration_root_object_rights(entry[1], set_for_new_objects)?,
+                    parse_export_root_rights(entry[1], set_for_new_objects, direct_history)?,
                     false,
                 )
             } else {
-                parse_role_object_rights(entry[1], field_refs, &object_name)?
+                let (rights, conditionless) =
+                    parse_role_object_rights(entry[1], field_refs, &object_name)?;
+                let rights = if direct_history {
+                    project_historical_catalog_pairs(rights)?
+                } else {
+                    rights
+                };
+                (rights, conditionless)
             };
         if object_ref.last().map(|field| field.trim()) == Some("3") {
             // An extension's role names an object of the configuration it
@@ -238,6 +268,121 @@ pub(super) fn role_object_ref_name(
         Some((suffix, _)) => Some(format!("{base_name}.{suffix}")),
         None => Some(base_name),
     }
+}
+
+fn obsolete_section_standard_right(name: &str, reference: &[&str], rights: &str) -> bool {
+    if super::extension::active().is_some()
+        || !matches!(name.split('.').collect::<Vec<_>>().as_slice(),
+            ["Catalog" | "DataProcessor", _, "TabularSection", _])
+    {
+        return false;
+    }
+    let [_, _, kind, slot, end] = reference else {
+        return false;
+    };
+    if kind.trim() != "1" || end.trim() != "1" {
+        return false;
+    }
+    let Some(pair) = split_1c_braced_fields(slot.trim(), 0) else {
+        return false;
+    };
+    if !matches!(pair.as_slice(), [code, family]
+        if matches!(code.trim(), "-10" | "-3" | "-2")
+            && family.trim() == STANDARD_ATTRIBUTE_FAMILY)
+    {
+        return false;
+    }
+    split_1c_braced_fields(rights, 0).is_some_and(|fields| {
+        matches!(fields.as_slice(), [kind, view, a, edit, b]
+            if kind.trim() == "0" && role_right_name(view.trim()) == Some("View")
+                && role_right_name(edit.trim()) == Some("Edit")
+                && matches!(a.trim(), "-1" | "1") && a.trim() == b.trim())
+    })
+}
+
+/// The stock role reader uses the last occurrence, not a union of grants.
+/// Restriction records still bind by UUID. A repeated right carrying a
+/// condition has not been measured, so do not project that combination.
+fn project_historical_catalog_pairs(rights: Vec<RoleRight>) -> Option<Vec<RoleRight>> {
+    let mut names = BTreeSet::new();
+    if rights.iter().all(|r| names.insert(r.name.as_str())) {
+        return Some(rights);
+    }
+    let mut positions = BTreeMap::<String, usize>::new();
+    let mut unique: Vec<RoleRight> = Vec::new();
+    for right in rights {
+        if CONFIGURATION_RIGHT_ORDER.contains(&right.name.as_str()) {
+            if right.value || !right.restrictions.is_empty() {
+                return None;
+            }
+            continue;
+        }
+        if let Some(&i) = positions.get(&right.name) {
+            if !right.restrictions.is_empty() || !unique[i].restrictions.is_empty() {
+                return None;
+            }
+            unique[i] = right;
+        } else {
+            positions.insert(right.name.clone(), unique.len());
+            unique.push(right);
+        }
+    }
+    Some(unique)
+}
+
+fn parse_export_root_rights(
+    value: &str,
+    set_for_new_objects: bool,
+    direct_history: bool,
+) -> Option<Vec<RoleRight>> {
+    if !direct_history {
+        return parse_configuration_root_object_rights(value, set_for_new_objects);
+    }
+    let fields = split_1c_braced_fields(value, 0)?;
+    if fields.first()?.trim() != "0" || fields.len() < 3 || !(fields.len() - 1).is_multiple_of(2) {
+        return None;
+    }
+    let mut names = BTreeSet::new();
+    let mut repeated = false;
+    let mut short = !set_for_new_objects;
+    let mut configuration_update = None;
+    for pair in fields[1..].chunks_exact(2) {
+        let name = role_right_name(pair[0].trim())?;
+        let state = pair[1].trim();
+        repeated |= !names.insert(name);
+        short &= matches!(state, "-1" | "1");
+        match name {
+            "Administration" | EXCLUSIVE_MODE_TERMINATION_AT_SESSION_START if state == "-1" => {}
+            "UpdateDataBaseConfiguration" => configuration_update = Some(state == "1"),
+            // On a configuration owner these are not applicable. A named
+            // Administration grant, a mode, an anchor or an unknown value
+            // must never fall back to the short-root path.
+            "Read" | "Insert" | "Update" | "Delete" | "Use" | "View" | "Edit"
+            | "InteractiveInsert" | "InteractiveDelete" | "InteractiveSetDeletionMark"
+            | "InteractiveClearDeletionMark" => {}
+            _ => short = false,
+        }
+    }
+    if !short {
+        return (!repeated)
+            .then(|| parse_configuration_root_object_rights(value, set_for_new_objects))?;
+    }
+    // With no SaveUserData anchor in this old direct form 1C places
+    // all six implicit client modes after the update permission.
+    let mut entries = Vec::new();
+    if let Some(value) = configuration_update {
+        entries.push(RoleRight {
+            name: "UpdateDataBaseConfiguration".to_owned(),
+            value,
+            restrictions: Vec::new(),
+        });
+    }
+    entries.extend(CONFIGURATION_MODE_RIGHT_NAMES.into_iter().map(|name| RoleRight {
+        name: name.to_owned(),
+        value: true,
+        restrictions: Vec::new(),
+    }));
+    Some(entries)
 }
 
 /// Family uuid a nested reference's slot carries for an ordinary standard
@@ -474,7 +619,7 @@ fn role_standard_tabular_section_attribute(
 /// `AccountingRegisters/МСФО`'s eleven element entries with its eleven
 /// `<StandardAttributes>` names, and again from
 /// `AccountingRegisters/МеждународныйБезКорреспонденции`'s twelve; both
-/// agree. They print after `Period` (6), interleaved `ExtDimension1`,
+/// agree. They print after `Period` (7), interleaved `ExtDimension1`,
 /// `ExtDimensionType1`, `ExtDimension2`, … -- see `Roles/ЧтениеДанныхМСФОУХ`.
 fn role_ext_dimension_descriptor(
     kind: &str,
@@ -493,7 +638,7 @@ fn role_ext_dimension_descriptor(
         EXT_DIMENSION_TYPE_FAMILY => ("ExtDimensionType", 1),
         _ => return None,
     };
-    Some((format!("{stem}{}", index + 1), 7 + index * 2 + offset))
+    Some((format!("{stem}{}", index + 1), 8 + index * 2 + offset))
 }
 
 pub(super) fn role_standard_attribute_descriptor(
@@ -626,12 +771,16 @@ pub(super) fn role_standard_attribute_descriptor(
             // `role_ext_dimension_descriptor`). `Roles/ЧтениеДанныхМСФОУХ`
             // prints the 11-member group, `Roles/БазовыеПраваБПУХ` the
             // 12-member one with `RecordType`.
-            -10 => Some(("Account", 1)),
-            -9 => Some(("RecordType", 2)),
-            0 | -5 => Some(("Active", 3)),
-            3 | -4 => Some(("LineNumber", 4)),
-            2 | -3 => Some(("Recorder", 5)),
-            1 | -2 => Some(("Period", 6)),
+            // Native БИТ.Строительство 8.3.27.2490 stores PeriodAdjustment as -30 in
+            // three distinct Rights bodies. It prints before Account, even
+            // when the stored order is -2,-3,-4,-5,-10,-30. Keep owner rank 0.
+            -30 => Some(("PeriodAdjustment", 1)),
+            -10 => Some(("Account", 2)),
+            -9 => Some(("RecordType", 3)),
+            0 | -5 => Some(("Active", 4)),
+            3 | -4 => Some(("LineNumber", 5)),
+            2 | -3 => Some(("Recorder", 6)),
+            1 | -2 => Some(("Period", 7)),
             _ => None,
         },
         "InformationRegister" => match slot {
@@ -1158,6 +1307,9 @@ pub(super) fn parse_role_restriction_block(
             object_name,
         )?);
     }
+    // 1C's XML sorts this set by field name. All 21 multi-field blocks in
+    // the native ERP/УАТ dump have that order despite the binary order.
+    restriction_fields.sort();
     Some(RoleRightRestriction {
         fields: restriction_fields,
         condition,
@@ -1567,7 +1719,16 @@ pub(super) fn role_rights_for_xml<'a>(
             .collect();
     }
 
-    if is_top_level_rights_object_name(&object.name) {
+    if is_top_level_rights_object_name(&object.name)
+        || matches!(
+            object.name.split('.').collect::<Vec<_>>().as_slice(),
+            ["ExternalDataSource", _, "Table", _]
+        )
+    {
+        // An EDS Table is physically owned by the source but has object-level
+        // access rights. In the 8-case native matrix on 8.3.27.2490 View varies
+        // with setForNewObjects and is independent of setForAttributesByDefault.
+        // EDS Table.Field still follows the attribute rule below.
         // Every top-level object (`Kind.Name`, exactly one dot; not the
         // Configuration root, handled above) follows the *same* rule proven
         // for the Configuration root: a right renders exactly when its value
@@ -1659,4 +1820,81 @@ pub(super) fn is_action_like_nested_rights_category(category: &str) -> bool {
 
 pub(super) fn is_top_level_rights_object_name(name: &str) -> bool {
     name.matches('.').count() == 1
+}
+
+#[cfg(test)]
+mod legacy_rights_projection_tests {
+    use super::*;
+
+    #[test]
+    fn historical_role_last_value_and_section_ownership_are_not_grant_unions() {
+        let read = role_right_uuid("Read").unwrap();
+        let update = role_right_uuid("Update").unwrap();
+        let view = role_right_uuid("View").unwrap();
+        let edit = role_right_uuid("Edit").unwrap();
+        for (first, last, expected) in [(1, -1, false), (-1, 1, true), (1, 1, true)] {
+            let table = format!("{{0,{read},{first},{update},1,{read},{last}}}");
+            let (rights, _) = parse_role_object_rights(&table, &BTreeMap::new(), "Catalog.C").unwrap();
+            let rights = project_historical_catalog_pairs(rights).unwrap();
+            assert_eq!(rights.len(), 2);
+            assert_eq!((rights[0].name.as_str(), rights[0].value), ("Read", expected));
+            assert_eq!((rights[1].name.as_str(), rights[1].value), ("Update", true));
+        }
+        let table = format!("{{0,{view},1,{edit},1}}");
+        let slot = format!("{{-10,{STANDARD_ATTRIBUTE_FAMILY}}}");
+        let record = ["1", "owner", "1", &slot, "1"];
+        assert!(obsolete_section_standard_right("Catalog.C.TabularSection.S", &record, &table));
+        assert!(!obsolete_section_standard_right("Catalog.C", &record, &table));
+        assert!(!obsolete_section_standard_right("Document.D.TabularSection.S", &record, &table));
+        assert!(!obsolete_section_standard_right("Catalog.C.TabularSection.S", &record, "{0}"));
+    }
+
+    #[test]
+    fn missing_anchor_is_not_an_authority_to_overwrite_explicit_modes() {
+        let update = role_right_uuid("UpdateDataBaseConfiguration").unwrap();
+        let view = role_right_uuid("View").unwrap();
+        let mode = role_right_uuid("MainWindowModeNormal").unwrap();
+        let table = format!("{{0,{update},1,{view},1}}");
+        let projected = parse_export_root_rights(&table, false, true).unwrap();
+        assert_eq!(projected.len(), 7);
+        assert!(projected[0].value && projected[0].name == "UpdateDataBaseConfiguration");
+        assert!(projected[1..].iter().all(|r| r.value && is_configuration_mode_right(&r.name)));
+        assert!(parse_export_root_rights(&table, false, false).is_none());
+        assert!(parse_export_root_rights(&table, true, true).is_none());
+        let table = format!("{{0,{mode},-1,{view},1}}");
+        assert!(parse_export_root_rights(&table, false, true).is_none());
+        let explicit = CONFIGURATION_MODE_RIGHT_NAMES
+            .iter()
+            .map(|name| format!("{},-1", role_right_uuid(name).unwrap()))
+            .collect::<Vec<_>>().join(",");
+        let table = format!("{{0,{explicit}}}");
+        let preserved = parse_export_root_rights(&table, false, true).unwrap();
+        assert_eq!(preserved.len(), 6);
+        assert!(preserved.iter().all(|r| !r.value));
+    }
+}
+
+#[cfg(test)]
+mod accounting_rights_period_adjustment_tests {
+    use super::*;
+
+    #[test]
+    fn native_period_adjustment_slot_precedes_other_accounting_attributes_only() {
+        for (field, slot, rank) in [
+            ("PeriodAdjustment", -30, 1),
+            ("Account", -10, 2),
+            ("Period", -2, 7),
+        ] {
+            assert_eq!(role_standard_attribute_slot("AccountingRegister", field), Some((slot, rank)));
+            let physical = format!("{{{slot},{STANDARD_ATTRIBUTE_FAMILY}}}");
+            let record = ["1", "7b248429-2107-4371-b371-a099028cd179", "1", &physical, "0"];
+            assert_eq!(
+                role_nested_ref_suffix("AccountingRegister", &record),
+                Some((format!("StandardAttribute.{field}"), rank))
+            );
+        }
+        assert_eq!(role_standard_attribute_slot("InformationRegister", "PeriodAdjustment"), None);
+        assert_eq!(role_standard_attribute_slot("InformationRegister", "Period"), Some((-2, 4)));
+        assert_eq!(role_standard_attribute_slot("AccountingRegister", "UnmeasuredField"), None);
+    }
 }

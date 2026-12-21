@@ -50,20 +50,8 @@ impl NameIndex {
     /// The reverse of the load direction's index, plus the predefined items
     /// of every `Ext/Predefined.xml` of the tree.
     pub fn from_config_index(index: &ConfigIndex) -> Self {
-        let mut names = HashMap::with_capacity(index.objects.len() + index.children.len());
-        for (full_name, entry) in &index.objects {
-            names.insert(entry.uuid.clone(), full_name.clone());
-        }
-        for (full_name, uuid) in &index.children {
-            names
-                .entry(uuid.clone())
-                .or_insert_with(|| full_name.clone());
-        }
-        let mut types = HashMap::with_capacity(index.generated_types.len());
-        for generated in index.generated_types.values() {
-            types.insert(generated.type_id.clone(), generated.name.clone());
-        }
-        let mut predefined = HashMap::<String, Vec<(String, String)>>::new();
+        let mut result = Self::from_index_without_predefined(index);
+        let predefined = &mut result.predefined;
         for entry in index.objects.values() {
             if !matches!(
                 entry.kind.as_str(),
@@ -92,10 +80,27 @@ impl NameIndex {
                 }
             }
         }
+        result
+    }
+
+    pub(crate) fn from_index_without_predefined(index: &ConfigIndex) -> Self {
+        let mut names = HashMap::with_capacity(index.objects.len() + index.children.len());
+        for (full_name, entry) in &index.objects {
+            names.insert(entry.uuid.clone(), full_name.clone());
+        }
+        for (full_name, uuid) in &index.children {
+            names
+                .entry(uuid.clone())
+                .or_insert_with(|| full_name.clone());
+        }
+        let mut types = HashMap::with_capacity(index.generated_types.len());
+        for generated in index.generated_types.values() {
+            types.insert(generated.type_id.clone(), generated.name.clone());
+        }
         Self {
             names,
             types,
-            predefined,
+            predefined: HashMap::new(),
         }
     }
 
@@ -299,6 +304,11 @@ pub fn configuration_objects(row: &Brace) -> Result<Vec<(String, String)>> {
     super::root::export::top_level_objects(row)
 }
 
+/// A physically declared root family; an empty list and an unknown slot differ.
+pub(crate) fn declared_configuration_family(row: &Brace, kind: &str) -> Result<Option<Vec<String>>> {
+    super::root::export::declared_family(row, kind)
+}
+
 /// What the row of an owned object (a recalculation, a nested subsystem)
 /// contributes to a name index. Its names start with its owner's full name
 /// (`owner`, `CalculationRegister.X`), which its own row does not hold: the
@@ -432,7 +442,9 @@ pub(crate) fn short(node: &Brace) -> String {
     }
 }
 
-/// Stored text -> XML text: the rows keep CRLF, the XML writes LF.
+/// Stored text -> XML text: the rows keep CRLF, while XML writes LF.
+/// Historical `\r\r\n` becomes `\r\n`, which `escape` emits literally
+/// (matching native 1C XML) instead of escaping `\r` as `&#xD;`.
 pub(crate) fn xml_text(text: &str) -> String {
     if text.contains('\r') {
         text.replace("\r\n", "\n")
@@ -587,13 +599,17 @@ fn write_element(out: &mut String, element: &Element, depth: usize) {
 }
 
 /// `&`, `<`, `>` everywhere; `"` in attribute values.
+/// Standalone `\r` is escaped as `&#xD;`, whereas `\r\n` in element text
+/// (originating from stored `\r\r\n`) is written literally as `\r\n`.
 fn escape(out: &mut String, text: &str, attribute: bool) {
-    for ch in text.chars() {
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
         match ch {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
             '"' if attribute => out.push_str("&quot;"),
+            '\r' if !attribute && chars.peek() == Some(&'\n') => out.push('\r'),
             '\r' => out.push_str("&#xD;"),
             _ => out.push(ch),
         }
@@ -804,5 +820,19 @@ mod tests {
         assert_eq!(names.types.len(), 3);
         assert_eq!(names.types[2].name, "EnumList.E");
         fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn xml_text_preserves_double_cr_lf_as_literal_crlf_without_cr_entity() {
+        assert_eq!(xml_text("line1\r\r\nline2\r\nline3"), "line1\r\nline2\nline3");
+        let mut out = String::new();
+        escape(&mut out, &xml_text("line1\r\r\nline2\r\nline3"), false);
+        assert_eq!(out, "line1\r\nline2\nline3");
+        let mut bare_cr = String::new();
+        escape(&mut bare_cr, "a\rb", false);
+        assert_eq!(bare_cr, "a&#xD;b");
+        let mut attr_crlf = String::new();
+        escape(&mut attr_crlf, "a\r\nb", true);
+        assert_eq!(attr_crlf, "a&#xD;\nb");
     }
 }

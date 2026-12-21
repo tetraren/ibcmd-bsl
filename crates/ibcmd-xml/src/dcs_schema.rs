@@ -2978,6 +2978,7 @@ enum RewriteMode {
 struct RewriteContext<'a> {
     policy: &'a DcsInnerSchemaPolicy,
     reference_types: &'a BTreeMap<String, String>,
+    reference_type_names: BTreeSet<&'a str>,
     type_set_types: &'a BTreeMap<String, String>,
     opaque_type_ids: &'a BTreeSet<String>,
     style_item_names: &'a BTreeMap<String, String>,
@@ -3532,6 +3533,45 @@ const DESIGN_TIME_VALUE_EXPANDED_NAME: &str =
     "{http://v8.1c.ru/8.1/data-composition-system/core}DesignTimeValue";
 const CURRENT_CONFIG_ANY_REF_EXPANDED_NAME: &str =
     "{http://v8.1c.ru/8.1/data/enterprise/current-config}AnyRef";
+const CURRENT_CONFIG_EXPANDED_PREFIX: &str =
+    "{http://v8.1c.ru/8.1/data/enterprise/current-config}";
+
+fn is_dangling_current_config_ref_type(
+    reference_type_names: &BTreeSet<&str>,
+    expanded: &str,
+) -> bool {
+    let Some(local) = expanded.strip_prefix(CURRENT_CONFIG_EXPANDED_PREFIX) else {
+        return false;
+    };
+    let Some((kind_ref, name)) = local.split_once('.') else {
+        return false;
+    };
+    if name.is_empty() || name.contains('.') {
+        return false;
+    }
+    if !matches!(
+        kind_ref,
+        "CatalogRef"
+            | "DocumentRef"
+            | "EnumRef"
+            | "ChartOfCharacteristicTypesRef"
+            | "ChartOfAccountsRef"
+            | "ChartOfCalculationTypesRef"
+            | "ExchangePlanRef"
+            | "BusinessProcessRef"
+            | "TaskRef"
+    ) {
+        return false;
+    }
+    if reference_type_names.contains(local) {
+        return false;
+    }
+    let family_prefix = format!("{kind_ref}.");
+    reference_type_names
+        .range(family_prefix.as_str()..)
+        .next()
+        .is_some_and(|first| first.starts_with(family_prefix.as_str()))
+}
 
 /// Expands a prefixed attribute name against the scopes in effect. An
 /// unprefixed attribute is in no namespace, which is never what a caller
@@ -3757,9 +3797,11 @@ pub fn rewrite_dcs_primary_schema_storage_document(
     let policy = policy()?;
     let body = storage_document_body(bytes, "primary schema")?;
     let tokens = scan_raw_tokens(body)?;
+    let reference_type_names = reference_types.values().map(String::as_str).collect();
     let context = RewriteContext {
         policy: &policy,
         reference_types,
+        reference_type_names,
         type_set_types,
         opaque_type_ids,
         style_item_names,
@@ -3859,9 +3901,11 @@ pub fn rewrite_dcs_terminal_area_template_storage_fragment(
         }
     }
     let selected = RefCell::new(BTreeSet::new());
+    let reference_type_names = reference_types.values().map(String::as_str).collect();
     let context = RewriteContext {
         policy: &policy,
         reference_types,
+        reference_type_names,
         type_set_types,
         opaque_type_ids,
         style_item_names,
@@ -4044,7 +4088,7 @@ fn rewrite_tokens(
                 let closing = tag.starts_with("</");
                 let mut resolved_type_qname: Option<String> = None;
                 if let Some(value) = pending.take() {
-                    let Some(state) = frames.last() else {
+                    let Some(state) = frames.last_mut() else {
                         if !value.trim().is_empty() {
                             return Err(DcsInnerSchemaError::Malformed("text outside root".into()));
                         }
@@ -4064,52 +4108,72 @@ fn rewrite_tokens(
                         }
                         RewriteFrame::TypeId | RewriteFrame::AppIndex => {}
                         _ if state.text == RewriteTextKind::TypeQName => {
-                            let mut resolved = rewrite_qname_value(
-                                policy,
-                                &scopes,
-                                &state.renamed,
-                                "xsi:type",
-                                value,
-                            )?;
-                            // The configuration's "any reference" type set is
-                            // stored under one name and published under
-                            // another. `DataProcessors/
-                            // ЗаменаИОбъединениеЭлементов/Templates/
-                            // ОсновнаяСхемаКомпоновкиДанных` and
-                            // `Reports/ИспользованиеСчетовИСубконто
-                            // МеждународныйУчет/Templates/ПоказателиОтчетов`
-                            // of ERP УХ 3.2.12.6 both store
-                            // `<TypeSet …>dNp1:AnyRef</TypeSet>` and the
-                            // platform exports `dNp1:AnyIBRef`. Over every
-                            // `.xml` of ERP УХ 3.2.12.6, 1С:УТ 11.5.27.75,
-                            // БСП demo/base 3.1.12.297, Документооборот КОРП
-                            // 3.0.21.3, MDM_Management, Web_Service and WMS5
-                            // the platform writes `AnyIBRef` 1 379 times --
-                            // 1 321 in forms and 58 in templates -- and
-                            // `AnyRef` not once, in either `<Type>` or
-                            // `<TypeSet>`, so the storage spelling is not one
-                            // the source direction ever carries. The uuid
-                            // form of the same type set already resolves to
-                            // `AnyIBRef` through the type index; only the
-                            // lexical one fell through untouched.
-                            if expanded_qname(&scopes, value).as_deref()
-                                == Some(CURRENT_CONFIG_ANY_REF_EXPANDED_NAME)
+                            let expanded = expanded_qname(&scopes, value);
+                            // Native 1C omits `<v8:Type>` entries that reference a
+                            // metadata object removed from the configuration (e.g.
+                            // `DocumentRef.<DeletedDoc>`), while keeping valid
+                            // entries in the same `<v8:Type>` list intact.
+                            if state.literal_type_start.is_some()
+                                && expanded.as_deref().is_some_and(|expanded| {
+                                    is_dangling_current_config_ref_type(
+                                        &context.reference_type_names,
+                                        expanded,
+                                    )
+                                })
                             {
-                                let renamed = {
-                                    let (prefix, _) = split_prefix(&resolved);
-                                    if prefix.is_empty() {
-                                        "AnyIBRef".to_owned()
-                                    } else {
-                                        format!("{prefix}:AnyIBRef")
-                                    }
-                                };
-                                resolved = renamed;
+                                state.omit_if_empty = true;
+                                state.literal_type_start = None;
+                            } else {
+                                let mut resolved = rewrite_qname_value(
+                                    policy,
+                                    &scopes,
+                                    &state.renamed,
+                                    "xsi:type",
+                                    value,
+                                )?;
+                                // The configuration's "any reference" type set is
+                                // stored under one name and published under
+                                // another. `DataProcessors/
+                                // ЗаменаИОбъединениеЭлементов/Templates/
+                                // ОсновнаяСхемаКомпоновкиДанных` and
+                                // `Reports/ИспользованиеСчетовИСубконто
+                                // МеждународныйУчет/Templates/ПоказателиОтчетов`
+                                // of ERP УХ 3.2.12.6 both store
+                                // `<TypeSet …>dNp1:AnyRef</TypeSet>` and the
+                                // platform exports `dNp1:AnyIBRef`. Over every
+                                // `.xml` of ERP УХ 3.2.12.6, 1С:УТ 11.5.27.75,
+                                // БСП demo/base 3.1.12.297, Документооборот КОРП
+                                // 3.0.21.3, MDM_Management, Web_Service and WMS5
+                                // the platform writes `AnyIBRef` 1 379 times --
+                                // 1 321 in forms and 58 in templates -- and
+                                // `AnyRef` not once, in either `<Type>` or
+                                // `<TypeSet>`, so the storage spelling is not one
+                                // the source direction ever carries. The uuid
+                                // form of the same type set already resolves to
+                                // `AnyIBRef` through the type index; only the
+                                // lexical one fell through untouched.
+                                if expanded.as_deref() == Some(CURRENT_CONFIG_ANY_REF_EXPANDED_NAME)
+                                {
+                                    let target_local = type_set_types
+                                        .get("280f5f0e-9c8a-49cc-bf6d-4d296cc17a63")
+                                        .map(String::as_str)
+                                        .unwrap_or("AnyIBRef");
+                                    let renamed = {
+                                        let (prefix, _) = split_prefix(&resolved);
+                                        if prefix.is_empty() {
+                                            target_local.to_owned()
+                                        } else {
+                                            format!("{prefix}:{target_local}")
+                                        }
+                                    };
+                                    resolved = renamed;
+                                }
+                                out.push_str(&resolved);
+                                // The source-direction QName is what the builtin
+                                // sort-bounds table is keyed by, so it is kept for
+                                // the closing tag to record.
+                                resolved_type_qname = Some(resolved);
                             }
-                            out.push_str(&resolved);
-                            // The source-direction QName is what the builtin
-                            // sort-bounds table is keyed by, so it is kept for
-                            // the closing tag to record.
-                            resolved_type_qname = Some(resolved);
                         }
                         _ if state.text == RewriteTextKind::ColorValue => {
                             let rendered = rewrite_color_value(
@@ -6925,6 +6989,59 @@ mod tests {
         assert!(
             text.contains(r#"xsi:type="v8ui:Picture" ref="0:e91118e9-d054-41a1-bfe9-343179718f33""#),
             "unexpected terminal fragment: {text}"
+        );
+    }
+
+    #[test]
+    fn primary_schema_omits_dangling_current_config_ref_type() {
+        let primary = concat!(
+            "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n",
+            "<SchemaFile xmlns=\"\" xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">\r\n",
+            "\t<dataCompositionSchema xmlns=\"http://v8.1c.ru/8.1/data-composition-system/schema\">\r\n",
+            "\t\t<parameter>\r\n",
+            "\t\t\t<name>Doc</name>\r\n",
+            "\t\t\t<valueType>\r\n",
+            "\t\t\t\t<Type xmlns=\"http://v8.1c.ru/8.1/data/core\" xmlns:d5p1=\"http://v8.1c.ru/8.1/data/enterprise/current-config\">d5p1:DocumentRef.ExistingDoc</Type>\r\n",
+            "\t\t\t\t<Type xmlns=\"http://v8.1c.ru/8.1/data/core\" xmlns:d5p1=\"http://v8.1c.ru/8.1/data/enterprise/current-config\">d5p1:DocumentRef.DeletedDoc</Type>\r\n",
+            "\t\t\t</valueType>\r\n",
+            "\t\t</parameter>\r\n",
+            "\t</dataCompositionSchema>\r\n",
+            "</SchemaFile>"
+        );
+        let reference_types = BTreeMap::from([(
+            "11111111-1111-1111-1111-111111111111".to_owned(),
+            "DocumentRef.ExistingDoc".to_owned(),
+        )]);
+        let rewritten = rewrite_dcs_primary_schema_storage_document(
+            primary.as_bytes(),
+            &reference_types,
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+            &[],
+        )
+        .expect("primary schema with dangling DocumentRef should rewrite");
+        let text = std::str::from_utf8(&rewritten).unwrap();
+        assert!(text.contains("DocumentRef.ExistingDoc"), "text: {text}");
+        assert!(
+            !text.contains("DocumentRef.DeletedDoc"),
+            "dangling DocumentRef must be omitted: {text}"
+        );
+        // When the type index has no DocumentRef family at all (e.g., synthetic
+        // unit tests with an empty index), types are preserved untouched.
+        let untouched = rewrite_dcs_primary_schema_storage_document(
+            primary.as_bytes(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+            &[],
+        )
+        .expect("empty index should keep types intact");
+        assert!(
+            std::str::from_utf8(&untouched)
+                .unwrap()
+                .contains("DocumentRef.DeletedDoc")
         );
     }
 }

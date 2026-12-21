@@ -38,7 +38,8 @@
 //!   УХ roles (the rest carry Designer's edit history).
 //! * **Restrictions** of an object are sorted by right uuid (154/154 БСП and
 //!   4,395/4,395 ERP УХ objects), each `{<right>,\r\n{<n>,\r\n<block>…\r\n}\r\n}`
-//!   with a block `{1,"<condition>",0}` or `{1,"<condition>",1,\r\n<field>\r\n}`.
+//!   with a block `{1,"<condition>",N, <field> x N}`. ERP/УАТ confirms
+//!   N > 1 in the same condition, and native Rights.xml sorts its field names.
 //! * **Text** is stored with every line break the XML carries as `\n` written
 //!   `\r\n`, which inverts the export's single `\r\n` -> `\n` replacement: no
 //!   stored condition on either corpus holds a bare `\n` or a bare `\r`.
@@ -133,7 +134,7 @@ pub struct RightsRight {
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct RightsRestriction {
-    pub field: Option<String>,
+    pub fields: Vec<String>,
     pub condition: String,
 }
 
@@ -162,6 +163,50 @@ pub fn write_role_rights(
 ) -> Result<WrittenRoleRights, RoleRightsRefusal> {
     let document = parse_rights_xml(xml)?;
     write_role_rights_document(&document, source)
+}
+
+/// MergeCfg interprets the absence of the root differently from a full
+/// XML import. For a default-deny role, an absent root in a partial CF can
+/// enable all six launch modes. Store explicit denials without introducing
+/// a visible XML object. Stock XML loading also adds DataAdministration
+/// for an Administration grant; do not infer its converse or override a denial.
+pub(crate) fn write_role_rights_for_merge(
+    expected: &mut RightsDocument,
+    source: &dyn RoleRightsSource,
+    configuration: &str,
+) -> Result<WrittenRoleRights, RoleRightsRefusal> {
+    if expected.set_for_new_objects {
+        return write_role_rights_document(expected, source);
+    }
+    let name = format!("Configuration.{configuration}");
+    if let Some(root) = expected.objects.iter_mut().find(|o| o.name == name) {
+        if let Some(index) = root.rights.iter().position(|r| r.name == "Administration" && r.value) {
+            match root.rights.iter().find(|r| r.name == "DataAdministration") {
+                Some(right) if !right.value => {
+                    // The native XML loader revokes both in this case.
+                    // Refuse ambiguous hand-written input, never escalate it.
+                    return Err(RoleRightsRefusal::new(
+                        "Administration conflicts with explicit DataAdministration denial",
+                        name,
+                    ));
+                }
+                Some(_) => {}
+                None => root.rights.insert(index + 1, RightsRight {
+                    name: "DataAdministration".into(),
+                    value: true,
+                    restrictions: Vec::new(),
+                }),
+            }
+        }
+        return write_role_rights_document(expected, source);
+    }
+    let modes = CONFIGURATION_MODE_RIGHT_NAMES.into_iter()
+        .map(|name| RightsRight { name: name.into(), ..RightsRight::default() })
+        .collect();
+    expected.objects.push(RightsObject { name, rights: modes });
+    let result = write_role_rights_document(expected, source);
+    expected.objects.pop();
+    result
 }
 
 /// Compiles an already parsed `Rights.xml`.
@@ -347,7 +392,7 @@ fn write_object_rights(
         // alike) stores it as `{1,"",0}`.
         let whole_record_missing = restrictions
             .iter()
-            .all(|restriction| restriction.field.is_some());
+            .all(|restriction| !restriction.fields.is_empty());
         text.push_str(",\r\n{");
         text.push_str(uuid);
         text.push_str(",\r\n{");
@@ -358,14 +403,16 @@ fn write_object_rights(
         for restriction in *restrictions {
             text.push_str(",\r\n{1,");
             push_brace_text(&mut text, &stored_text(&restriction.condition));
-            match &restriction.field {
-                None => text.push_str(",0}"),
-                Some(field) => {
-                    text.push_str(",1,\r\n");
-                    text.push_str(&restriction_field(&object.name, field, source, field_refs)?);
-                    text.push_str("\r\n}");
-                }
+            text.push(',');
+            text.push_str(&restriction.fields.len().to_string());
+            for field in &restriction.fields {
+                text.push_str(",\r\n");
+                text.push_str(&restriction_field(&object.name, field, source, field_refs)?);
             }
+            if !restriction.fields.is_empty() {
+                text.push_str("\r\n");
+            }
+            text.push('}');
         }
         text.push_str("\r\n}\r\n}");
     }
@@ -574,7 +621,15 @@ fn resolve_object(
             })
         }
         _ => {
-            let field = if parts.len() == 2 {
+            let field = if kind == "ExternalDataSource" && parts.get(2) == Some(&"Table") {
+                // УАТ 8.3.27 stores ExternalDataSource table refs as 0,0
+                // (ItobCsmSvc) and their Field refs as 0,1 (track role).
+                match parts.as_slice() {
+                    [_, _, "Table", _] => false,
+                    [_, _, "Table", _, "Field", _] => true,
+                    _ => return Err(RoleRightsRefusal::new("unsupported external data source reference", name)),
+                }
+            } else if parts.len() == 2 {
                 false
             } else {
                 let category = parts[parts.len() - 2];
@@ -743,7 +798,7 @@ pub fn parse_rights_xml(xml: &[u8]) -> Result<RightsDocument, RoleRightsRefusal>
     let mut object = None::<RightsObject>;
     let mut right = None::<RightsRight>;
     let mut value_seen = false;
-    let mut restriction = None::<(Option<String>, Option<String>)>;
+    let mut restriction = None::<(Vec<String>, Option<String>)>;
     let mut template = None::<(Option<String>, Option<String>)>;
 
     loop {
@@ -814,7 +869,7 @@ pub fn parse_rights_xml(xml: &[u8]) -> Result<RightsDocument, RoleRightsRefusal>
                 }
                 (["Rights", "object", "right"], "name" | "value") => {}
                 (["Rights", "object", "right"], "restrictionByCondition") => {
-                    restriction = Some((None, None));
+                    restriction = Some((Vec::new(), None));
                 }
                 (
                     ["Rights", "object", "right", "restrictionByCondition"],
@@ -911,9 +966,10 @@ pub fn parse_rights_xml(xml: &[u8]) -> Result<RightsDocument, RoleRightsRefusal>
                 let restriction = restriction
                     .as_mut()
                     .ok_or_else(|| refuse("field outside a restriction".into()))?;
-                if restriction.0.replace(value).is_some() {
-                    return Err(refuse("restriction field repeated".into()));
+                if value.is_empty() || restriction.0.contains(&value) {
+                    return Err(refuse("restriction field repeated or empty".into()));
                 }
+                restriction.0.push(value);
             }
             (["Rights", "object", "right", "restrictionByCondition"], "condition") => {
                 let restriction = restriction
@@ -924,16 +980,19 @@ pub fn parse_rights_xml(xml: &[u8]) -> Result<RightsDocument, RoleRightsRefusal>
                 }
             }
             (["Rights", "object", "right"], "restrictionByCondition") => {
-                let (field, condition) = restriction
+                let (mut fields, condition) = restriction
                     .take()
                     .ok_or_else(|| refuse("unbalanced restriction".into()))?;
+                // This is a set of fields for one condition, not multiple
+                // conditions. 1C exports it by name, regardless of raw order.
+                fields.sort();
                 let condition =
                     condition.ok_or_else(|| refuse("restriction without a condition".into()))?;
                 right
                     .as_mut()
                     .ok_or_else(|| refuse("restriction outside a right".into()))?
                     .restrictions
-                    .push(RightsRestriction { field, condition });
+                    .push(RightsRestriction { fields, condition });
             }
             (["Rights", "object"], "right") => {
                 let right = right
@@ -1100,6 +1159,18 @@ impl SourceTreeRoleRightsSource {
                 }
             }
             (path, consumed)
+        } else if kind == "ExternalDataSource" && parts.get(2) == Some(&"Table") && parts.len() >= 4 {
+            if [parts[1], parts[3]].iter().any(|part| part.contains(['/', '\\', ':'])) {
+                return Err("invalid ExternalDataSource file name".into());
+            }
+            (
+                self.root
+                    .join("ExternalDataSources")
+                    .join(parts[1])
+                    .join("Tables")
+                    .join(format!("{}.xml", parts[3])),
+                4,
+            )
         } else if kind == "CalculationRegister"
             && parts.get(2) == Some(&"Recalculation")
             && parts.len() == 4
@@ -1358,6 +1429,7 @@ fn metadata_family_folder(kind: &str) -> Option<&'static str> {
         "FunctionalOptionsParameter" => "FunctionalOptionsParameters",
         "HTTPService" => "HTTPServices",
         "InformationRegister" => "InformationRegisters",
+        "Interface" => "Interfaces",
         "IntegrationService" => "IntegrationServices",
         "Report" => "Reports",
         "ScheduledJob" => "ScheduledJobs",
@@ -1390,6 +1462,31 @@ mod tests {
         fn declared_field_uuid(&self, _: &str, _: &str) -> Result<Option<String>, String> {
             Ok(None)
         }
+    }
+
+    #[test]
+    fn stock_partial_roles_keep_launch_modes_denied_and_admin_implications_directional() {
+        let mut document = RightsDocument::default();
+        let raw = write_role_rights_for_merge(&mut document, &Fixed, "C").unwrap();
+        let text = std::str::from_utf8(&raw.plain).unwrap();
+        assert_eq!(text.matches(",-1").count(), 6);
+        assert!(document.objects.is_empty());
+        assert!(!String::from_utf8(write_role_rights_document(&document, &Fixed).unwrap().plain)
+            .unwrap().contains("cccccccc-0000-4000-8000-000000000003"));
+        let grant = |name: &str, value| RightsRight {
+            name: name.into(), value, restrictions: Vec::new()
+        };
+        document.objects.push(RightsObject {
+            name: "Configuration.C".into(), rights: vec![grant("DataAdministration", true)],
+        });
+        write_role_rights_for_merge(&mut document, &Fixed, "C").unwrap();
+        assert_eq!(document.objects[0].rights.len(), 1);
+        document.objects[0].rights = vec![grant("Administration", true)];
+        let raw = write_role_rights_for_merge(&mut document, &Fixed, "C").unwrap();
+        assert_eq!(document.objects[0].rights[1], grant("DataAdministration", true));
+        assert_eq!(raw.plain, write_role_rights_for_merge(&mut document, &Fixed, "C").unwrap().plain);
+        document.objects[0].rights[1].value = false;
+        assert!(write_role_rights_for_merge(&mut document, &Fixed, "C").is_err());
     }
 
     #[test]
@@ -1481,6 +1578,23 @@ mod tests {
             "{0,900e3c92-6e18-4874-846a-b28780b5b54c,-1,d066966a-ff6a-4a41-bd68-6191cab083bc,1,"
         ));
         assert!(plain.ends_with("\r\n},\r\n{0},1,1,0,4294967295}"));
+    }
+
+    #[test]
+    fn keeps_several_fields_in_one_role_condition() {
+        let xml = br#"<Rights><setForNewObjects>false</setForNewObjects>
+            <setForAttributesByDefault>false</setForAttributesByDefault>
+            <independentRightsOfChildObjects>false</independentRightsOfChildObjects>
+            <object><name>Catalog.A</name><right><name>Read</name><value>true</value>
+            <restrictionByCondition><condition>exception</condition></restrictionByCondition>
+            <restrictionByCondition><field>Ref</field><field>Code</field><condition/></restrictionByCondition>
+            </right></object></Rights>"#;
+        let written = write_role_rights(xml, &Fixed).unwrap();
+        let plain = String::from_utf8(written.plain).unwrap();
+        assert!(plain.contains("{1,\"exception\",0},\r\n{1,\"\",2,"));
+        let restrictions = &parse_rights_xml(xml).unwrap().objects[0].rights[0].restrictions;
+        assert_eq!(restrictions[0].condition, "exception");
+        assert_eq!(restrictions[1].fields, ["Code", "Ref"]);
     }
 
     #[test]

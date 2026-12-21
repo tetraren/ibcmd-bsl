@@ -937,6 +937,18 @@ where
         {
             FormChoiceListValue::DesignTimeRef(resolve_reference(type_id.trim(), value_id.trim())?)
         }
+        // A nonempty string can be a cached value of a design-time enum
+        // reference, not a string literal. Native V64 .2490 spells both
+        // records as references to their UUID pair and never prints the cache.
+        // Match the exact legacy revision-0 S carrier and require a
+        // resolvable non-empty pair. Revision 1 has a seventh member and
+        // remains outside this parser's measured physical envelope.
+        ("S", [_, cached])
+            if mode.trim() == "0" && reference_ids_are_set(type_id, value_id) =>
+        {
+            exact_1c_string(cached)?;
+            FormChoiceListValue::DesignTimeRef(resolve_reference(type_id.trim(), value_id.trim())?)
+        }
         ("B", [_, boolean])
             if layout == FormChoiceListLayoutProfile::InputFieldExtendedOptions
                 && mode.trim() == "1"
@@ -1552,6 +1564,46 @@ mod form_choice_list_tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn stock_cached_string_choice_list_resolves_uuid_pair_without_literal_fallback() {
+        let type_key = "218cf837-51d9-4c0b-9ba9-7135f6760785";
+        let a = "539aaabc-ee9c-4308-a451-086a36fe3d00";
+        let b = "f4292ba6-a677-4ebe-9f60-1d3c29145218";
+        let read = |mode: &str, carrier: &str, ty: &str, value: &str| {
+            parse_form_choice_list(
+                &envelope(&item(mode, carrier, ty, value)),
+                FormChoiceListLayoutProfile::RadioButtonOptions,
+                |_| None,
+                |ty, v| match (ty == type_key, v == a, v == b) {
+                    (true, true, false) => Some("Enum.Test.EnumValue.A".to_owned()),
+                    (true, false, true) => Some("Enum.Test.EnumValue.B".to_owned()),
+                    _ => None,
+                },
+                |_, _| None,
+            )
+        };
+        for (physical, key, member) in [
+            (r#"{"S","cached A"}"#, a, "Enum.Test.EnumValue.A"),
+            (r#"{"S","cached ""B"""}"#, b, "Enum.Test.EnumValue.B"),
+            (r#"{"U"}"#, b, "Enum.Test.EnumValue.B"),
+        ] {
+            let item = read("0", physical, type_key, key).unwrap();
+            assert_eq!(item.items()[0].value(), &FormChoiceListValue::DesignTimeRef(member.to_owned()));
+        }
+        let literal = read("1", r#"{"S","cached A"}"#, FORM_CHOICE_LIST_STRING_TYPE_ID, NIL).unwrap();
+        assert_eq!(literal.items()[0].value(), &FormChoiceListValue::String("cached A".to_owned()));
+        for (mode, raw, ty, key) in [
+            ("0", r#"{"S","cached A"}"#, type_key, "aff86d80-56df-41ec-ac9f-cff1122d215d"),
+            ("0", r#"{"S","cached A"}"#, type_key, NIL),
+            ("0", r#"{"S","cached A"}"#, "not-a-uuid", a),
+            ("0", r#"{"S",7}"#, type_key, a),
+            ("0", r#"{"S","cached A",0}"#, type_key, a),
+            ("1", r#"{"S","cached A"}"#, type_key, a),
+        ] {
+            assert!(read(mode, raw, ty, key).is_none(), "{mode} {raw} {ty} {key}");
+        }
     }
 
     #[test]
@@ -5915,6 +5967,11 @@ impl ConfigurationPropertiesEvidencedDefaultBlockPolicy {
         32
     }
 
+    /// CommonForm UUID in the 8.3.27.2490 and 8.5.1.1343 native matrix.
+    pub fn default_dynamic_list_settings_form_tuple_field(&self) -> usize {
+        35
+    }
+
     /// Tuple field of `<DefaultSearchForm>`: 1Cv8 carries the design-time
     /// uuid of `CommonForm.ФормаПоиска` there and prints it; the clean-room
     /// fixture `search_form` (8.3.27.2214) pins it again.
@@ -5927,12 +5984,12 @@ impl ConfigurationPropertiesEvidencedDefaultBlockPolicy {
     /// assumed -- only by requiring byte identity with the evidenced
     /// all-default reference. Everything not listed here is either decoded
     /// from its own coordinate (fields
-    /// 1..8, 10, 13, 14, 15, 16, 22..26, 28..33, 36..39, 41, 43, 53, 59) or
+    /// 1..8, 10, 13, 14, 15, 16, 22..26, 28..33, 35..39, 41, 43, 53, 59) or
     /// carries no `<Properties>` output at all (fields 12, 40 and 51 -- see
     /// [`Self::tuple_fields_without_properties_output`]).
     pub fn unproven_tuple_fields(&self) -> &'static [usize] {
         &[
-            0, 9, 11, 17, 18, 19, 20, 21, 27, 34, 35, 42, 44, 45, 46, 47, 48, 49, 50, 52, 54, 55,
+            0, 9, 11, 17, 18, 19, 20, 21, 27, 34, 42, 44, 45, 46, 47, 48, 49, 50, 52, 54, 55,
             56, 57, 58, 60,
         ]
     }
@@ -18360,8 +18417,11 @@ pub mod metadata_storage_facts {
                 fields.get(1).map(|v| v.trim()),
                 fields.len(),
             ) {
-                (Some("13"), Some("24"), 50) => (false, &[]),
-                (Some("12"), Some("23"), 48) => (false, &[DATA_HISTORY]),
+                // Revision 9 occurs on both sides of ChoiceHistory. The
+                // count, arity and ordered property UUIDs must all agree.
+                (Some("12" | "13"), Some("24"), 50) => (false, &[]),
+                (Some("9" | "11" | "12"), Some("23"), 48) => (false, &[DATA_HISTORY]),
+                (Some("9"), Some("22"), 46) => (false, &[DATA_HISTORY, CHOICE_HISTORY]),
                 (Some("8"), Some("21"), 44) => {
                     (false, &[DATA_HISTORY, CREATE_ON_INPUT, CHOICE_HISTORY])
                 }
@@ -18571,6 +18631,11 @@ pub mod metadata_child_storage_facts {
                 "12" if fields.len() == 5 => Some(Self {
                     application_purposes_slot: Some(4),
                 }),
+                // Historical form descriptor rev 9 (`{9, header, includeHelp, formType}`)
+                // predates explicit UsePurposes and falls back to default purposes.
+                "9" if fields.len() == 4 => Some(Self {
+                    application_purposes_slot: None,
+                }),
                 _ => None,
             }
         }
@@ -18639,6 +18704,9 @@ pub mod metadata_child_storage_facts {
             let form =
                 FormMetadataRecordLayout::from_fields(&["12", "", "", "", "purposes"]).unwrap();
             assert_eq!(form.application_purposes_slot, Some(4));
+            let legacy9 = FormMetadataRecordLayout::from_fields(&["9", "", "", ""]).unwrap();
+            assert_eq!(legacy9.application_purposes_slot, None);
+            assert!(FormMetadataRecordLayout::from_fields(&["9", "", ""]).is_none());
             assert!(FormMetadataRecordLayout::from_fields(&["11", "", "", "", ""]).is_none());
             let mut fields = vec![""; 21];
             fields[0] = "25";

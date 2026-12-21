@@ -715,17 +715,16 @@ fn xdto_package_item(value_type: &str, value: String) -> Element {
         .child(leaf("xr:Value", value).attr("type", value_type))
 }
 
-/// `{1,{4,"Namespace",<header>,{0,N,<package refs>},"descriptor",{M,"ns"...},
-/// reuse,max age},1,{<operations>,K,{{1,<header>,<type>,nillable,
-/// transactioned,"procedure",lock mode},1,{<parameters>,L,{{0,<header>,
-/// <type>,nillable,direction},0}...}}...}}`
+/// Legacy Interface descriptor, not the independent binary menu body.
+/// 8.3.27.2490 native false/true changes member 1 from 1 to 0; member 3
+/// stays 1. The native 8.3.10 false sample has the same descriptor.
 fn interface_object(payload: &Brace) -> Result<Element> {
     let fields = record(payload, "7", "Interface")?;
     let head = header(item(fields, 2)?)?;
-    // Stored as `{7,1,<header>,1}` in 8.3.10 where Switchable exports as `false`.
-    let switchable = match fields.get(3).and_then(Brace::as_atom) {
-        Some("0") => "true",
-        _ => "false",
+    let switchable = match atom(item(fields, 1)?)? {
+        "0" => "true",
+        "1" => "false",
+        _ => bail!("invalid legacy Interface Switchable flag"),
     };
     let properties = header_properties(&head)?.child(leaf("Switchable", switchable));
     Ok(object("Interface", &head.uuid).child(properties))

@@ -224,6 +224,13 @@ const BUILTIN_TYPES: &[(&str, &str)] = &[
         "bc587f20-35d9-11d6-a3c7-0050bae0a776",
     ),
     ("cfg:CatalogManager", "82faabf3-7f9b-4b2e-b499-98876415f270"),
+    // The platform-wide manager types for FormGetProcessing subscriptions.
+    // Distinct from the generated, object-specific cfg:*Manager.Name types.
+    (
+        "cfg:DataProcessorManager",
+        "6ba5b296-4aa6-4099-9087-821f2d1252d1",
+    ),
+    ("cfg:ReportManager", "b63dd3d0-6d1b-4c66-bdb2-b065e282a777"),
     (
         "cfg:DocumentManager",
         "26dd1dee-252a-4942-b4b5-62ea44ed8030",

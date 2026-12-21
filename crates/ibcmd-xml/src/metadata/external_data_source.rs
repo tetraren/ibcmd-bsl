@@ -1,4 +1,4 @@
-//! Closed source admission for the currently implemented empty EDS layout.
+//! Closed source admission for the measured ExternalDataSource descriptor layouts.
 //! Namespace/identity/generated types are read by the existing canonical
 //! envelope decoder. Unknown fields are refused, never lost by the CF encoder.
 
@@ -81,6 +81,25 @@ pub fn decode_empty_external_data_source(
     profile: ProfileId,
     path: ObjectPath,
 ) -> Result<MetadataEnvelope, MetadataDecodeError> {
+    decode_external_data_source(document, profile, path, false)
+}
+
+/// The same native envelope with separately stored, named Table children.
+/// This does not admit cube/function children or inline descriptors.
+pub fn decode_table_external_data_source(
+    document: &XmlDocument,
+    profile: ProfileId,
+    path: ObjectPath,
+) -> Result<MetadataEnvelope, MetadataDecodeError> {
+    decode_external_data_source(document, profile, path, true)
+}
+
+fn decode_external_data_source(
+    document: &XmlDocument,
+    profile: ProfileId,
+    path: ObjectPath,
+    allow_tables: bool,
+) -> Result<MetadataEnvelope, MetadataDecodeError> {
     let uris = resolve_namespaces(document.root())?;
     let root = document.root();
     if !typed(root, "MetaDataObject", Some(MD_NAMESPACE), &uris) {
@@ -117,10 +136,15 @@ pub fn decode_empty_external_data_source(
     attributes(info, &[])?;
     attributes(props, &[])?;
     attributes(child_objects, &[])?;
-    if !elements(child_objects)?.is_empty() {
-        return Err(invalid(
-            "nonempty ExternalDataSource requires a child codec",
-        ));
+    let mut names = BTreeSet::new();
+    for child in elements(child_objects)? {
+        if !allow_tables || !typed(child, "Table", Some(MD_NAMESPACE), &uris) {
+            return Err(invalid("unsupported ExternalDataSource child family"));
+        }
+        let name = scalar(child)?;
+        if name.trim() != name || name.is_empty() || !names.insert(name) {
+            return Err(invalid("invalid or duplicate ExternalDataSource Table name"));
+        }
     }
     let values = elements(props)?;
     if values.len() != 4 {

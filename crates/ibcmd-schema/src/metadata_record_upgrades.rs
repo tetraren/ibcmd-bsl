@@ -28,6 +28,27 @@ pub fn history_owner_upgrade(revision: &str, members: usize) -> Option<OwnerReco
         ("38", 51) => ("40", ",0,0"),
         ("37", 50) => ("40", ",0,0,0"),
         ("34", 46) => ("40", ",2,{1,{0,0}},{1,2,0},0,0,0,0"),
+        // ChartOfCalculationTypes rev 33 (60 members) predates the 3 DataHistory fields of rev 35 (63).
+        ("33", 60) => ("35", ",0,0,0"),
+        _ => return None,
+    };
+    Some(OwnerRecordUpgrade {
+        target_revision,
+        appended_members,
+    })
+}
+
+/// Two families share the same five-collection envelope. Their owner
+/// revisions and appended members are not interchangeable; the kind comes
+/// from the configuration, never from an application name or XML path.
+pub fn plan_owner_upgrade(kind: &str, rev: &str, members: usize) -> Option<OwnerRecordUpgrade> {
+    let (target_revision, appended_members) = match (kind, rev, members) {
+        ("ExchangePlan", "35", 49) => ("36", ",0"),
+        ("ExchangePlan", "33", 46) => ("36", ",0,0,0,0"),
+        ("ExchangePlan", "31" | "32", 45) => ("36", ",0,0,0,0,0"),
+        ("ExchangePlan", "28", 41) => ("36", ",1,{1,{0,0}},{1,2,0},0,0,0,0,0,0"),
+        ("ChartOfCharacteristicTypes", "32", 56) => ("34", ",0,0,0"),
+        ("ChartOfCharacteristicTypes", "27", 51) => ("34", ",1,{1,{0,0}},0,{1,2,0},0,0,0,0"),
         _ => return None,
     };
     Some(OwnerRecordUpgrade {
@@ -88,6 +109,37 @@ pub const ATTRIBUTE_WRAPPER_UPGRADES: &[AttributeWrapperUpgrade] = &[
         source_members: 5,
         target_revision: "8",
         appended_members: "",
+    },
+    AttributeWrapperUpgrade {
+        collection_id: "1a1b4fea-e093-470d-94ff-1d2f16cda2ab",
+        source_revision: "1",
+        source_members: 4,
+        target_revision: "3",
+        appended_members: ",1",
+    },
+    AttributeWrapperUpgrade {
+        collection_id: "31182525-9346-4595-81f8-6f91a72ebe06",
+        source_revision: "1",
+        source_members: 5,
+        target_revision: "2",
+        appended_members: ",1",
+    },
+    // ChartOfCalculationTypes direct attribute wrapper rev 2 (4 members) predates
+    // rev 4 (7 members: DataHistory=Use, 0, {1, nil-uuid}); rev 3 (5 members)
+    // already carries DataHistory and predates the trailing 0 and {1, nil-uuid}.
+    AttributeWrapperUpgrade {
+        collection_id: "0dc22ad2-476a-4794-afae-cfa7ed251752",
+        source_revision: "2",
+        source_members: 4,
+        target_revision: "4",
+        appended_members: ",1,0,{1,00000000-0000-0000-0000-000000000000}",
+    },
+    AttributeWrapperUpgrade {
+        collection_id: "0dc22ad2-476a-4794-afae-cfa7ed251752",
+        source_revision: "3",
+        source_members: 5,
+        target_revision: "4",
+        appended_members: ",0,{1,00000000-0000-0000-0000-000000000000}",
     },
 ];
 
@@ -178,8 +230,19 @@ mod tests {
             history_owner_upgrade("46", 53).unwrap().target_revision,
             "56"
         );
+        let coct = history_owner_upgrade("33", 60).unwrap();
+        assert_eq!(coct.target_revision, "35");
+        assert_eq!(coct.appended_members, ",0,0,0");
+        assert!(history_owner_upgrade("33", 61).is_none());
         assert!(!ATTRIBUTE_WRAPPER_UPGRADES[0].accepts("3", 5, "{24,x}"));
         assert!(ATTRIBUTE_WRAPPER_UPGRADES[0].accepts("3", 5, "{27,x}"));
+        let coct_attr = ATTRIBUTE_WRAPPER_UPGRADES
+            .iter()
+            .find(|u| u.collection_id == "0dc22ad2-476a-4794-afae-cfa7ed251752")
+            .unwrap();
+        assert!(coct_attr.accepts("2", 4, "{27,x}"));
+        assert!(!coct_attr.accepts("4", 7, "{27,x}"));
+        assert_eq!(coct_attr.target_revision, "4");
         assert!(!LegacyMetadataRecordLayout::command_picture("4", 8));
         assert!(!LegacyMetadataRecordLayout::common_command_envelope("2", 3));
     }

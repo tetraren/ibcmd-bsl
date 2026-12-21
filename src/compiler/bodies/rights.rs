@@ -180,6 +180,7 @@ pub(crate) fn decode_evidenced_role_rights(
 /// delegates structural validation to this codec.
 pub(crate) fn decode_compatible_role_rights(
     blob: &[u8],
+    historical_owner: &dyn Fn(&str) -> bool,
 ) -> Result<RoleRightsBody, RightsCodecError> {
     let plain = inflate(blob)?;
     let native = if plain.starts_with(b"\xef\xbb\xbf") {
@@ -187,7 +188,7 @@ pub(crate) fn decode_compatible_role_rights(
     } else {
         parse_without_bom(&plain)?
     };
-    let summary = validate_native(&native)?;
+    let summary = validate_native_for_export(&native, Some(historical_owner))?;
     Ok(RoleRightsBody { native, summary })
 }
 
@@ -306,8 +307,21 @@ fn native_rights(rights: &[RoleRightModel]) -> Result<NativeValue, RightsCodecEr
 }
 
 fn validate_native(root: &NativeValue) -> Result<RoleRightsSummary, RightsCodecError> {
+    validate_native_for_export(root, None)
+}
+
+/// The public decoder and all writers remain strict. Only XML export
+/// resolves older role layouts, and only on a known, direct owner.
+fn validate_native_for_export(
+    root: &NativeValue,
+    historical_owner: Option<&dyn Fn(&str) -> bool>,
+) -> Result<RoleRightsSummary, RightsCodecError> {
     let fields = exact_list(root, 7, "Role Rights root")?;
-    if !matches!(required_token(&fields[0], "Role Rights marker")?, "9" | "10") {
+    let revision = required_token(&fields[0], "Role Rights marker")?;
+    let main_export = historical_owner.is_some() && crate::mssql_dump::extension::active().is_none();
+    let v8 = main_export && revision == "8"
+        && required_token(&fields[5], "legacy child-rights flag")? == "0";
+    if !v8 && !matches!(revision, "9" | "10") {
         return Err(RightsCodecError::InvalidShape("Role Rights marker"));
     }
     let objects = required_list(&fields[1], "Role Rights object table")?;
@@ -320,7 +334,16 @@ fn validate_native(root: &NativeValue) -> Result<RoleRightsSummary, RightsCodecE
     for entry in &objects[1..] {
         let entry = exact_list(entry, 2, "Role Rights object entry")?;
         validate_object_reference(&entry[0])?;
-        validate_rights_table(&entry[1])?;
+        let reference = required_list(&entry[0], "Role Rights object reference")?;
+        let permits_repetition = main_export && revision == "10"
+            && required_token(&fields[3], "setForNewObjects")? == "4294967295"
+            && reference.len() == 4
+            && matches!(&reference[2], NativeValue::Token(s) if s == "0")
+            && matches!(&reference[3], NativeValue::Token(s) if s == "0")
+            && historical_owner.is_some_and(|known| {
+                matches!(&reference[1], NativeValue::Token(id) if known(id))
+            });
+        validate_rights_table(&entry[1], permits_repetition)?;
     }
     let templates = required_list(&fields[2], "Role Rights restriction template table")?;
     let restriction_template_count =
@@ -396,7 +419,10 @@ fn validate_object_reference(value: &NativeValue) -> Result<(), RightsCodecError
     Ok(())
 }
 
-fn validate_rights_table(value: &NativeValue) -> Result<(), RightsCodecError> {
+fn validate_rights_table(
+    value: &NativeValue,
+    permits_repetition: bool,
+) -> Result<(), RightsCodecError> {
     let fields = required_list(value, "Role Rights values")?;
     let marker = required_token(
         fields.first().ok_or(RightsCodecError::InvalidShape(
@@ -440,12 +466,20 @@ fn validate_rights_table(value: &NativeValue) -> Result<(), RightsCodecError> {
         let uuid = required_token(&pair[0], "Role right UUID")?;
         let uuid =
             ObjectUuid::parse(uuid).map_err(|_| RightsCodecError::InvalidUuid(uuid.to_owned()))?;
-        if !right_ids.insert(uuid) {
+        if !right_ids.insert(uuid) && !permits_repetition {
             return Err(RightsCodecError::InvalidShape(
                 "Role right UUID is duplicated within an object",
             ));
         }
         parse_role_bool(&pair[1])?;
+    }
+    if right_ids.len() != count && fields[pair_start..pairs_end]
+        .chunks_exact(2)
+        .any(|pair| !matches!(&pair[1], NativeValue::Token(s) if matches!(s.as_str(), "-1" | "1")))
+    {
+        return Err(RightsCodecError::InvalidShape(
+            "historical duplicate rights require explicit grants or denials",
+        ));
     }
     if let Some(index) = restrictions_index {
         let restriction_count = parse_count(fields.get(index), "Role restriction count")?;
@@ -713,6 +747,34 @@ mod tests {
         assert!(plain.contains(
             "{1,aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa,1,{-13,03f171e8-326f-41c6-9fa5-932a0b12cddf},1}"
         ));
+    }
+
+    #[test]
+    fn legacy_role_validation_is_export_only_and_reference_scoped() {
+        let profile = RightsCodecProfile::fixture();
+        let base = std::str::from_utf8(ONE_OBJECT).unwrap();
+        let old = deflate_bytes(base.replacen("{10,", "{8,", 1).as_bytes()).unwrap();
+        assert!(decode_role_rights(&profile, &old).is_err());
+        assert!(decode_compatible_role_rights(&old, &|_| false).is_ok());
+        let next = deflate_bytes(base.replacen("{10,", "{7,", 1).as_bytes()).unwrap();
+        assert!(decode_compatible_role_rights(&next, &|_| true).is_err());
+
+        let key = "aa6448f2-be0f-42ea-ba26-1af7f52b5b65";
+        let duplicate = base.replace(&format!("{key},1"), &format!("{key},1,{key},-1"));
+        let blob = deflate_bytes(duplicate.as_bytes()).unwrap();
+        assert!(decode_role_rights(&profile, &blob).is_err());
+        assert!(decode_compatible_role_rights(&blob, &|_| false).is_err());
+        let owner = |id: &str| id == "78db0888-c681-48f2-8166-b202aace5148";
+        assert!(decode_compatible_role_rights(&blob, &owner).is_ok());
+        for malformed in [
+            duplicate.replace("5148,0,0}", "5148,0,3}"),
+            duplicate.replacen("{10,", "{9,", 1),
+            duplicate.replace(",-1}", ",5}"),
+            duplicate.replace("4294967295,1,0,", "1,1,0,"),
+        ] {
+            let b = deflate_bytes(malformed.as_bytes()).unwrap();
+            assert!(decode_compatible_role_rights(&b, &owner).is_err());
+        }
     }
 
     #[test]

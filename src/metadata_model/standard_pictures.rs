@@ -21,8 +21,21 @@
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
+// The same identity is also measured in native .2490/.1343 MOXCEL records.
+pub(crate) const APPEARANCE_CHECK_ICON_UUID: &str = "85998f14-805b-4e2b-ba19-9d79b0464042";
+
 #[rustfmt::skip]
 pub(crate) const STANDARD_PICTURES: &[(&str, &str)] = &[
+    // Independent native .2490/.1343 graphic picture A/B: exact UUID and exported name in both.
+    ("20175a6d-7510-46a8-9077-75a5d0d97802", "StdPicture.AccountingRegister"),
+    ("8c18ce73-0840-4f64-b76c-89d2356b1a41", "StdPicture.AppearanceBoxesThreeFilled"),
+    ("80837aab-ad67-4811-9d83-88344439c721", "StdPicture.CalculationType"),
+    ("38a5a658-ec2b-4ddf-8088-c6d2169d3181", "StdPicture.ChooseTopLevel"),
+    ("a0b879df-db58-4cba-b76e-9bbc4391f3d9", "StdPicture.DataCompositionSelectionDisabled"),
+    ("a55455d6-be06-4da3-9a4f-62fbefd1aded", "StdPicture.DontDisturb"),
+    ("80d1a756-13a8-4281-86cc-eaaf84da4cf9", "StdPicture.Enum"),
+    ("9c7f3c8c-a4b4-4a0a-84c8-d60d9feeca16", "StdPicture.NewConversation"),
+    ("6b322d7c-3fa2-437d-b311-fd70c4c7ed46", "StdPicture.QueryWizardTempTableDescription"),
     // Matched stored UUIDs against 8.3.27.2214 native exports of src and IR.
     ("3646acb9-a91e-4163-bbe1-2006041cd65d", "StdPicture.SpreadsheetShowGrid"),
     ("8729a534-9f88-47b0-8d6b-ec213689580d", "StdPicture.FilterHistory"),
@@ -227,7 +240,7 @@ pub(crate) const STANDARD_PICTURES: &[(&str, &str)] = &[
     // counter-example, and none of the 41 uuids nor any of their names
     // occurs anywhere else in this crate, so no sibling table disagreed.
     // Counts are the observations behind each row.
-    ("85998f14-805b-4e2b-ba19-9d79b0464042", "StdPicture.AppearanceCheckIcon"), // 60
+    (APPEARANCE_CHECK_ICON_UUID, "StdPicture.AppearanceCheckIcon"), // 60
     ("c283cd1c-3187-451d-8ef2-7df55daeef06", "StdPicture.History"),             // 18
     ("c1a61df2-f280-49d0-a8b3-7e5fc6f56ff7", "StdPicture.AppearanceCircleRed"), // 17
     ("b2202798-23e0-4165-9982-24878f432488", "StdPicture.AppearanceCross"),     // 17
@@ -301,6 +314,16 @@ pub(crate) const STANDARD_PICTURES: &[(&str, &str)] = &[
     ("f3c1376a-d2ee-46c4-9e44-aa2f7dae31c4", "StdPicture.Chart"), // 5
     ("d6eefec0-792a-4720-8933-e2a57f9e312c", "StdPicture.Resource"), // 2
     ("da0c4924-973c-4ef0-9dcf-f1fc3307e5e2", "StdPicture.ChangeListItem"), // 19
+    // Native УАТ/ERP 8.3.27 tag/record pairs: dispatcher Today button,
+    // Settings command, Calculations RowsPicture, payroll transfer button,
+    // and the КонсольКода1С quick help command respectively.
+    ("6ca1af75-2aa5-48a6-820d-efa0ccb8f4f1", "StdPicture.Today"),
+    ("2bfafd1e-6d07-4609-8010-6c1c605cefd2", "StdPicture.ChartOfCharacteristicTypes"),
+    ("b58ea40e-819b-4d07-bd9f-5fbf42e01f55", "StdPicture.ChartOfCalculationTypes"),
+    ("0a688f53-2f13-4833-b340-c604cb1d3eb1", "StdPicture.AppearanceUpInclineArrowGreen"),
+    ("bc61d1e7-2d40-4e93-8630-cce840bdcf99", "StdPicture.SpreadsheetShowComments"),
+    // The two comparison commands of the same native ERP/УАТ code console.
+    ("32b63e58-c1fa-4f59-b874-bf4a077f816e", "StdPicture.ExternalDataSourceCubeDimensionTable"),
     // ИТК query-wizard and editor forms (8.3.27.2214 dumps of three
     // extensions, counts over them); each identity has one native spelling.
     ("a119150f-6c0c-4a94-97b0-5f08d7ebd6f5", "StdPicture.HierarchicalView"), // 3
@@ -405,9 +428,25 @@ mod tests {
             "3646acb9-a91e-4163-bbe1-2006041cd65d StdPicture.SpreadsheetShowGrid",
             "8729a534-9f88-47b0-8d6b-ec213689580d StdPicture.FilterHistory",
             "3a32aa35-c679-4c5b-91bd-72ae038e5bb4 StdPicture.ExternalDataSource",
+            "6ca1af75-2aa5-48a6-820d-efa0ccb8f4f1 StdPicture.Today",
+            "2bfafd1e-6d07-4609-8010-6c1c605cefd2 StdPicture.ChartOfCharacteristicTypes",
+            "b58ea40e-819b-4d07-bd9f-5fbf42e01f55 StdPicture.ChartOfCalculationTypes",
+            "0a688f53-2f13-4833-b340-c604cb1d3eb1 StdPicture.AppearanceUpInclineArrowGreen",
+            "bc61d1e7-2d40-4e93-8630-cce840bdcf99 StdPicture.SpreadsheetShowComments",
+            "32b63e58-c1fa-4f59-b874-bf4a077f816e StdPicture.ExternalDataSourceCubeDimensionTable",
+            // Nine additional exact pairs independently confirmed by native .2490 and .1343.
+            "20175a6d-7510-46a8-9077-75a5d0d97802 StdPicture.AccountingRegister",
+            "8c18ce73-0840-4f64-b76c-89d2356b1a41 StdPicture.AppearanceBoxesThreeFilled",
+            "80837aab-ad67-4811-9d83-88344439c721 StdPicture.CalculationType",
+            "38a5a658-ec2b-4ddf-8088-c6d2169d3181 StdPicture.ChooseTopLevel",
+            "a0b879df-db58-4cba-b76e-9bbc4391f3d9 StdPicture.DataCompositionSelectionDisabled",
+            "a55455d6-be06-4da3-9a4f-62fbefd1aded StdPicture.DontDisturb",
+            "80d1a756-13a8-4281-86cc-eaaf84da4cf9 StdPicture.Enum",
+            "9c7f3c8c-a4b4-4a0a-84c8-d60d9feeca16 StdPicture.NewConversation",
+            "6b322d7c-3fa2-437d-b311-fd70c4c7ed46 StdPicture.QueryWizardTempTableDescription",
         ]);
         snapshot.sort_unstable();
-        assert_eq!(rows.len(), 221);
+        assert_eq!(rows.len(), 236);
         assert_eq!(rows, snapshot);
     }
 

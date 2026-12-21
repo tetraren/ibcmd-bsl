@@ -594,6 +594,7 @@ pub fn export_extension_image_to_source(
             let payload = record.packed_payload()?.into_owned();
             Ok((
                 DirectStorageExportRecord {
+                    empty_deletion_marker: false,
                     logical_name: record.logical_name().to_owned(),
                     logical_key: record.logical_key().to_owned(),
                     part_count: record.part_count(),
@@ -673,6 +674,7 @@ pub(crate) fn export_extension_entries_to_source(
         .map(|(name, payload)| {
             (
                 DirectStorageExportRecord {
+                    empty_deletion_marker: false,
                     logical_name: name.clone(),
                     logical_key: name,
                     part_count: 1,
@@ -733,6 +735,7 @@ fn export_extension_records_to_source(
     let mut packed_sha1 = BTreeMap::new();
     let mut refused = Vec::<StorageExportEntryReport>::new();
     let mut root_header = None::<String>;
+    let mut root_compatibility = None::<u32>;
     // Managed forms and predefined-item state columns are read after conversion.
     // Keeping metadata and large template/module payloads again would double
     // the image. Predefined rows use the same state reader as the file adapter.
@@ -756,6 +759,7 @@ fn export_extension_records_to_source(
                     adopted_rows.insert(record.logical_name.to_owned(), normalized.adopted.len());
                     if normalized.is_root {
                         root_header = normalized.adopted.first().map(|header| header.uuid.clone());
+                        root_compatibility = normalized.root_compatibility;
                     }
                     adopted.extend(normalized.adopted);
                     bytes = normalized.packed;
@@ -786,6 +790,7 @@ fn export_extension_records_to_source(
             binary: bytes,
         }));
         records.push(DirectStorageExportRecord {
+            empty_deletion_marker: false,
             logical_name: record.logical_name.to_owned(),
             logical_key: record.logical_key.to_owned(),
             part_count: record.part_count,
@@ -798,12 +803,14 @@ fn export_extension_records_to_source(
     }
     write_lab_normalized_rows(&rows)?;
 
-    let guard = activate(
-        ExtensionContext::new(adopted)
-            .with_packed_sha1(packed_sha1)
-            .with_root_header(root_header)
-            .with_base_provider(base_provider),
-    )?;
+    let context_init = ExtensionContext::new(adopted)
+        .with_packed_sha1(packed_sha1)
+        .with_root_header(root_header)
+        .with_base_provider(base_provider);
+    if let Some(compatibility) = root_compatibility {
+        context_init.note_compatibility(compatibility);
+    }
+    let guard = activate(context_init)?;
     // The forms follow the compatibility mode of the configuration the
     // extension extends. Read it here: the read converts rows on the export's
     // own thread pool, so a worker asking for it first would wait on itself.
@@ -876,6 +883,7 @@ fn export_extension_records_to_source(
             ));
         }
         if entry.disposition == StorageExportDisposition::Supported {
+            suppress_unextended_extension_outputs(mem_store.as_deref(), output_dir, entry, &context);
             if let Err(error) = adjust_form_files(
                 mem_store.as_deref(),
                 output_dir,
@@ -1006,6 +1014,60 @@ fn write_output_bytes(
     }
 }
 
+fn remove_output_file(mem: Option<&MemoryFileStore>, output_dir: &Path, output: &str) {
+    if let Some(store) = mem {
+        store.remove(output);
+    } else {
+        let path = output_dir.join(output);
+        let _ = std::fs::remove_file(&path);
+        // Clean up empty Ext/ and owner directories left behind when a
+        // non-extended body file is suppressed.
+        let mut dir = path.parent();
+        while let Some(parent) = dir {
+            if parent == output_dir || std::fs::remove_dir(parent).is_err() {
+                break;
+            }
+            dir = parent.parent();
+        }
+    }
+}
+
+/// Drops physical body files that exist inside a CFE container but are not
+/// declared Extended by the extension's adoption header (`ClientApplicationInterface`
+/// on the root, or `CommonModules/<Name>/Ext/Module.bsl` whose adopted header
+/// does not declare the `Module` block Extended). The storage entry remains
+/// `Supported` with no published output rather than becoming `Opaque`.
+fn suppress_unextended_extension_outputs(
+    mem: Option<&MemoryFileStore>,
+    output_dir: &Path,
+    entry: &mut StorageExportEntryReport,
+    context: &ExtensionContext,
+) {
+    const COMMON_MODULE_BODY_PROPERTY: &str = "d5963243-262e-4398-b4d7-fb16d06484f6";
+    let unextended_common_module = entry
+        .logical_name
+        .strip_suffix(".0")
+        .and_then(|uuid| context.adopted(uuid))
+        .is_some_and(|header| {
+            !header.properties.iter().any(|(guid, state)| {
+                guid.eq_ignore_ascii_case(COMMON_MODULE_BODY_PROPERTY) && *state == STATE_EXTENDED
+            })
+        });
+    entry.outputs.retain(|output| {
+        let normalized = output.replace('\\', "/");
+        let suppress = normalized == "Ext/ClientApplicationInterface.xml"
+            || (unextended_common_module
+                && normalized.starts_with("CommonModules/")
+                && normalized.ends_with("/Ext/Module.bsl"));
+        if suppress {
+            remove_output_file(mem, output_dir, output);
+            false
+        } else {
+            true
+        }
+    });
+}
+
 fn fail_outputs(
     mem: Option<&MemoryFileStore>,
     output_dir: &Path,
@@ -1120,6 +1182,8 @@ struct NormalizedRow {
     adopted: Vec<AdoptedHeader>,
     /// The row is the root `Configuration` record (`{2,...}`).
     is_root: bool,
+    /// Stored extension compatibility mode from slot `[3, 1, 1, 43]` when `is_root`.
+    root_compatibility: Option<u32>,
 }
 
 fn normalize_row(packed: &[u8]) -> Result<Option<NormalizedRow>> {
@@ -1138,11 +1202,23 @@ fn normalize_row(packed: &[u8]) -> Result<Option<NormalizedRow>> {
         return Ok(None);
     }
     let is_root = normalized.text.trim_start().starts_with("{2,");
+    let root_compatibility = if is_root {
+        crate::metadata_model::brace::parse_row(normalized.text.as_bytes())
+            .ok()
+            .and_then(|row| {
+                row.at(&[3, 1, 1, 43])
+                    .and_then(crate::metadata_model::brace::Brace::as_atom)
+                    .and_then(|s| s.parse::<u32>().ok())
+            })
+    } else {
+        None
+    };
     let packed = crate::module_blob::deflate_raw(format!("{bom}{}", normalized.text).as_bytes())?;
     Ok(Some(NormalizedRow {
         packed,
         adopted: normalized.adopted,
         is_root,
+        root_compatibility,
     }))
 }
 
