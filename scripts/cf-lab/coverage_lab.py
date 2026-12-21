@@ -284,7 +284,7 @@ def main():
     parser.add_argument("out", type=Path)
     parser.add_argument("--native83", type=Path)
     parser.add_argument("--native85", type=Path)
-    parser.add_argument("--engine", type=Path, default=ROOT / "target/release/ibcmd-rs.exe")
+    parser.add_argument("--engine", type=Path, default=ROOT / "target/release/ibcmd-bsl.exe")
     parser.add_argument("--jobs", type=int, choices=range(1, 5), default=2)
     parser.add_argument("--timeout", type=int, default=900)
     parser.add_argument("--limit", type=int)

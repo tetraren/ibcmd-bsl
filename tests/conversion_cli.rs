@@ -59,7 +59,7 @@ fn copy_migration_xml(source: &Path, target: &Path) {
 }
 
 fn convert(arguments: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+    Command::new(env!("CARGO_BIN_EXE_ibcmd-bsl"))
         .arg("convert")
         .args(arguments)
         .env("PATH", "")
@@ -247,7 +247,7 @@ fn xml_221_cf_851_xml_roundtrip_is_offline() {
     let temp = TempDirectory::new("xml-221-cf-851");
     let external = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/external");
     let input = temp.path().join("input");
-    let exported = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+    let exported = Command::new(env!("CARGO_BIN_EXE_ibcmd-bsl"))
         .args(["cf", "export"])
         .arg(external.join("home_page/one_column_v85/input.cf"))
         .arg(&input)

@@ -12,7 +12,7 @@ use std::{
 };
 
 fn load(tree: &Path, output: &Path, base: &Path) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+    Command::new(env!("CARGO_BIN_EXE_ibcmd-bsl"))
         .args(["cf", "load"])
         .arg(tree)
         .arg(output)

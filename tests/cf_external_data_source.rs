@@ -83,7 +83,7 @@ fn bootstrap(source: &Path, cf: &Path, version: &str) -> std::process::Output {
     } else {
         "8.5.1.1529"
     };
-    Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+    Command::new(env!("CARGO_BIN_EXE_ibcmd-bsl"))
         .args(["cf", "bootstrap", "--base-free", "--platform", platform])
         .arg(source)
         .arg(cf)
@@ -92,7 +92,7 @@ fn bootstrap(source: &Path, cf: &Path, version: &str) -> std::process::Output {
         .unwrap()
 }
 fn export(cf: &Path, source: &Path, version: &str, strict: bool) -> std::process::Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ibcmd-bsl"));
     command.args(["cf", "export", "--source-version", version]);
     if strict {
         command.args(["--fail-on-opaque", "--index"]);

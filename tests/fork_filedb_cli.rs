@@ -52,7 +52,7 @@ fn filedb_inspect_and_verify_read_only_cli() {
     let db_path = unpack_tiny_1cd(&temp.0);
     let before = fs::read(&db_path).unwrap();
 
-    let inspect_out = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+    let inspect_out = Command::new(env!("CARGO_BIN_EXE_ibcmd-bsl"))
         .args(["filedb", "inspect", db_path.to_str().unwrap()])
         .output()
         .unwrap();
@@ -67,7 +67,7 @@ fn filedb_inspect_and_verify_read_only_cli() {
     assert!(inspect_json["table_count"].as_u64().unwrap() > 0);
     assert!(!inspect_json["config_tables"].as_array().unwrap().is_empty());
 
-    let verify_out = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+    let verify_out = Command::new(env!("CARGO_BIN_EXE_ibcmd-bsl"))
         .args(["filedb", "verify", db_path.to_str().unwrap()])
         .output()
         .unwrap();
@@ -89,7 +89,7 @@ fn filedb_inspect_and_verify_read_only_cli() {
 fn filedb_inspect_fails_closed_on_missing_path() {
     let temp = TempDir::new("missing");
     let missing = temp.0.join("does-not-exist.1CD");
-    let out = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+    let out = Command::new(env!("CARGO_BIN_EXE_ibcmd-bsl"))
         .args(["filedb", "inspect", missing.to_str().unwrap()])
         .output()
         .unwrap();

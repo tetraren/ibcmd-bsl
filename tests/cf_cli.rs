@@ -54,7 +54,7 @@ fn valid_archive() -> Vec<u8> {
 #[test]
 fn inspect_succeeds_with_an_empty_path() {
     let archive = TempFile::new("valid", &valid_archive());
-    let output = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+    let output = Command::new(env!("CARGO_BIN_EXE_ibcmd-bsl"))
         .args(["cf", "inspect"])
         .arg(archive.path())
         .env("PATH", "")
@@ -78,7 +78,7 @@ fn corrupt_archive_has_nonzero_status_and_json_error() {
     let mut bytes = valid_archive();
     bytes[0..4].copy_from_slice(&0_u32.to_le_bytes());
     let archive = TempFile::new("corrupt", &bytes);
-    let output = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+    let output = Command::new(env!("CARGO_BIN_EXE_ibcmd-bsl"))
         .args(["cf", "verify"])
         .arg(archive.path())
         .env("PATH", "")

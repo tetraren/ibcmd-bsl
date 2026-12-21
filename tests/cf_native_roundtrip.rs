@@ -499,7 +499,7 @@ impl CliRun {
 }
 
 fn run_cli(args: &[&Path], flags: &[&str], subcommand: &[&str]) -> CliRun {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ibcmd-bsl"));
     command.args(subcommand);
     for path in args {
         command.arg(path);

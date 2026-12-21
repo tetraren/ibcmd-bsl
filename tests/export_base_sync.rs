@@ -77,7 +77,7 @@ fn rows_of(cf: &Path, dir: &Path) {
 
 /// `mssql-dump-config --rows-dir <rows> -o <out> <extra>`: its report.
 fn dump(rows: &Path, out: &Path, extra: &[&OsStr]) -> Value {
-    let output = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+    let output = Command::new(env!("CARGO_BIN_EXE_ibcmd-bsl"))
         .args(["mssql-dump-config", "--rows-dir"])
         .arg(rows)
         .args([
@@ -529,7 +529,7 @@ fn a_base_that_is_no_config_dump_info_is_refused() {
     let base = common::temp_dir(&format!("{tag}-base")).with_extension("xml");
     fs::write(&base, "<MetaDataObject/>").unwrap();
     let out = common::temp_dir(&format!("{tag}-out"));
-    let output = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+    let output = Command::new(env!("CARGO_BIN_EXE_ibcmd-bsl"))
         .args(["mssql-dump-config", "--rows-dir"])
         .arg(&rows)
         .args([
@@ -562,7 +562,7 @@ fn newer(base: &Path, tag: &str, edit: impl FnOnce(&Path)) -> PathBuf {
     edit(&tree);
     let output = common::temp_dir(&format!("{tag}-newer")).with_extension("cf");
     let _ = fs::remove_file(&output);
-    let out = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+    let out = Command::new(env!("CARGO_BIN_EXE_ibcmd-bsl"))
         .args(["cf", "load"])
         .arg(&tree)
         .arg(&output)
@@ -645,7 +645,7 @@ fn the_options_need_a_source_export_of_the_whole_configuration() {
         vec!["--sync", "--file-name", "versions"],
         vec!["--sync", "--overwrite"],
     ] {
-        let output = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+        let output = Command::new(env!("CARGO_BIN_EXE_ibcmd-bsl"))
             .args(["mssql-dump-config", "--rows-dir"])
             .arg(&rows)
             .args([
@@ -663,7 +663,7 @@ fn the_options_need_a_source_export_of_the_whole_configuration() {
         assert!(!output.status.success(), "{extra:?}");
     }
     // without the source flags
-    let output = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+    let output = Command::new(env!("CARGO_BIN_EXE_ibcmd-bsl"))
         .args(["mssql-dump-config", "--rows-dir"])
         .arg(&rows)
         .args(["--platform", "8.3.27", "--sync", "-o"])

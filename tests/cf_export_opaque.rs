@@ -148,7 +148,7 @@ fn versioned_archive(
 }
 
 fn run(input: &Path, tree: &Path, profile: &str, flags: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+    Command::new(env!("CARGO_BIN_EXE_ibcmd-bsl"))
         .args(["cf", "export"])
         .arg(input)
         .arg(tree)

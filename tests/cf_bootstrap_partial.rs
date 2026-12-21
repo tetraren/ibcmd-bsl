@@ -619,7 +619,7 @@ fn partial_cf_compiles_selected_objects_with_full_uuid_resolution_and_merge_sett
 
     let out_cf = temp.path().join("delta.cf");
     let merge_xml = temp.path().join("delta.merge.xml");
-    let run = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+    let run = Command::new(env!("CARGO_BIN_EXE_ibcmd-bsl"))
         .args([
             "cf",
             "bootstrap",
@@ -696,7 +696,7 @@ fn partial_cf_supports_list_file_with_subsystem_and_role_cross_references() {
         "Subsystems/ОсновнойИнтерфейс.xml\r\nRoles/ТестРоль/Ext/Rights.xml\r\n",
     );
     let out_cf = temp.path().join("subsys-role.cf");
-    let run = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+    let run = Command::new(env!("CARGO_BIN_EXE_ibcmd-bsl"))
         .args([
             "cf",
             "bootstrap",
@@ -739,7 +739,7 @@ fn partial_cfe_compiles_only_selected_extension_module() {
     create_sample_extension_tree(&src);
 
     let out_cfe = temp.path().join("delta.cfe");
-    let run = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+    let run = Command::new(env!("CARGO_BIN_EXE_ibcmd-bsl"))
         .args([
             "cf",
             "bootstrap",
@@ -775,7 +775,7 @@ fn partial_flags_fail_closed_on_invalid_combinations() {
 
     // --files without --partial
     let out1 = temp.path().join("out1.cf");
-    let r1 = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+    let r1 = Command::new(env!("CARGO_BIN_EXE_ibcmd-bsl"))
         .args([
             "cf",
             "bootstrap",
@@ -791,7 +791,7 @@ fn partial_flags_fail_closed_on_invalid_combinations() {
 
     // --partial without --files or --list-file
     let out2 = temp.path().join("out2.cf");
-    let r2 = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+    let r2 = Command::new(env!("CARGO_BIN_EXE_ibcmd-bsl"))
         .args([
             "cf",
             "bootstrap",
@@ -887,7 +887,7 @@ fn partial_cf_includes_only_touched_form_and_preserves_root_modules() {
 
     let out_cf = temp.path().join("only-elem-form.cf");
     let merge_xml = temp.path().join("only-elem-form.merge.xml");
-    let run = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+    let run = Command::new(env!("CARGO_BIN_EXE_ibcmd-bsl"))
         .args([
             "cf",
             "bootstrap",

@@ -11,7 +11,7 @@ use std::{path::Path, process::Command};
 fn assert_case(case: &str, input: &str) {
     let expected = common::fixture("v85_extension").join(case);
     let out = common::temp_dir(&format!("v85-extension-{case}"));
-    let run = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+    let run = Command::new(env!("CARGO_BIN_EXE_ibcmd-bsl"))
         .args(["cf", "export"])
         .arg(common::fixture(input))
         .arg(&out)

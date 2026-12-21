@@ -1,6 +1,6 @@
-# ibcmd-rs (форк для BSLunpack / 1c-bsl-mcp-suite)
+# ibcmd-bsl (движок 1С для BSLunpack / 1c-bsl-mcp-suite)
 
-Форк [Untru/ibcmd-rs](https://github.com/Untru/ibcmd-rs) (база `v0.4.1`) с потоковым экспортом, расширенной поддержкой старых форматов `.cf` (до 8.3.27) и исправлениями для полной распаковки конфигураций 1С:ERP и расширений `.cfe`.
+Развитие [Untru/ibcmd-rs](https://github.com/Untru/ibcmd-rs) с маршрутизацией форматов `FormatResolver v2`, потоковым экспортом `--stream-stdout`, поддержкой частичной сборки `--partial`, чтением файловых баз `1Cv8.1CD` и 100% побайтной распаковкой/сборкой `.cf` и `.cfe` (платформы `8.3.10` – `8.5.1`).
 
 [![Rust](https://img.shields.io/badge/Rust-edition%202024-orange)](#как-собрать-самому)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue)](LICENSE)
@@ -9,11 +9,12 @@
 
 ---
 
-## Ключевые особенности форка
+## Ключевые особенности
 
-- **Потоковый вывод `--stream-stdout`** - параллельное декодирование на `rayon`, выдача бинарных фреймов `(путь, байты)` и JSON-отчета прямо в `stdout` для in-memory обработки без лишней записи на диск.
-- **Поддержка старых форматов CF (< 8.3.27, включая 8.3.10)** - `container revision 2`, старые ревизии `Configuration.xml` / `Form` / `MOXCEL` / `Role.Rights` / `CommandInterface`, `ExternalDataSource`, `StyleItem`, `Predefined`, `Interface.bin` и защита хвостов атрибутов форм.
-- **Точная диагностика и работа с крупными конфигурациями** - проверено на полной 1С:ERP и legacy-выгрузках (`18 000+` объектов, корректная классификация поврежденных deflate-потоков).
+- **`FormatResolver v2` и `.ibcmd-format.json`** - декларативное определение и фиксация профиля формата хранения (ревизия контейнера, режим совместимости, диалект XML) для `.cf` и `.cfe`.
+- **Потоковый вывод `--stream-stdout`** - параллельное декодирование на `rayon`, выдача бинарных фреймов `(путь, байты)` и JSON-отчёта прямо в `stdout` для in-memory обработки без лишней записи на диск.
+- **Поддержка старых и современных форматов CF/CFE (`8.3.10` – `8.5.1`)** - `container revision 2`, исторические ревизии `Configuration.xml` / `Form` / `MOXCEL` / `Role.Rights` / `CommandInterface`, расширения `.cfe`, частичная сборка патчей `--partial` + `MergeSettings.xml`.
+- **Read-only инспекция `1Cv8.1CD`** - подкоманды `filedb inspect` и `filedb verify` для файловых баз 1С 8.3.8.
 
 ---
 
@@ -21,21 +22,27 @@
 
 ```bash
 # Версия
-ibcmd-rs --version
+ibcmd-bsl --version
 
 # Работа с бинарными файлами CF / CFE
-ibcmd-rs cf inspect <file.cf>
-ibcmd-rs cf verify <file.cf>
-ibcmd-rs cf export <file.cf> --out <dir>
-ibcmd-rs cf export <file.cf> --stream-stdout
-ibcmd-rs cf extract <file.cf> <paths...>
+ibcmd-bsl cf inspect <file.cf>
+ibcmd-bsl cf verify <file.cf>
+ibcmd-bsl cf resolve <file.cf>
+ibcmd-bsl cf export <file.cf> --out <dir>
+ibcmd-bsl cf export <file.cf> --stream-stdout
+ibcmd-bsl cf bootstrap <xml-dir> <out.cf> --base-free
+ibcmd-bsl cf extract <file.cf> <paths...>
+
+# Read-only инспекция файловой базы 1Cv8.1CD
+ibcmd-bsl filedb inspect <path-to-1Cv8.1CD>
+ibcmd-bsl filedb verify <path-to-1Cv8.1CD>
 
 # Конвертация форматов (XML / EDT / CF)
-ibcmd-rs convert <args...>
+ibcmd-bsl convert <args...>
 
 # Полная справка по подкомандам и ключам
-ibcmd-rs --help
-ibcmd-rs cf --help
+ibcmd-bsl --help
+ibcmd-bsl cf --help
 ```
 
 Ключевые переменные окружения: `IBCMD_RS_LEGACY_EXPORT=1`, `IBCMD_RS_NATIVE_FORM_WRITER=never`, `IBCMD_DB_PSW`, `IBCMD_USER_PSW`.
@@ -48,13 +55,14 @@ ibcmd-rs cf --help
 
 ```bash
 # Релизная сборка бинарника
-cargo build --release --bin ibcmd-rs
+cargo build --release --bin ibcmd-bsl
 
 # Быстрая итерационная сборка
-cargo build --profile iter --bin ibcmd-rs
+cargo build --profile iter --bin ibcmd-bsl
 
-# Тесты схемы
+# Тесты схемы и filedb
 cargo test -p ibcmd-schema
+cargo test -p ibcmd-filedb
 ```
 
 ---

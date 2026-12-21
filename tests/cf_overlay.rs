@@ -177,7 +177,7 @@ fn cli_overlays_module_raw_asset_and_needs_base_without_platform() {
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+    let output = Command::new(env!("CARGO_BIN_EXE_ibcmd-bsl"))
         .args(["cf", "overlay"])
         .arg(&base_path)
         .arg(&output_path)
@@ -291,7 +291,7 @@ fn cli_overlay_compiled_asset_stores_corpus_dcs_body_verbatim() {
     fs::write(&base_path, base_archive()).unwrap();
     fs::write(&body_path, &compiled).unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+    let output = Command::new(env!("CARGO_BIN_EXE_ibcmd-bsl"))
         .args(["cf", "overlay"])
         .arg(&base_path)
         .arg(&output_path)
@@ -356,7 +356,7 @@ fn cli_overlay_compiled_asset_rejects_plain_bytes_with_raw_asset_hint() {
     fs::write(&base_path, base_archive()).unwrap();
     fs::write(&plain_path, decode_base64(DCS_CORPUS_UNPACKED_BODY_B64)).unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+    let output = Command::new(env!("CARGO_BIN_EXE_ibcmd-bsl"))
         .args(["cf", "overlay"])
         .arg(&base_path)
         .arg(&output_path)
@@ -405,7 +405,7 @@ fn cli_overlay_reports_every_preflight_blocker_individually() {
     fs::write(&base_path, base_archive()).unwrap();
     fs::write(&module_path, b"Procedure Offline()\nEndProcedure").unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+    let output = Command::new(env!("CARGO_BIN_EXE_ibcmd-bsl"))
         .args(["cf", "overlay"])
         .arg(&base_path)
         .arg(&output_path)

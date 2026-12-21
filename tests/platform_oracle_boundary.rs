@@ -52,7 +52,7 @@ fn exclude_declarative_edt_ids(bytes: &mut [u8]) {
 }
 
 fn run(args: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+    Command::new(env!("CARGO_BIN_EXE_ibcmd-bsl"))
         .args(args)
         .env("PATH", "")
         .output()
@@ -131,9 +131,9 @@ fn released_infobase_mode_refuses_rather_than_runs_the_platform() {
 
 #[test]
 fn default_binary_has_no_known_platform_or_edt_payload_markers() {
-    let executable = std::env::var_os("CARGO_BIN_EXE_ibcmd-rs")
+    let executable = std::env::var_os("CARGO_BIN_EXE_ibcmd-bsl")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_ibcmd-rs")));
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_ibcmd-bsl")));
     let mut bytes = fs::read(&executable).unwrap();
     elf_debug::exclude_debug_info(&mut bytes).expect("valid ELF debug/runtime section boundaries");
     // Exact source-format IDs are legitimate data; runtime/Java markers remain

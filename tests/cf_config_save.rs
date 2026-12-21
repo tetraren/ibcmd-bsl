@@ -57,7 +57,7 @@ impl Drop for Scratch {
 }
 
 fn ibcmd_rs(args: &[&std::ffi::OsStr]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+    Command::new(env!("CARGO_BIN_EXE_ibcmd-bsl"))
         .args(args)
         // nothing may be launched and no server reached
         .env("PATH", "")

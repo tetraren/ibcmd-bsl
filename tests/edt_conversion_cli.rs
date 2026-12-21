@@ -51,7 +51,7 @@ fn run_profiles(
     profiles: (&str, &str),
     extra: &[&str],
 ) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+    Command::new(env!("CARGO_BIN_EXE_ibcmd-bsl"))
         .arg("convert")
         .arg(input)
         .arg(output)

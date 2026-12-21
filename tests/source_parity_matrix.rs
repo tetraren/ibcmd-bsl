@@ -279,7 +279,7 @@ fn cli_builds_and_merges_fixture_matrices() {
     let ut = output.join("ut.json");
     let bsp = output.join("bsp.json");
     let merged = output.join("merged.json");
-    let binary = env!("CARGO_BIN_EXE_ibcmd-rs");
+    let binary = env!("CARGO_BIN_EXE_ibcmd-bsl");
     for (input, database, run, target) in [
         (fixtures.join("ut-diff.json"), "ut", "ut-run", &ut),
         (fixtures.join("bsp-diff.json"), "bsp", "bsp-run", &bsp),

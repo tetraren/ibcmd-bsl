@@ -10,7 +10,7 @@ use std::{
 };
 
 fn load(tree: &Path, output: &Path, base: &Path) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+    Command::new(env!("CARGO_BIN_EXE_ibcmd-bsl"))
         .args(["cf", "load"])
         .arg(tree)
         .arg(output)
@@ -282,7 +282,7 @@ fn a_tree_of_another_dialect_is_refused_with_a_hint() {
     // listed every XML file as changed, with no hint why.
     let base = common::fixture("test_processor").join("input.epf");
     let tree = common::temp_dir("load-dialect");
-    let run = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+    let run = Command::new(env!("CARGO_BIN_EXE_ibcmd-bsl"))
         .args(["cf", "export"])
         .arg(&base)
         .arg(&tree)
@@ -385,7 +385,7 @@ fn a_module_added_to_a_form_that_had_none_is_loaded() {
 }
 
 fn export_with_index(base: &Path, tree: &Path) {
-    let run = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+    let run = Command::new(env!("CARGO_BIN_EXE_ibcmd-bsl"))
         .args(["cf", "export"])
         .arg(base)
         .arg(tree)

@@ -101,7 +101,7 @@ fn checked_in_source_tree_bootstraps_and_exports_without_missing_or_extra_files(
     let cf = temp.path().join("configuration.cf");
     let exported = temp.path().join("exported");
 
-    let bootstrap = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+    let bootstrap = Command::new(env!("CARGO_BIN_EXE_ibcmd-bsl"))
         .args(["cf", "bootstrap"])
         .arg(fixture_root())
         .arg(&cf)
@@ -128,7 +128,7 @@ fn checked_in_source_tree_bootstraps_and_exports_without_missing_or_extra_files(
     assert_eq!(report["source_files"], 3);
     assert_eq!(report["storage_entries"], 6);
 
-    let inspect = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+    let inspect = Command::new(env!("CARGO_BIN_EXE_ibcmd-bsl"))
         .args(["cf", "inspect"])
         .arg(&cf)
         .args(["--profile", "storage:mssql-config-configsave"])
@@ -156,7 +156,7 @@ fn checked_in_source_tree_bootstraps_and_exports_without_missing_or_extra_files(
         .collect::<Vec<_>>();
     assert_eq!(actual_entries, expected_entries);
 
-    let export = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+    let export = Command::new(env!("CARGO_BIN_EXE_ibcmd-bsl"))
         .args(["cf", "export"])
         .arg(&cf)
         .arg(&exported)
@@ -211,7 +211,7 @@ fn unsupported_source_prevents_publication() {
     fs::write(source.join("unsupported.dat"), b"must not disappear").unwrap();
     let cf = temp.path().join("blocked.cf");
 
-    let output = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+    let output = Command::new(env!("CARGO_BIN_EXE_ibcmd-bsl"))
         .args(["cf", "bootstrap"])
         .arg(&source)
         .arg(&cf)
@@ -271,7 +271,7 @@ fn export_inventory_manifest_is_excluded_from_construction() {
     .unwrap();
     let cf = temp.path().join("configuration.cf");
 
-    let output = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+    let output = Command::new(env!("CARGO_BIN_EXE_ibcmd-bsl"))
         .args(["cf", "bootstrap"])
         .arg(&source)
         .arg(&cf)
@@ -314,7 +314,7 @@ fn reserved_manifest_path_holding_metadata_is_rejected_not_skipped() {
     .unwrap();
     let cf = temp.path().join("blocked.cf");
 
-    let output = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+    let output = Command::new(env!("CARGO_BIN_EXE_ibcmd-bsl"))
         .args(["cf", "bootstrap"])
         .arg(&source)
         .arg(&cf)

@@ -16,7 +16,7 @@ fn run(args: &[&str]) -> Output {
 }
 
 fn run_with_stdin(args: &[&str], stdin: Option<&str>) -> Output {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ibcmd-bsl"))
         .args(args)
         // nothing may be launched: no PATH to find a platform or sqlcmd on
         .env("PATH", "")
@@ -168,7 +168,7 @@ fn every_native_infobase_command_is_served_or_refused_by_name() {
         }
     }
     assert_malformed(&["infobase"], "Указана неполная команда");
-    assert_malformed(&["infobase", "config"], "ibcmd-rs infobase config load");
+    assert_malformed(&["infobase", "config"], "ibcmd-bsl infobase config load");
     assert_malformed(&["infobase", "bogus"], "Указана неполная команда");
 }
 
@@ -557,7 +557,7 @@ fn help_and_version() {
     for flag in ["-v", "-V", "--version"] {
         let output = run(&[flag]);
         assert_eq!(output.status.code(), Some(0), "{flag}");
-        assert!(text(&output.stdout).starts_with("ibcmd-rs "), "{flag}");
+        assert!(text(&output.stdout).starts_with("ibcmd-bsl "), "{flag}");
     }
 }
 

@@ -1,6 +1,11 @@
 # Changelog
 
-Изменения форка относительно базового `Untru/ibcmd-rs` (`v0.4.1`), с синхронизацией истории поверх `upstream/master` (`dff2d484` / `1a17c6fce`).
+Изменения относительно базового `Untru/ibcmd-rs` (`v0.4.1`), с синхронизацией истории поверх `upstream/master` (`dff2d484` / `1a17c6fce`).
+
+## [0.5.2] - 2026-12-21
+- **Переименование проекта и бинарника в `ibcmd-bsl` (`ibcmd-bsl.exe`, репозиторий `tetraren/ibcmd-bsl`):**
+  - Обновлён `Cargo.toml` (`package.name = "ibcmd-bsl"`, `[[bin]] name = "ibcmd-bsl"` при сохранении имени библиотечного крейта `[lib] name = "ibcmd_rs"` для минимальной дельты с upstream).
+  - Обновлено имя CLI (`#[command(name = "ibcmd-bsl")]`), интеграционные тесты (`CARGO_BIN_EXE_ibcmd-bsl`), CI/Release workflow (`dist/ibcmd-bsl.exe` + `ibcmd-bsl.exe.sha256` и прогон `cargo test -p ibcmd-filedb`), вспомогательные скрипты и документация.
 
 ## [0.5.1] - 2026-12-21
 Синхронизация ветки с `upstream/master` (`0 commits behind upstream`) и выборочный перенос проверенных автономных компонентов, исправлений и оптимизаций при полном сохранении `FormatResolver v2` и 100% доказанного парсера CF/CFE (`8.3.10` / `8.3.27` / `8.5.1`). Полный реестр решений аудита зафиксирован в `docs/rebase/dff2d484/REBASE.md` и `docs/architecture/upstream-backports.md`.

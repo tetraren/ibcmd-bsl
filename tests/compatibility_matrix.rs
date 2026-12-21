@@ -85,7 +85,7 @@ fn exact_lookup_rejects_unknown_and_unrecorded_profiles_or_routes() {
 
 #[test]
 fn compatibility_cli_emits_the_embedded_source_of_truth() {
-    let output = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+    let output = Command::new(env!("CARGO_BIN_EXE_ibcmd-bsl"))
         .arg("compatibility")
         .env("PATH", "")
         .output()

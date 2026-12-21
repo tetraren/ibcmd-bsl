@@ -569,6 +569,39 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
+name = "ibcmd-bsl"
+version = "0.5.2"
+dependencies = [
+ "anyhow",
+ "clap",
+ "flate2",
+ "futures-util",
+ "ibcmd-cf",
+ "ibcmd-core",
+ "ibcmd-edt",
+ "ibcmd-filedb",
+ "ibcmd-schema",
+ "ibcmd-v8",
+ "ibcmd-xml",
+ "mimalloc",
+ "quick-xml 0.38.4",
+ "rayon",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha1",
+ "sha2",
+ "tiberius",
+ "tokio",
+ "tokio-util",
+ "toml",
+ "uuid",
+ "walkdir",
+ "windows-sys 0.61.2",
+ "yaml_serde",
+]
+
+[[package]]
 name = "ibcmd-cf"
 version = "0.1.0"
 dependencies = [
@@ -616,39 +649,6 @@ dependencies = [
 [[package]]
 name = "ibcmd-number-format"
 version = "0.1.0"
-
-[[package]]
-name = "ibcmd-rs"
-version = "0.5.1"
-dependencies = [
- "anyhow",
- "clap",
- "flate2",
- "futures-util",
- "ibcmd-cf",
- "ibcmd-core",
- "ibcmd-edt",
- "ibcmd-filedb",
- "ibcmd-schema",
- "ibcmd-v8",
- "ibcmd-xml",
- "mimalloc",
- "quick-xml 0.38.4",
- "rayon",
- "rustix",
- "serde",
- "serde_json",
- "sha1",
- "sha2",
- "tiberius",
- "tokio",
- "tokio-util",
- "toml",
- "uuid",
- "walkdir",
- "windows-sys 0.61.2",
- "yaml_serde",
-]
 
 [[package]]
 name = "ibcmd-schema"

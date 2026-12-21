@@ -342,7 +342,7 @@ fn report(output: Output) -> Value {
 }
 fn export(cf: &Path, target: &Path, version: &str) -> Value {
     let result = report(
-        Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+        Command::new(env!("CARGO_BIN_EXE_ibcmd-bsl"))
             .args(["cf", "export"])
             .arg(cf)
             .arg(target)
@@ -411,7 +411,7 @@ fn websocket_public_base_free_cf_routes_keep_owner_headers_and_module_both_profi
             }
             let rebuilt = scratch.0.join("rebuilt.cf");
             report(
-                Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+                Command::new(env!("CARGO_BIN_EXE_ibcmd-bsl"))
                     .args(["cf", "bootstrap"])
                     .arg(&source)
                     .arg(&rebuilt)
@@ -527,7 +527,7 @@ fn websocket_current_xml_edits_and_module_body_survive_base_free_rebuild() {
         .unwrap();
         let rebuilt = scratch.0.join("rebuilt.cf");
         report(
-            Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+            Command::new(env!("CARGO_BIN_EXE_ibcmd-bsl"))
                 .args(["cf", "bootstrap"])
                 .arg(&source)
                 .arg(&rebuilt)
@@ -552,7 +552,7 @@ fn websocket_current_xml_edits_and_module_body_survive_base_free_rebuild() {
         );
         let extracted = scratch.0.join("module-entry");
         report(
-            Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+            Command::new(env!("CARGO_BIN_EXE_ibcmd-bsl"))
                 .args(["cf", "extract"])
                 .arg(&rebuilt)
                 .arg(format!("{CLIENT}.0"))
@@ -579,7 +579,7 @@ fn websocket_declared_malformed_descriptor_does_not_become_form_or_partial_xml()
         let cf = scratch.0.join("bad.cf");
         fs::write(&cf, archive_with_row(row, false)).unwrap();
         let output = scratch.0.join("output");
-        let result = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+        let result = Command::new(env!("CARGO_BIN_EXE_ibcmd-bsl"))
             .args(["cf", "export"])
             .arg(&cf)
             .arg(&output)

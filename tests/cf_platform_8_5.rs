@@ -51,7 +51,7 @@ impl Drop for Scratch {
 }
 
 fn ibcmd_rs(args: &[&OsStr]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+    Command::new(env!("CARGO_BIN_EXE_ibcmd-bsl"))
         .args(args)
         // nothing may be launched and no server reached
         .env("PATH", "")
@@ -275,7 +275,7 @@ fn base_free_bootstrap_ignores_research_entry_overrides() {
     let tree = scratch.join("tree");
     export_v85(&common::fixture(CASE).join("input.cf"), &tree);
     let built = scratch.join("built.cf");
-    let run = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+    let run = Command::new(env!("CARGO_BIN_EXE_ibcmd-bsl"))
         .args(["cf", "bootstrap", "--base-free", "--platform", "8.5.1.1150"])
         .arg(&tree)
         .arg(&built)

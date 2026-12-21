@@ -86,7 +86,7 @@ fn rows_of(cf: &Path, dir: &Path) {
 
 /// `mssql-dump-config --rows-dir <rows> -o <out>`: the export of the rows.
 fn export_rows(rows: &Path, out: &Path) {
-    let output = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+    let output = Command::new(env!("CARGO_BIN_EXE_ibcmd-bsl"))
         .args(["mssql-dump-config", "--rows-dir"])
         .arg(rows)
         .args([
@@ -149,7 +149,7 @@ fn stage(tree: &Path, rows: &Path, script: &Path, files: &[&str]) -> Output {
         args.push("--file".as_ref());
         args.push(file.as_ref());
     }
-    Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+    Command::new(env!("CARGO_BIN_EXE_ibcmd-bsl"))
         .args(args)
         .env("IBCMD_RS_BASE_ROWS_DIR", rows)
         // nothing may be launched: no PATH to find sqlcmd or a platform on

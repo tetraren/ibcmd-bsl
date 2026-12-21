@@ -10,7 +10,7 @@ from corpus import SEED, facts, inventory, properties
 
 
 def check(wrapper, work):
-    engine = wrapper.parent / "codec/engine/ibcmd-rs.exe"
+    engine = wrapper.parent / "ibcmd-bsl.exe"
     tree = work / "tree"
 
     def invoke(*args, reject=False):

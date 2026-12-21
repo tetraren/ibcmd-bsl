@@ -18,7 +18,7 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
 use serde_json::{Value, json};
 
-const BIN: &str = env!("CARGO_BIN_EXE_ibcmd-rs");
+const BIN: &str = env!("CARGO_BIN_EXE_ibcmd-bsl");
 
 /// (infobase id, fixture): a configuration with `Ext` bodies of its own,
 /// a language and two common forms; constants, defined types, an exchange

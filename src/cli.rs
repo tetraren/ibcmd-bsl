@@ -8,7 +8,7 @@ pub use crate::legacy_version::InfobaseConfigSourceVersion;
 use crate::mssql_platform_profile::MssqlNativePlatformProfile;
 
 #[derive(Debug, Parser)]
-#[command(name = "ibcmd-rs")]
+#[command(name = "ibcmd-bsl")]
 #[command(about = "Research-first replacement path for loading 1C configuration sources")]
 #[command(version, disable_version_flag = true)]
 #[command(disable_help_subcommand = true)]

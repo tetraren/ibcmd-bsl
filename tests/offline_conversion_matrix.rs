@@ -79,7 +79,7 @@ fn migration_fixture(direction: &str) -> PathBuf {
 }
 
 fn run_offline(temp: &TempDirectory, arguments: &[&str]) -> Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ibcmd-bsl"));
     command
         .args(arguments)
         .env("PATH", temp.path().join("empty-path"));

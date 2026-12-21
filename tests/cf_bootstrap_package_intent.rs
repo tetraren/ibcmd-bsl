@@ -86,7 +86,7 @@ fn configuration() -> String {
 }
 
 fn bootstrap(source: &Path, output: &Path, base_free: bool, storage: &str) -> Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ibcmd-bsl"));
     command.args(["cf", "bootstrap"]);
     if base_free {
         command.args(["--base-free", "--platform", "8.3.27.2214"]);
@@ -287,7 +287,7 @@ fn generated_ordinary_cf_still_publishes_and_has_the_same_service_inventory() {
         assert_eq!(report["ok"], true);
         assert_eq!(report["storage_entries"], 4);
         assert_eq!(report["storage_version"], 5);
-        let inspect = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+        let inspect = Command::new(env!("CARGO_BIN_EXE_ibcmd-bsl"))
             .args(["cf", "inspect"])
             .arg(&output)
             .args(["--profile", "storage:mssql-config-configsave"])
@@ -324,7 +324,7 @@ fn success(result: Output) -> Value {
 
 fn export(cf: &Path, output: &Path, version: &str) {
     let report = success(
-        Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+        Command::new(env!("CARGO_BIN_EXE_ibcmd-bsl"))
             .args(["cf", "export"])
             .arg(cf)
             .arg(output)
@@ -339,7 +339,7 @@ fn export(cf: &Path, output: &Path, version: &str) {
 
 fn stored_configuration_tuple(cf: &Path, output: &Path) -> Vec<Brace> {
     let report = success(
-        Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+        Command::new(env!("CARGO_BIN_EXE_ibcmd-bsl"))
             .args(["cf", "extract"])
             .arg(cf)
             .arg(ROOT_UUID)
@@ -463,7 +463,7 @@ fn own_mobile_values_keep_exact_tuple_and_native_xml_through_both_compilers() {
                     assert!(expected_text.contains(&format!("<app:functionality>{name}</app:functionality>\r\n\t\t\t\t\t<app:use>{}</app:use>", enabled.contains(&id))), "{expected_text}");
                 }
                 let rebuilt = scratch.0.join(format!("rebuilt-mobile-{version}.cf"));
-                let mut command = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"));
+                let mut command = Command::new(env!("CARGO_BIN_EXE_ibcmd-bsl"));
                 command.args(["cf", "bootstrap"]);
                 if base_free {
                     command.arg("--base-free");
@@ -661,7 +661,7 @@ fn ordinary_prefix_and_shared_compatibility_survive_public_native_rebuild() {
                 assert!(!text.contains("<ConfigurationExtensionPurpose>"));
 
                 let rebuilt = scratch.0.join(format!("rebuilt-{version}.cf"));
-                let mut command = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"));
+                let mut command = Command::new(env!("CARGO_BIN_EXE_ibcmd-bsl"));
                 command.args(["cf", "bootstrap"]);
                 if base_free {
                     command.arg("--base-free");
@@ -745,7 +745,7 @@ fn older_v85_configuration() -> String {
 }
 
 fn older_v85_bootstrap(source: &Path, output: &Path, base_free: bool, version: &str) -> Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ibcmd-bsl"));
     command.args(["cf", "bootstrap"]);
     if base_free {
         command.arg("--base-free");
@@ -957,7 +957,7 @@ fn extension_target_dialect_mismatch_is_refused_before_publication() {
                     .replace("version=\"2.20\"", &format!("version=\"{source_dialect}\"")),
                 );
                 let output = scratch.0.join("blocked.cfe");
-                let mut command = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"));
+                let mut command = Command::new(env!("CARGO_BIN_EXE_ibcmd-bsl"));
                 command.args(["cf", "bootstrap"]);
                 command.arg(&source).arg(&output);
                 command.args([

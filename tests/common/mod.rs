@@ -50,7 +50,7 @@ pub fn assert_tree_eq(expected: &Path, actual: &Path) {
 }
 
 pub fn export(input: &Path, out: &Path) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+    Command::new(env!("CARGO_BIN_EXE_ibcmd-bsl"))
         .args(["cf", "export"])
         .arg(input)
         .arg(out)

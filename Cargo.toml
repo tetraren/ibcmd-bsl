@@ -1,8 +1,16 @@
 [package]
-name = "ibcmd-rs"
-version = "0.5.1"
+name = "ibcmd-bsl"
+version = "0.5.2"
 edition = "2024"
 license = "MIT"
+
+[lib]
+name = "ibcmd_rs"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ibcmd-bsl"
+path = "src/main.rs"
 
 [workspace]
 members = [
@@ -70,7 +78,7 @@ tiberius = { version = "0.13", default-features = false, features = ["winauth"] 
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Threading", "Win32_System_SystemInformation"] }
 
 # Fast rebuilds while iterating on a compiler against the lab corpora:
-# `cargo build --profile iter` -> target/iter/ibcmd-rs.exe.
+# `cargo build --profile iter` -> target/iter/ibcmd-bsl.exe.
 [profile.iter]
 inherits = "release"
 opt-level = 1

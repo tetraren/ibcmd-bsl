@@ -1,4 +1,4 @@
-# Upstream Backports Registry (`Untru/ibcmd-rs` → `tetraren/ibcmd-rs` `0.5.1`)
+# Upstream Backports Registry (`Untru/ibcmd-rs` → `tetraren/ibcmd-bsl` `0.5.1+`)
 
 Реестр выборочных переносов из `upstream/master` (`dff2d484`) на нашу кодовую базу `0.5.0` (`953a636c`).
 Базовый принцип: наш `FormatResolver` v2 и доказанный на нативных оракулах разбор CF/CFE (8.3.10 / 8.3.27 / 8.5.1) являются эталоном; из upstream переносятся автономные модули, локальные правила с upstream unit-тестами и измеримые оптимизации памяти/скорости.

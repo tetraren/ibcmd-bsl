@@ -12,7 +12,7 @@ impl Drop for Scratch {
     }
 }
 fn command(args: &[&std::ffi::OsStr]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+    Command::new(env!("CARGO_BIN_EXE_ibcmd-bsl"))
         .args(args)
         .env("PATH", "")
         .output()

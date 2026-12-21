@@ -18,8 +18,10 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Run schema tests
-        run: cargo test -p ibcmd-schema
+      - name: Run schema and filedb tests
+        run: |
+          cargo test -p ibcmd-schema
+          cargo test -p ibcmd-filedb
       - name: Run partial CF bootstrap tests
         run: |
           cargo test --lib mssql::partial_cf
@@ -32,19 +34,19 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Build ibcmd-rs.exe
+      - name: Build ibcmd-bsl.exe
         shell: pwsh
         run: |
-          cargo build --release --bin ibcmd-rs
+          cargo build --release --bin ibcmd-bsl
           New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item target\release\ibcmd-rs.exe dist\ibcmd-rs.exe -Force
-          $sha = (Get-FileHash -Algorithm SHA256 dist\ibcmd-rs.exe).Hash.ToLowerInvariant()
-          "$sha *ibcmd-rs.exe" | Set-Content -Encoding ASCII dist\ibcmd-rs.exe.sha256
+          Copy-Item target\release\ibcmd-bsl.exe dist\ibcmd-bsl.exe -Force
+          $sha = (Get-FileHash -Algorithm SHA256 dist\ibcmd-bsl.exe).Hash.ToLowerInvariant()
+          "$sha *ibcmd-bsl.exe" | Set-Content -Encoding ASCII dist\ibcmd-bsl.exe.sha256
       - name: Publish Release
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            dist/ibcmd-rs.exe
-            dist/ibcmd-rs.exe.sha256
+            dist/ibcmd-bsl.exe
+            dist/ibcmd-bsl.exe.sha256
           generate_release_notes: true

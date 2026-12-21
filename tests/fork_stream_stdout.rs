@@ -70,7 +70,7 @@ fn stream_stdout_matches_disk_export_byte_for_byte() {
     let disk_dir = temp.0.join("disk");
     let stream_dummy = temp.0.join("never-materialized");
 
-    let disk_out = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+    let disk_out = Command::new(env!("CARGO_BIN_EXE_ibcmd-bsl"))
         .args([
             "cf",
             "export",
@@ -87,7 +87,7 @@ fn stream_stdout_matches_disk_export_byte_for_byte() {
     let expected = collect_tree(&disk_dir);
     assert!(!expected.is_empty());
 
-    let stream_out = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+    let stream_out = Command::new(env!("CARGO_BIN_EXE_ibcmd-bsl"))
         .args([
             "cf",
             "export",
@@ -147,7 +147,7 @@ fn stream_stdout_fails_closed_on_broken_pipe() {
     let temp = TempDir::new("broken-pipe");
     let stream_dummy = temp.0.join("never-materialized");
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ibcmd-bsl"))
         .args([
             "cf",
             "export",

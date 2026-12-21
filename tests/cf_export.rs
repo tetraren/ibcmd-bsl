@@ -124,7 +124,7 @@ fn clean_room_cf_exports_known_families_with_an_empty_path() {
     let output_dir = temp.path().join("source");
     fs::write(&input, decode_base64(FORMAT15)).unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+    let output = Command::new(env!("CARGO_BIN_EXE_ibcmd-bsl"))
         .args(["cf", "export"])
         .arg(&input)
         .arg(&output_dir)
@@ -165,7 +165,7 @@ fn complete_configuration_record_exports_through_the_same_family_decoder() {
     let output_dir = temp.path().join("source");
     fs::write(&input, full_configuration_archive()).unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+    let output = Command::new(env!("CARGO_BIN_EXE_ibcmd-bsl"))
         .args(["cf", "export"])
         .arg(&input)
         .arg(&output_dir)
@@ -271,7 +271,7 @@ fn retained_configuration_reproduces_native_internal_info_and_child_objects() {
     let output_dir = temp.path().join("source");
     fs::write(&input, &cf_bytes).unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+    let output = Command::new(env!("CARGO_BIN_EXE_ibcmd-bsl"))
         .args(["cf", "export"])
         .arg(&input)
         .arg(&output_dir)
@@ -347,7 +347,7 @@ fn retained_configuration_xml_matches_native_byte_for_byte_across_the_evidenced_
         // Only Configuration.xml is asserted here; the exit status is
         // deliberately not, so an unrelated per-row export gap in a corpus
         // cannot mask (or be masked by) this test's own byte-parity claim.
-        let output = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+        let output = Command::new(env!("CARGO_BIN_EXE_ibcmd-bsl"))
             .args(["cf", "export"])
             .arg(&input)
             .arg(&output_dir)
